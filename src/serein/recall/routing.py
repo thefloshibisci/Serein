@@ -1,6 +1,7 @@
 """Optional published example-vector routing, independent of memory relevance."""
 
 import json
+from functools import lru_cache
 from pathlib import Path
 
 from .index import unit_vector
@@ -33,15 +34,34 @@ def validate_routes(data, profile, dimension):
     if not data['generation']:raise ValueError('Query route generation is missing')
 
 
+@lru_cache(maxsize=1)
+def _prepared_routes(raw):
+    # Cache by exact file contents: even a same-generation replacement is fresh.
+    data = json.loads(raw)
+    if (isinstance(data, dict) and data.get('format') == 'serein-query-routes-v1'
+            and isinstance(data.get('dimension'), int)
+            and isinstance(data.get('routes'), list)
+            and isinstance(data.get('boundaries'), list)):
+        for route in data['routes']:
+            route['vectors'] = [unit_vector(v, data['dimension']) for v in route['vectors']]
+        for boundary in data['boundaries']:
+            boundary['vector'] = unit_vector(boundary['vector'], data['dimension'])
+        return data, True
+    return data, False
+
+
 def route_query(path, embedding, *, data=None):
-    data = data if data is not None else json.loads(Path(path).read_text(encoding="utf-8"))
+    if data is None:
+        data, prepared = _prepared_routes(Path(path).read_bytes())
+    else:
+        prepared = False
     if data.get("format") != "serein-query-routes-v1" or data["profile"] != embedding["profile"]:
         raise ValueError("Query routes must match the current embedding profile")
     vector = unit_vector(embedding["embedding"], data["dimension"])
     policy = data["policy"]
 
     def similarity(other):
-        return sum(a * b for a, b in zip(vector, unit_vector(other, data["dimension"])))
+        return sum(a * b for a, b in zip(vector, other if prepared else unit_vector(other, data["dimension"])))
 
     scores = []
     for route in data["routes"]:

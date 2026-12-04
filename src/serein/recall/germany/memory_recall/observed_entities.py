@@ -1,6 +1,8 @@
 """Read-only Germany policy slice; provenance: PROVENANCE.md."""
 from __future__ import annotations
 
+from functools import lru_cache
+
 import os
 import re
 import sqlite3
@@ -18,11 +20,15 @@ def _key(value: Any) -> str:
     normalized = unicodedata.normalize('NFKC', str(value or '')).casefold()
     return re.sub('[\\W_]+', '', normalized, flags=re.UNICODE)
 
+@lru_cache(maxsize=8192)
+def _term_pattern(term: str):
+    pattern = f'(?<![A-Za-z0-9_.-]){re.escape(term)}(?![A-Za-z0-9_.-])' if re.fullmatch('[A-Za-z0-9_.-]+', term) else re.escape(term)
+    return re.compile(pattern, re.IGNORECASE)
+
 def _term_spans(text: str, term: str, *, limit: int=8) -> list[tuple[int, int]]:
     if not text or not term:
         return []
-    pattern = f'(?<![A-Za-z0-9_.-]){re.escape(term)}(?![A-Za-z0-9_.-])' if re.fullmatch('[A-Za-z0-9_.-]+', term) else re.escape(term)
-    return [match.span() for match in list(re.finditer(pattern, text, re.IGNORECASE))[:limit]]
+    return [match.span() for match in list(_term_pattern(term).finditer(text))[:limit]]
 
 def _query_intent(query: str) -> tuple[str, str]:
     for intent, operator, pattern in _INTENT_PATTERNS:
