@@ -38,17 +38,23 @@ def validate_routes(data, profile, dimension):
 def _prepared_routes(raw):
     # Cache by exact file contents: even a same-generation replacement is fresh.
     data = json.loads(raw)
-    for route in data['routes']:
-        route['vectors'] = [unit_vector(v, data['dimension']) for v in route['vectors']]
-    for boundary in data['boundaries']:
-        boundary['vector'] = unit_vector(boundary['vector'], data['dimension'])
-    return data
+    if (isinstance(data, dict) and data.get('format') == 'serein-query-routes-v1'
+            and isinstance(data.get('dimension'), int)
+            and isinstance(data.get('routes'), list)
+            and isinstance(data.get('boundaries'), list)):
+        for route in data['routes']:
+            route['vectors'] = [unit_vector(v, data['dimension']) for v in route['vectors']]
+        for boundary in data['boundaries']:
+            boundary['vector'] = unit_vector(boundary['vector'], data['dimension'])
+        return data, True
+    return data, False
 
 
 def route_query(path, embedding, *, data=None):
-    prepared = data is None
-    if prepared:
-        data = _prepared_routes(Path(path).read_bytes())
+    if data is None:
+        data, prepared = _prepared_routes(Path(path).read_bytes())
+    else:
+        prepared = False
     if data.get("format") != "serein-query-routes-v1" or data["profile"] != embedding["profile"]:
         raise ValueError("Query routes must match the current embedding profile")
     vector = unit_vector(embedding["embedding"], data["dimension"])
