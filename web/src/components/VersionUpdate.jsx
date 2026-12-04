@@ -2,7 +2,7 @@ import { useState } from "react";
 
 const repository = "https://github.com/Yinglianchun/Serein";
 const api = "https://api.github.com/repos/Yinglianchun/Serein";
-const revision = import.meta.env.VITE_SEREIN_COMMIT || "";
+const revision = import.meta.env?.VITE_SEREIN_COMMIT || "";
 const current = /^[0-9a-f]{40}$/.test(revision) ? revision : "";
 
 export function VersionUpdate() {

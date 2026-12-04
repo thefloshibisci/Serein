@@ -7,7 +7,7 @@ import {pathToFileURL,fileURLToPath} from 'node:url';
 import {build,stop} from 'esbuild';
 import {JSDOM} from 'jsdom';
 
-test('settings tabs map to eight slides with one active page',async()=>{
+test('settings tabs map to nine slides with one active page',async()=>{
   const directory=await mkdtemp(join(tmpdir(),'serein-settings-order-'));
   let dom;
   try {
@@ -28,7 +28,7 @@ test('settings tabs map to eight slides with one active page',async()=>{
     dom=new JSDOM(html);
     const tabs=[...dom.window.document.querySelectorAll('[role="tab"]')];
     const slides=[...dom.window.document.querySelectorAll('.settings-panel__body > [role="tabpanel"]')];
-    assert.equal(slides.length,8);
+    assert.equal(slides.length,9);
     assert.equal(slides.filter(panel=>panel.getAttribute('aria-hidden')==='false').length,1);
     assert.deepEqual(tabs.map(tab=>tab.getAttribute('aria-controls')),slides.map(slide=>slide.id));
     assert(tabs.some(tab=>tab.textContent==='自动摘要管理'));
@@ -73,7 +73,7 @@ test('settings targets actual slides and loads only visited pages',async()=>{
     assert.deepEqual(requests,[],'Opening appearance does not start hidden configuration or import requests');
     const selected=key=>{
       const panels=[...document.querySelectorAll('.settings-panel__body > [role=tabpanel]')];
-      assert.equal(panels.length,8);
+      assert.equal(panels.length,9);
       assert.deepEqual(panels.filter(panel=>panel.getAttribute('aria-hidden')==='false').map(panel=>panel.id),['settings-content-'+key]);
       assert.equal(document.querySelector('[role=tab][aria-selected=true]').id,'settings-tab-'+key);
       for(const panel of panels)assert.equal(panel.hidden,false,'All panels retain layout slots for sliding');
@@ -85,7 +85,7 @@ test('settings targets actual slides and loads only visited pages',async()=>{
     width=254.6;
     await act(async()=>{pages.dispatchEvent(new window.Event('scrollend',{bubbles:true}));});
     assert.equal(pages.scrollLeft,4*width,'A resize during sliding settles at the current panel position');
-    for(const key of ['summary','appearance','originals','models','configuration','features','imports','migration','summary']){
+    for(const key of ['summary','appearance','originals','models','configuration','features','imports','migration','update','summary']){
       await act(async()=>{document.getElementById('settings-tab-'+key).click();});
       selected(key);
       const index=[...document.querySelectorAll('[role=tab]')].findIndex(item=>item.id==='settings-tab-'+key);
@@ -103,7 +103,7 @@ test('settings targets actual slides and loads only visited pages',async()=>{
     assert.equal(document.getElementById('settings-content-models'),modelPage,'Shared model editor remains mounted');
     assert.equal(document.getElementById('settings-content-imports'),importPage,'Visited import editor remains mounted');
     await act(async()=>{document.getElementById('settings-tab-summary').dispatchEvent(new window.KeyboardEvent('keydown',{key:'End',bubbles:true}));});
-    selected('migration');assert.equal(document.activeElement.id,'settings-tab-migration');
+    selected('update');assert.equal(document.activeElement.id,'settings-tab-update');
     await act(async()=>{document.activeElement.dispatchEvent(new window.KeyboardEvent('keydown',{key:'Home',bubbles:true}));});
     selected('appearance');assert.equal(document.activeElement.id,'settings-tab-appearance');
     await act(async()=>{window.dispatchEvent(new window.CustomEvent('serein:open-settings-tab',{detail:'summary'}));});
@@ -114,7 +114,7 @@ test('settings targets actual slides and loads only visited pages',async()=>{
     await act(async()=>{pages.dispatchEvent(new window.Event('pointerdown',{bubbles:true}));pages.scrollLeft=width;pages.dispatchEvent(new window.Event('scroll',{bubbles:true}));});
     selected('features');
     assert(scrolls.some(item=>item.behavior==='instant'),'Reduced motion uses immediate alignment');
-    assert.equal(requests.filter(url=>url==='/__serein/settings').length,3,'Each visited data editor loads once, not once per switch');
+    assert.equal(requests.filter(url=>url==='/__serein/settings').length,1,'Visited editors share the pending settings request');
   } finally {
     if(root)await act(async()=>root.unmount());dom.window.close();stop();
     for(const channel of channels){channel.port1.close();channel.port2.close();}globalThis.MessageChannel=NativeChannel;
