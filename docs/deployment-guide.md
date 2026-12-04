@@ -133,9 +133,11 @@ bash scripts/one_click.sh
 
 **页面密码、Gateway Key、模型提供方 API Key 是三种不同凭据。** 模型提供方密钥填网页“模型”设置；不要把它填成聊天客户端访问 Serein 的 Key。
 
-聊天客户端拉取模型列表后选择实际显示的“上游名／模型别名”。通常 Base URL 填到 `/v1`，具体接口地址由客户端追加；不要误把 `/serein/mcp` 填进聊天地址。不要照抄旧 Ombre 的 `/v1/messages` 接法；当前 Serein 网关的聊天入口是 OpenAI 兼容 `/v1/chat/completions`。
+聊天客户端拉取模型列表后选择实际显示的“上游名／模型别名”。Base URL 填到 Serein 网关的 `/v1`，客户端会按所选协议追加 `/chat/completions` 或 `/responses`。记忆工具单独连接 `/serein/mcp`。
 
-同一聊天会话保持稳定的 `X-Serein-Window-ID`，例如 `chat-001`；新窗口换成新值。不填时使用默认会话 `main`，共用提醒轮次和召回冷却，不能自动区分窗口。
+在 Kelivo 等客户端同时使用 OpenAI 推理和记忆工具时，将聊天协议设为 **OpenAI Responses**，地址仍指向 Serein，聊天密钥填 Gateway Key。在 Serein 中选择支持原生 Responses 的 OpenAI 兼容上游。网关将 `reasoning` 和工具调用按 Responses 格式转交，保留自动召回和原话归档。支持普通回复、流式回复、回传工具结果以及 `previous_response_id` 续轮。此入口用于前台聊天请求。
+
+同一聊天会话保持稳定的 `X-Serein-Window-ID`，例如 `chat-001`；新窗口换成新值。不填时使用默认会话 `main`，共用提醒轮次并以默认会话处理续接。心绪和网关自动召回冷却由实例共用。
 
 聊天经过 Serein 网关才由网关自动带入记忆。只连接 MCP 时，客户端模型需要主动调用工具；两种接入并不等价。开启开窗续接后，经过网关的聊天可发送 `/resume`，也可用 MCP 的 `resume`；两个入口可独立开启或同时开启。已通过指令加载本轮资料时，无须再次调用工具。
 
@@ -203,6 +205,8 @@ se
 | `deploy/config.toml`、`.env`、`installation.json` | 基础配置、监听设置与部署记录 |
 | `deploy/connection-guide.txt` | 含 Gateway Key 的连接说明 |
 | `deploy/backups/` | 升级数据备份和源码备份 |
+
+Linux 服务在系统临时目录均不可写时，会在主数据库旁建立 `sqlite-tmp/`，供 SQLite 在大批量导入等操作中写临时文件。默认 Docker 部署对应容器内的 `/data/sqlite-tmp/`。已经为服务设置了可写的 `SQLITE_TMPDIR` 或 `TMPDIR` 时，继续使用原配置。
 
 网页下载的数据库备份经过 SQLite 一致性检查，但不包含图片、派生索引或安装账号文件。完整实例升级备份还包括 runtime、secrets 和部署配置。**数据库也可能含模型密钥；这两类备份都不能公开分享。**
 

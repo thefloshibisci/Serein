@@ -6,9 +6,10 @@ import { FeatureSettings } from "./FeatureSettings.jsx";
 import { PipelineSettings } from "./PipelineSettings.jsx";
 import { OriginalArchive } from "./OriginalArchive.jsx";
 import { LegacyMigration } from "./LegacyMigration.jsx";
+import { VersionUpdate } from "./VersionUpdate.jsx";
 import { togetherCaption } from "../storage/togetherDate.js";
 
-const tabs = [["appearance", "外观"], ["features", "功能"], ["models", "模型"], ["configuration", "配置"], ["summary", "自动摘要管理"], ["originals", "原文档案"], ["imports", "对话导入"], ["migration", "旧库迁移"]];
+const tabs = [["appearance", "外观"], ["features", "功能"], ["models", "模型"], ["configuration", "配置"], ["summary", "自动摘要管理"], ["originals", "原文档案"], ["imports", "对话导入"], ["migration", "旧库迁移"], ["update", "更新版本"]];
 
 export function SettingsPanel({
   open,
@@ -263,6 +264,9 @@ export function SettingsPanel({
           </div>
           <div role="tabpanel" id="settings-content-migration" aria-labelledby="settings-tab-migration" aria-hidden={tab !== "migration"} inert={tab !== "migration"}>
             {open && tab === "migration" && <LegacyMigration />}
+          </div>
+          <div role="tabpanel" id="settings-content-update" aria-labelledby="settings-tab-update" aria-hidden={tab !== "update"} inert={tab !== "update"}>
+            <VersionUpdate />
           </div>
         </div>
       </section>

@@ -147,7 +147,7 @@ function parseMcpEvent(text) {
   return JSON.parse(data);
 }
 
-import { sereinConfigured, sereinBackendTimedOut, callSereinBackend, callSereinTool } from './server/sereinBackend.mjs';
+import { sereinConfigured, sereinBackendTimedOut, callSereinBackend, callSereinTool, memoryToken } from './server/sereinBackend.mjs';
 
 async function callSereinDashboard(path, options = {}) { return callSereinBackend(path, options); }
 
@@ -213,12 +213,15 @@ export function buildNarrativeSourceLedgers(items, metadata = {}) {
     for (const sourceId of item.linked_event_ids || []) {
       const id = String(sourceId);
       const source = eventById.get(id);
+      const status = source?.status || (source ? "active" : "missing");
+      const label = { archived: "已归档", superseded: "已替代", tombstoned: "已删除", deleted: "已删除",
+        missing: "未找到", unavailable: "读取失败" }[status];
       sourceLedger.push({
         source_type: "event",
         source_id: id,
-        title: String(source?.title || "未找到的 Event"),
+        title: label ? `${label} · ${source?.title || "Event"}` : String(source?.title || "未命名的 Event"),
         date: sourceDate(source?.local_date, source?.source_started_at, source?.created_at),
-        status: String(source?.status || (source ? "active" : "missing")),
+        status,
       });
     }
     for (const sourceId of item.linked_scene_ids || []) {
@@ -278,13 +281,19 @@ async function attachNarrativeSourceLedgers(items) {
     ...uniqueNarrativeSourceIds(items, "linked_darkroom_ids"),
   ]);
 
-  let events = [];
-  if (eventIds.length) {
+  const events = [];
+  for (let offset = 0; offset < eventIds.length; offset += 500) {
+    const ids = eventIds.slice(offset, offset + 500);
     const result = await callSereinDashboard("/api/fact-events/read-many", {
       method: "POST",
-      body: { item_ids: eventIds, include_sources: false, resolve_active_successors: false },
-    });
-    if (result.ok) events = Array.isArray(result.payload?.items) ? result.payload.items : [];
+      body: { item_ids: ids, include_sources: false, resolve_active_successors: false },
+    }).catch(() => null);
+    if (result?.ok && Array.isArray(result.payload?.items)) {
+      events.push(...result.payload.items);
+      for (const id of result.payload.deleted_item_ids || []) events.push({ item_id: id, status: "deleted" });
+    } else {
+      for (const id of ids) events.push({ item_id: id, status: "unavailable" });
+    }
   }
 
   let scenes = [];
@@ -336,6 +345,7 @@ export async function readLiveWindowShadows() {
   const upstream = await callSereinDashboard("/api/window-shadows?limit=100&include_content=1");
   if (!upstream.ok) throw new Error(`window_shadow_live_projection_${upstream.status}`);
   const windows = Array.isArray(upstream.payload?.windows) ? upstream.payload.windows : [];
+  const portraitViews = upstream.payload?.portrait_views;
   const shadows = windows.map((item) => {
     const text = String(item?.content || "").replace(/\r\n?/g, "\n").trim();
     const created = new Date(item?.created_at || 0);
@@ -384,6 +394,7 @@ export async function readLiveWindowShadows() {
     snapshotId: createHash("sha256").update(fingerprint).digest("hex"),
     source: "Serein Window Shadow live read-only projection",
     shadows,
+    portraitViews,
   };
 }
 
@@ -491,7 +502,7 @@ function sereinGatewayBridge() {
           return;
         }
 
-        const gatewayToken = String(process.env.SEREIN_MEMORY_TOKEN || "").trim();
+        const gatewayToken = memoryToken();
         const gatewayBase = String(process.env.SEREIN_MEMORY_URL || "").replace(/\/$/, "");
         if (!gatewayToken) {
           response.statusCode = 503;
@@ -599,7 +610,7 @@ function sereinGatewayBridge() {
           return;
         }
 
-        const gatewayToken = String(process.env.SEREIN_MEMORY_TOKEN || "").trim();
+        const gatewayToken = memoryToken();
         const gatewayBase = String(process.env.SEREIN_MEMORY_URL || "").replace(/\/$/, "");
         if (!gatewayToken) {
           response.statusCode = 503;
@@ -647,7 +658,7 @@ function sereinGatewayBridge() {
           return;
         }
 
-        const gatewayToken = String(process.env.SEREIN_MEMORY_TOKEN || "").trim();
+        const gatewayToken = memoryToken();
         const gatewayBase = String(process.env.SEREIN_MEMORY_URL || "").replace(/\/$/, "");
         if (!gatewayToken) {
           response.statusCode = 503;
@@ -702,7 +713,7 @@ function sereinMemoryBridge() {
         if(request.method!=="GET"){response.statusCode=405;response.end();return;}
         try {
           const base=process.env.SEREIN_MEMORY_URL;
-          const token=process.env.SEREIN_MEMORY_TOKEN;
+          const token=memoryToken();
           if(!base || !token)throw new Error("backend_not_configured");
           const result=await fetch(base.replace(/\/$/,"")+"/v1/export/markdown",{headers:{Authorization:`Bearer ${token}`},signal:AbortSignal.timeout(60_000)});
           response.statusCode=result.status;
@@ -718,7 +729,7 @@ function sereinMemoryBridge() {
         const path=new URL(request.url,"http://localhost").pathname;
         if(request.method==="GET" && /^\/[0-9a-f]{64}\/export$/.test(path)){
           try {
-            const base=process.env.SEREIN_MEMORY_URL,token=process.env.SEREIN_MEMORY_TOKEN;
+            const base=process.env.SEREIN_MEMORY_URL,token=memoryToken();
             if(!base||!token)throw new Error("backend_not_configured");
             const result=await fetch(base.replace(/\/$/,"")+"/v1/migration"+path,
               {headers:{Authorization:`Bearer ${token}`},signal:AbortSignal.timeout(1_200_000)});
@@ -801,7 +812,7 @@ function sereinMemoryBridge() {
         response.setHeader("Content-Type","application/json; charset=utf-8");
         response.setHeader("Cache-Control","no-store");
         const action=request.url?.split("?")[0];
-          if(!(request.method==="GET" && (action==="/status" || /^\/(?:attempts|pending)\/\d+$/.test(action))) && !(request.method==="POST" && ["/next","/submit","/rebuild","/retry-image","/retry-batch","/restore-auto-boundary","/recovery-preview","/skip-batch","/rebatch","/resume-pending","/archive-pending"].includes(action))) {
+          if(!(request.method==="GET" && (["/status","/progress"].includes(action) || /^\/(?:attempts|pending)\/\d+$/.test(action))) && !(request.method==="POST" && ["/next","/submit","/rebuild","/retry-image","/retry-batch","/restore-auto-boundary","/recovery-preview","/skip-batch","/rebatch","/resume-pending","/archive-pending"].includes(action))) {
           response.statusCode=405;response.end(JSON.stringify({error:"method_not_allowed"}));return;
         }
         if(request.method==="POST" && (!String(request.headers["content-type"]).startsWith("application/json") ||
@@ -1218,15 +1229,18 @@ function sereinMemoryBridge() {
                 : { statusCode: upstream.status, payload: upstream.payload };
             }
             const input = upstream.payload;
-            const preview = mode === "edit"
+            const cleanupOnly = input.material_scope === "cleanup_only";
+            const hostBody = cleanupOnly ? input.current_body : String(body.proposedBody || "").trim();
+            const preview = mode === "edit" || cleanupOnly
               ? {
                   status: "ok",
                   evidence_sufficient: true,
-                  body: String(body.proposedBody || "").trim(),
+                  body: hostBody,
                   issues: [],
-                  diff: narrativeBodyDiff(input.current_body, String(body.proposedBody || "").trim()),
+                  diff: narrativeBodyDiff(input.current_body, hostBody),
                   mode,
                   provider: "host_validation_only",
+                  material_scope: input.material_scope,
                   publication_status: "not_published",
                   writes_performed: [],
                 }

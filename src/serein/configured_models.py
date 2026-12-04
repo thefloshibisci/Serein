@@ -6,10 +6,14 @@ import threading
 from dataclasses import replace
 from pathlib import Path
 from urllib.parse import urlsplit
-from .deployment import read_settings, task_model
+from .deployment import read_settings, task_model, task_model_from_settings
 
 _prepare_lock = threading.Lock()
 _resources = Path(__file__).parent / 'resources'
+
+
+class EmbeddingPreparationRequired(ValueError):
+    """The selected model needs explicit preparation before indexing."""
 
 
 def recall_resource_version():
@@ -40,15 +44,16 @@ def recall_settings(settings):
 
 
 def effective_settings(settings, *, preparing=False):
-    embedding=task_model(settings.database,'embedding')
-    reranker=task_model(settings.database,'reranker')
-    changes={'recall':recall_settings(settings)}
+    saved = read_settings(settings.database)
+    embedding = task_model_from_settings(saved, 'embedding')
+    reranker = task_model_from_settings(saved, 'reranker')
+    changes = {'recall': {**settings.recall, **saved['recall']}}
     if embedding:
         root=model_index(settings,embedding)
         if not preparing:
             ready=json.loads((root/'ready.json').read_text('utf-8')) if (root/'ready.json').is_file() else {}
             if ready.get('recall_resources') not in _recall_resource_versions() or not (root/'scope.sqlite').is_file() or not (root/'policy.json').is_file():
-                raise ValueError('Prepare the selected embedding model in Settings before recall or indexing')
+                raise EmbeddingPreparationRequired('Prepare the selected embedding model in Settings before recall or indexing')
         changes.update(index=root/'index.sqlite',
             embedding={'endpoint':embedding['base_url']+'/embeddings','api_key':embedding.get('api_key',''),
                        **({'tokenizer':embedding['tokenizer']} if embedding.get('tokenizer') else {})},

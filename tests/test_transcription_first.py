@@ -65,13 +65,24 @@ def test_saved_transcript_survives_expired_external_original(settings, monkeypat
     assert request['images'] == [] and request['image_input_mode'] == 'transcriptions_only'
     assert {row['source_message_id'] for row in request['curator_image_transcriptions']} == (
         {3} if add_new_image else set())
-    assert {row['source_message_id'] for row in curators[-1]['curator_image_transcriptions']} == (
-        {1, 3} if add_new_image else {1})
+    assert {row['source_message_id'] for row in curators[-1].get('curator_image_transcriptions', [])} == (
+        {3} if add_new_image else set())
     with Store(settings.database, read_only=True) as store:
         cached = json.loads(store.conn.execute('SELECT image_transcription_json FROM raw_events WHERE id=1').fetchone()[0])
         sources = store.conn.execute('SELECT session_id,message_id FROM fact_event_sources WHERE item_id IN '
             "(SELECT item_id FROM fact_events WHERE status='active')").fetchall()
-    assert cached['items'][0]['source_fingerprint']
+    assert cached['items'][0]['text'] == 'Synthetic cover title'
+    if not legacy:
+        assert cached['items'][0]['source_fingerprint']
+    # The later summary reads only its new inputs. Explicitly revisit the older
+    # receipt to check reuse for both legacy and fingerprinted raw rows.
+    prior = p.image_source_messages(settings.database, [{'id':1}])
+    refs, _ = p.writer_images(prior, {1})
+    receipts = transcribed_image_receipts(prior, refs)
+    from serein.image_transcription import reusable_transcriptions
+    reused = reusable_transcriptions(settings.database, prior, receipts)
+    assert [(r['source_message_id'],r['text']) for r in reused] == [(1,'Synthetic cover title')]
+    assert reads == [remote]
     assert set(map(tuple, sources)) == {(window, window + '-' + role)
                                       for window in ('earlier', 'later') for role in ('user', 'reply')}
 
@@ -140,7 +151,7 @@ def test_partial_cache_keeps_each_images_original_source_fingerprint(settings):
     assert [row['position'] for row in transcribed_image_receipts(messages, refs)] == [2]
 
 
-@pytest.mark.parametrize('failure', ['transcription', 'download', 'missing', 'unreadable'])
+@pytest.mark.parametrize('failure', ['transcription', 'missing_receipt', 'download', 'missing', 'unreadable'])
 def test_images_without_text_finish_summary_with_count(settings, monkeypatch, failure):
     from test_image_transcription import pictures
     urls = pictures(2)
@@ -163,6 +174,8 @@ def test_images_without_text_finish_summary_with_count(settings, monkeypatch, fa
     seen = []
     async def runner(role, request):
         if request.get('transcription_only'):
+            if failure == 'missing_receipt':
+                return {'image_transcriptions': []}
             if failure == 'unreadable':
                 return {'image_transcriptions': [{'input_image': 1, 'text': '', 'unreadable': True}]}
             raise TimeoutError('Synthetic transcription timeout')
@@ -170,8 +183,8 @@ def test_images_without_text_finish_summary_with_count(settings, monkeypatch, fa
             seen.append(role)
             assert request['images'] == []
             assert request['image_fallbacks'] == [{'source_message_id': 1, 'image_count': 2,
-                'evidence_role': 'owned', 'text': '发了 2 张图片'}]
-            assert '发了 2 张图片' in request['prompt']
+                'evidence_role': 'owned', 'text': 'user 发送了 2 张图'}]
+            assert 'user 发送了 2 张图' in request['prompt']
         output = output_for(role, request)
         if role == 'event_writer':
             sentence = '她发了 2 张图片。'

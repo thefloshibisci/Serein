@@ -1,4 +1,8 @@
 from dataclasses import replace
+import os
+from pathlib import Path
+import subprocess
+import sys
 
 import pytest
 from fastapi.testclient import TestClient
@@ -7,6 +11,47 @@ from serein.api.http import create_app
 from serein.config import Settings
 from serein.core import Store
 from serein.recall.index import build_index
+
+
+def test_startup_modules_allow_temp_configuration_before_sqlite_loads():
+    source = Path(__file__).resolve().parents[1] / 'src'
+    subprocess.run(
+        [sys.executable, '-c',
+         "import sys; from serein import launch, cli; assert 'sqlite3' not in sys.modules"],
+        env={**os.environ, 'PYTHONPATH': str(source)}, check=True,
+    )
+
+
+def test_linux_service_uses_data_volume_when_standard_temp_dirs_are_unwritable(tmp_path, monkeypatch):
+    from serein.bootstrap import prepare_sqlite_temp
+
+    database = tmp_path / 'instance' / 'memory.db'
+    directory = database.parent / 'sqlite-tmp'
+    monkeypatch.delenv('TMPDIR', raising=False)
+    monkeypatch.setenv('SQLITE_TMPDIR', str(tmp_path / 'missing'))
+    monkeypatch.setattr(sys, 'platform', 'linux')
+    access = os.access
+    monkeypatch.setattr(os, 'access', lambda path, mode: path not in ('/var/tmp', '/usr/tmp', '/tmp') and access(path, mode))
+    prepare_sqlite_temp(database)
+    assert os.environ['SQLITE_TMPDIR'] == str(directory)
+    assert directory.is_dir()
+    if os.name == 'posix':
+        assert directory.stat().st_mode & 0o077 == 0
+    prepare_sqlite_temp(database)
+    assert os.environ['SQLITE_TMPDIR'] == str(directory)
+
+
+@pytest.mark.parametrize('variable', ['SQLITE_TMPDIR', 'TMPDIR'])
+def test_linux_service_preserves_configured_temp_directory(tmp_path, monkeypatch, variable):
+    from serein.bootstrap import prepare_sqlite_temp
+
+    monkeypatch.delenv('SQLITE_TMPDIR', raising=False)
+    monkeypatch.delenv('TMPDIR', raising=False)
+    monkeypatch.setenv(variable, str(tmp_path))
+    monkeypatch.setattr(sys, 'platform', 'linux')
+    prepare_sqlite_temp(tmp_path / 'memory.db')
+    assert os.environ.get('SQLITE_TMPDIR') == (str(tmp_path) if variable == 'SQLITE_TMPDIR' else None)
+    assert not (tmp_path / 'sqlite-tmp').exists()
 
 
 @pytest.fixture
@@ -31,6 +76,32 @@ def test_auth_and_read_only_boundary(profile):
         assert client.post('/v1/memories/event_a', json={'body_md':'changed'}).status_code == 405
         assert client.get('/v1/capabilities').json()['records_injections'] is False
     assert profile.database.read_bytes() == before
+
+
+def test_liveness_checks_storage_until_first_success_and_health_always_checks(profile, monkeypatch):
+    from serein.api import http
+
+    probes = []
+    original_reader = http.Reader
+
+    def counted_reader(database):
+        probes.append(database)
+        return original_reader(database)
+
+    monkeypatch.setattr(http, 'Reader', counted_reader)
+    with TestClient(create_app(profile, token='test-secret')) as client:
+        moved = profile.database.with_suffix('.offline')
+        profile.database.rename(moved)
+        assert client.get('/live').status_code == 503
+        moved.rename(profile.database)
+        assert client.get('/live').status_code == 200
+        profile.database.rename(moved)
+        assert client.get('/live').status_code == 200
+        assert len(probes) == 2
+        assert client.get('/health').status_code == 503
+        moved.rename(profile.database)
+        assert client.get('/health').status_code == 200
+        assert len(probes) == 4
 
 
 def test_recall_crosses_http_boundary_without_writing(profile):

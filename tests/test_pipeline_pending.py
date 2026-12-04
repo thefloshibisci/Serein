@@ -15,6 +15,51 @@ async def insufficient(role,request):
     return {'evidence_sufficient':False,'self_review':{}} if role=='event_writer' else output_for(role,request)
 
 
+def test_unchanged_deferred_cut_does_not_create_another_batch(settings):
+    ingest(settings)
+    save_settings(settings.database,{'pipeline':{'round_gate_enabled':True}})
+    async def one_round(role,request):
+        assert role!='event_writer'
+        output=output_for(role,request)
+        if role=='event_curator':
+            output['decision_review']['events'][0]['admission']={'closed_by':None}
+        return output
+    result=asyncio.run(p.advance(settings.database,include_recent=True,runner=one_round))
+    assert result['pending']==2 and result['events']==0
+    with Store(settings.database) as store:
+        item=pending.entries(store.conn)[0]
+        assert '当前 1 轮完整交流，需要 2 轮' in item['reason']
+        before=store.conn.execute('SELECT count(*) FROM pipeline_batches').fetchone()[0]
+    with pytest.raises(ValueError,match='重新切分'):
+        pending.resume(settings.database,item['id'])
+    with Store(settings.database) as store:
+        assert pending.entries(store.conn)[0]['resume_requires_replan']
+        assert store.conn.execute('SELECT count(*) FROM pipeline_batches').fetchone()[0]==before
+    assert pending.resume(settings.database,item['id'],replan=True)['status']=='resumed'
+
+
+@pytest.mark.parametrize(('content','finish','diagnosis'),[
+    ('{\n  "events":','length','第 2 行、第 12 列无法解析，上游报告输出长度已达上限'),
+    ('{bad','stop','第 1 行、第 2 列无法解析。'),
+    ([{'type':'text','text':'bad'}],'stop','message.content 不是文本'),
+])
+def test_unreadable_response_records_reason_and_preserves_retry_budget(settings,monkeypatch,content,finish,diagnosis):
+    ingest(settings)
+    save_settings(settings.database,{
+        'models':[{'id':'synthetic','model':'synthetic','api_key':'test','base_url':'https://synthetic.invalid/v1'}],
+        'assignments':{role:'synthetic' for role in p.ROLES},'pipeline':{'execution_mode':'api'}})
+    async def reply(*args,**kwargs):
+        return {'choices':[{'message':{'content':content},'finish_reason':finish}]}
+    monkeypatch.setattr('serein.model_runtime.complete',reply)
+    result=asyncio.run(p.advance(settings.database,include_recent=True))
+    assert result['status']=='retained' and result['failures']==3
+    with Store(settings.database,read_only=True) as store:
+        rows=store.conn.execute('SELECT output_text,error FROM pipeline_attempts').fetchall()
+        assert len(rows)==3 and all(diagnosis in row['error'] for row in rows)
+        assert all((row['output_text']==content if isinstance(content,str) else json.loads(row['output_text'])==content) for row in rows)
+        assert store.conn.execute('SELECT count(*) FROM fact_events').fetchone()[0]==0
+
+
 def test_curator_unknown_field_is_retained_without_writing(settings):
     ingest(settings)
     calls=[]
@@ -42,6 +87,21 @@ def retained(settings):
     result=asyncio.run(p.advance(settings.database,include_recent=True,runner=insufficient))
     assert result['events']==0 and result['pending']==2
     with Store(settings.database) as store:return pending.entries(store.conn)[0]
+
+
+@pytest.mark.parametrize(('change','reason'),[
+    ("UPDATE raw_events SET text='revised original' WHERE id=2",'已变化'),
+    ("INSERT INTO raw_processing VALUES (2,'other-batch','settled')",'已结算'),
+    ("UPDATE pipeline_pending_materials SET source_ids_json='[1,2,999]'",'已变化'),
+])
+def test_resume_requires_all_frozen_originals_before_copying_jobs(settings,change,reason):
+    item=retained(settings)
+    with Store(settings.database) as store:store.conn.execute(change)
+    with pytest.raises(ValueError,match=reason):
+        pending.resume(settings.database,item['id'])
+    with Store(settings.database,read_only=True) as store:
+        assert store.conn.execute('SELECT count(*) FROM pipeline_batches').fetchone()[0]==1
+        assert store.conn.execute('SELECT status FROM pipeline_pending_materials').fetchone()[0]=='open'
 
 
 def adopting(*,background=False,writer_fails=False):
@@ -114,6 +174,52 @@ def test_retained_originals_are_short_references_in_router_prompt(settings):
     assert calls==['track_router']
 
 
+def test_track_context_supplement_excludes_reserved_originals(settings):
+    item=retained(settings);ingest(settings,2)
+    p.initialize(settings.database);batch=p.new_batch(settings.database,True)
+    data=json.loads(batch['input_json'])
+    routed=asyncio.run(p.route_batch(settings.database,batch,data,synthetic_runner))
+    data=p.save_routing_snapshot(settings.database,batch,data,routed)
+    component=data['components'][0]
+    assert item['source_ids']==[1,2]
+    with Store(settings.database,read_only=True) as store:
+        assert store.conn.execute('SELECT count(*) FROM pipeline_routes WHERE raw_id IN (1,2)').fetchone()[0]==2
+        old_tracks=[json.loads(row[0])['primary_track_id'] for row in store.conn.execute(
+            'SELECT route_json FROM pipeline_routes WHERE raw_id IN (1,2) ORDER BY raw_id')]
+    assert component['track_ids'][0] in old_tracks
+    assert component['track_ids'][0] in [card['track_id'] for card in routed['tracks']]
+    supplement=p.extend_track_context(settings.database,component,{
+        'track_id':component['track_ids'][0],
+        'before_message_id':min(m['id'] for m in component['messages'])},curator=True)
+    assert not set(item['source_ids']).intersection(supplement['context_receipt']['read_source_ids'])
+    writer=p.extend_track_context(settings.database,component,{
+        'track_id':component['track_ids'][0],
+        'before_message_id':min(m['id'] for m in component['messages'])},curator=False)
+    assert not set(item['source_ids']).intersection(writer['context_receipt']['read_source_ids'])
+
+
+def test_curator_track_supplement_keeps_reserved_dialogue_unit_whole(settings):
+    item=retained(settings);ingest(settings,2)
+    p.initialize(settings.database);batch=p.new_batch(settings.database,True)
+    data=json.loads(batch['input_json'])
+    routed=asyncio.run(p.route_batch(settings.database,batch,data,synthetic_runner))
+    component=p.save_routing_snapshot(settings.database,batch,data,routed)['components'][0]
+    query={'track_id':component['track_ids'][0],
+           'before_message_id':min(m['id'] for m in component['messages'])}
+    with Store(settings.database) as store:
+        store.conn.execute('UPDATE pipeline_pending_materials SET source_ids_json=? WHERE id=?',
+                           (json.dumps([2]),item['id']))
+    blocked=p.extend_track_context(settings.database,component,query,curator=True)
+    assert not {1,2}.intersection(blocked['context_receipt']['read_source_ids'])
+    assert 1 in blocked['context_receipt']['omitted_unit_roots']
+    writer=p.extend_track_context(settings.database,component,query,curator=False)
+    assert 2 not in writer['context_receipt']['read_source_ids']
+    with Store(settings.database) as store:
+        store.conn.execute("UPDATE pipeline_pending_materials SET status='resolved' WHERE id=?",(item['id'],))
+    released=p.extend_track_context(settings.database,component,query,curator=True)
+    assert {1,2}.issubset(released['context_receipt']['read_source_ids'])
+
+
 def test_partial_batch_resume_never_rewrites_the_successful_event(settings):
     ingest(settings);ingest(settings,2)
     async def run(role,request):
@@ -131,6 +237,8 @@ def test_partial_batch_resume_never_rewrites_the_successful_event(settings):
     with Store(settings.database) as store:
         item=pending.entries(store.conn)[0]
         assert item['source_ids']==[1,2]
+        assert 'Writer 判断涉及 2 条原话的事件证据不足' in item['reason']
+        assert '同批已保存 1 条事件' in item['reason']
         existing=dict(store.conn.execute('SELECT item_id,body FROM fact_events').fetchone())
     pending.resume(settings.database,item['id']);calls=[]
     async def good(role,request):calls.append(role);return output_for(role,request)

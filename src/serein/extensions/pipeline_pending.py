@@ -1,7 +1,6 @@
 """Unfinished work stays out of memory and reserves its originals until settled."""
 from copy import deepcopy
 import json
-import re
 from uuid import uuid4
 
 from ..core.store import Store, Conflict, encode, digest, now
@@ -12,6 +11,11 @@ _UNFINISHED_BATCH_STATES=('pending','routing_only','retry_wait','needs_repair','
 
 
 def initialize(conn):
+    columns={row[1] for row in conn.execute('PRAGMA table_info(pipeline_attempts)')}
+    if columns and 'model' not in columns:
+        conn.execute('ALTER TABLE pipeline_attempts ADD COLUMN model TEXT')
+    if columns and 'prompt_chars' not in columns:
+        conn.execute('ALTER TABLE pipeline_attempts ADD COLUMN prompt_chars INTEGER')
     conn.execute('''CREATE TABLE IF NOT EXISTS pipeline_pending_materials(
         id INTEGER PRIMARY KEY AUTOINCREMENT, batch_id TEXT NOT NULL UNIQUE REFERENCES pipeline_batches(id) ON UPDATE CASCADE ON DELETE CASCADE,
         scope TEXT NOT NULL, status TEXT NOT NULL, kind TEXT NOT NULL,
@@ -254,6 +258,16 @@ def source_locator(messages):
                                'chars':len(longest.get('content','')),'preview':longest.get('content','')[:160]}}
 
 
+def resume_requires_replan(conn,row,data,ids):
+    # A completed cut that parked every original before Writer would be replayed verbatim.
+    if row['batch_status']!='done' or row['kind']!='writing' or row['status']!='open':
+        return False
+    if not ids or ids!={m['id'] for m in data.get('messages',[])}:
+        return False
+    return conn.execute("SELECT 1 FROM pipeline_jobs WHERE batch_id=? AND role GLOB 'event_writer:*' LIMIT 1",
+                        (row['batch_id'],)).fetchone() is None
+
+
 def entries(conn, *, limit=100):
     from . import pipeline as p
     compatible_revisions={p.runtime_revision(), p.PREVIOUS_UI_RUNTIME}
@@ -265,7 +279,8 @@ def entries(conn, *, limit=100):
         cards=data.get('routing_result',{}).get('tracks',data.get('tracks',[]))
         relevant={t for c in data.get('components',[]) if set(ids).intersection(m['id'] for m in c['messages']) for t in c.get('track_ids',[])}
         if relevant:cards=[c for c in cards if c.get('track_id') in relevant]
-        source=[m for m in data.get('routing_messages',[]) if m['id'] in ids]
+        pending_ids=set(ids)
+        source=[m for m in data.get('routing_messages',[]) if m['id'] in pending_ids]
         attempt=last_attempt(conn,row['batch_id'],data,compact=True)
         result.append({key:row[key] for key in ('id','batch_id','scope','status','kind','reason','updated_at')} |
             {'source_ids':ids,'originals':len(ids),'original_chars':sum(len(m['content']) for m in source),
@@ -273,6 +288,7 @@ def entries(conn, *, limit=100):
              'plan_compatible':data.get('contract')==p.CONTRACT and data.get('runtime_revision') in compatible_revisions,
              'can_archive':row['status']=='open' and row['batch_status'] in ('done',*_UNFINISHED_BATCH_STATES),
              'closure_receipt':_archive_receipt(conn,row['id']),
+             'resume_requires_replan':resume_requires_replan(conn,row,data,pending_ids),
              'can_skip':row['batch_status'] in ('pending','paused_failure','retry_wait','routing_only','needs_repair','waiting_materials'),
              'summary':'；'.join(str(c.get('subject',''))+': '+str(c.get('throughline','')) for c in cards)[:240],
              'last_attempt':dict(attempt) if attempt else None,
@@ -281,7 +297,7 @@ def entries(conn, *, limit=100):
 
 
 def last_attempt(conn,batch_id,data,*,compact=False,errors_only=False):
-    columns='a.id,a.attempt,a.created_at,a.error,length(a.output_text) AS output_chars,j.role' if compact else 'a.*,j.role'
+    columns='a.id,a.attempt,a.created_at,a.error,a.model,a.prompt_chars,length(a.output_text) AS output_chars,j.role' if compact else 'a.*,j.role'
     # A resumed completed batch gets a new ID; keep its previous output visible.
     seen=set()
     while batch_id and batch_id not in seen:
@@ -417,11 +433,18 @@ def _resumable(conn,pending_id,replan):
     if not p.runtime_compatible(data) and not replan:raise Conflict('版本已变化，请选择重新切分，不复用旧执行计划')
     if not ids or not ids.issubset(m['id'] for m in data.get('routing_messages',[])):
         raise Conflict('待处理原话不在完整冻结快照中')
-    for m in data.get('routing_messages',[]):
-        if m['id'] not in ids:continue
-        raw=conn.execute('SELECT * FROM raw_events WHERE id=?',(m['id'],)).fetchone()
-        if raw is None or _message_key(p.message(raw))!=_message_key(m):raise Conflict('待处理原话已变化')
-        if conn.execute('SELECT 1 FROM raw_processing WHERE raw_id=?',(m['id'],)).fetchone():raise Conflict('待处理原话已结算，不能重复写作')
+    if not replan and resume_requires_replan(conn,row,data,ids):
+        raise Conflict('这批切分已完成，原话全部暂缓，没有待补写的 Event。可以等待后续材料，或选择“重新切分，保留归线”。')
+    frozen={m['id']:_message_key(m) for m in data.get('routing_messages',[]) if m['id'] in ids}
+    originals=conn.execute('''SELECT r.*, rp.raw_id AS settled_id FROM raw_events r
+        LEFT JOIN raw_processing rp ON rp.raw_id=r.id WHERE r.id IN (SELECT value FROM json_each(?))''',
+        (row['source_ids_json'],))
+    checked=set()
+    for raw in originals:
+        if frozen.get(raw['id'])!=_message_key(p.message(raw)):raise Conflict('待处理原话已变化')
+        if raw['settled_id'] is not None:raise Conflict('待处理原话已结算，不能重复写作')
+        checked.add(raw['id'])
+    if checked!=ids:raise Conflict('待处理原话已变化')
     return row,data,ids
 
 
@@ -462,18 +485,24 @@ def resume(database,pending_id,*,replan=False):
             fresh.pop('components',None)
             if fresh.get('routing_result'):fresh['components']=p.components(database,fresh,fresh['routing_result'])
             store.conn.execute("INSERT INTO pipeline_batches(id,scope,input_json,status) VALUES (?,?,?,'pending')",(new_id,row['scope'],encode(fresh)))
-            # Copy only entire unchanged components. Partial components need
-            # Curator again, but always reuse the accepted Router snapshot.
-            for new_index,component in enumerate(fresh.get('components',[])):
-                for old_index,old in enumerate(data.get('components',[])):
-                    if replan or p._component_signature([component])!=p._component_signature([old]):continue
+            # Partial components need Curator again, but reuse the accepted Router snapshot.
+            if not replan:
+                old_components={p._component_signature([old]):(idx,old) for idx,old in enumerate(data.get('components',[]))}
+                for new_index,component in enumerate(fresh.get('components',[])):
+                    match=old_components.get(p._component_signature([component]))
+                    if match is None:continue
+                    old_index,old=match
                     fresh['components'][new_index]=deepcopy(old)
-                    for job in store.conn.execute('SELECT * FROM pipeline_jobs WHERE batch_id=? ORDER BY rowid',(batch_id,)).fetchall():
-                        if not re.match(rf'^(?:event_curator:{old_index}(?::context)?$|event_writer:{old_index}:)',job['role']):continue
+                    jobs=store.conn.execute('''SELECT role,request_json,output_json FROM pipeline_jobs
+                        WHERE batch_id=? AND (role IN (?,?) OR role GLOB ?) ORDER BY rowid''',
+                        (batch_id,f'event_curator:{old_index}',f'event_curator:{old_index}:context',f'event_writer:{old_index}:*'))
+                    for job in jobs:
                         req=json.loads(job['request_json']);req['batch_id']=new_id
                         role=job['role'].replace(':'+str(old_index),':'+str(new_index),1)
                         output=job['output_json']
-                        if output and (json.loads(output).get('evidence_sufficient') is False or '_host_curator_omission' in json.loads(output)):output=None
+                        if output:
+                            receipt=json.loads(output)
+                            if receipt.get('evidence_sufficient') is False or '_host_curator_omission' in receipt:output=None
                         store.conn.execute('INSERT INTO pipeline_jobs VALUES (?,?,?,?,?)',(new_id+':'+role,new_id,role,encode(req),output))
             store.conn.execute('UPDATE pipeline_batches SET input_json=? WHERE id=?',(encode(fresh),new_id))
             if row['batch_status']!='done':

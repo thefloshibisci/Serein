@@ -16,19 +16,21 @@ def next_ordinal(scope, cards):
     return max(numbers, default=0) + 1
 
 
-def assert_before(store, cards, before_id):
-    """Pre-routing cards must precede both the raw ID and the source clock."""
+def assert_before(store, cards, before_id, *, routed_ids=()):
+    """Only accepted turns in this batch can precede the frame by ID alone."""
     from . import pipeline as p
-    current=store.conn.execute('SELECT created_at FROM raw_events WHERE id=?',(before_id,)).fetchone()
+    current=store.conn.execute('SELECT source,session_id,created_at FROM raw_events WHERE id=?',(before_id,)).fetchone()
     if current is None:raise p.RoutingRecoveryError('Pre-routing source anchor is missing')
-    reference=datetime.fromisoformat(current[0].replace('Z','+00:00'))
+    reference=datetime.fromisoformat(current['created_at'])
     for card in cards:
         anchors=card.get('recent_source_message_ids')
         if not isinstance(anchors,list) or not anchors:
             raise p.RoutingRecoveryError('Pre-routing Track has no proved source anchors: '+card['track_id'])
         for key in anchors:
-            row=store.conn.execute('SELECT created_at FROM raw_events WHERE id=?',(key,)).fetchone() if type(key) is int else None
-            if row is None or key>=before_id or datetime.fromisoformat(row[0].replace('Z','+00:00'))>reference:
+            row=store.conn.execute('SELECT source,session_id,created_at FROM raw_events WHERE id=?',(key,)).fetchone() if type(key) is int else None
+            if (row is None or key>=before_id or
+                    (datetime.fromisoformat(row['created_at'])>reference and
+                     (key not in routed_ids or row[:2]!=current[:2]))):
                 raise p.RoutingRecoveryError('Pre-routing Track contains future source material: '+card['track_id'])
 
 
@@ -91,19 +93,23 @@ def load_tracks(store, source, session, before_id, message, *, lookback_days=3):
             from .pipeline_recovery import _frames
             producer=store.conn.execute('SELECT b.* FROM pipeline_route_provenance r '
                 'JOIN pipeline_batches b ON b.id=r.batch_id WHERE r.raw_id=?',(original['id'],)).fetchone()
-            historical=None;future_pending_frame=False
+            historical=None;frame_crosses_start=False
             if producer:
                 for frame in _frames(store.conn.execute('PRAGMA database_list').fetchone()[2],dict(producer)):
                     if original['id'] not in {m['id'] for m in frame['messages']}:continue
                     if (max(m['id'] for m in frame['messages'])>=before_id or
                             any(datetime.fromisoformat(m['created_at'].replace('Z','+00:00'))>reference for m in frame['messages'])):
-                        future_pending_frame=True
+                        frame_crosses_start=True
                         continue
                     historical=next((c for c in frame['tracks'] if c['track_id']==card['track_id']),None)
                     if historical:break
             if historical is None:
-                if future_pending_frame and store.conn.execute("SELECT 1 FROM pipeline_pending_materials WHERE batch_id=? AND status IN ('open','running')",(producer['id'],)).fetchone():
-                    continue  # Retained frames become recallable only after their whole source window.
+                if frame_crosses_start:
+                    # A foreign Track whose producer read past this point is not yet a candidate.
+                    if producer['scope'] != scope and card['origin_session_id'] != scope:
+                        continue
+                    if store.conn.execute("SELECT 1 FROM pipeline_pending_materials WHERE batch_id=? AND status IN ('open','running')",(producer['id'],)).fetchone():
+                        continue  # Retained frames become recallable only after their whole source window.
                 raise p.RoutingRecoveryError('No bounded historical pre-routing Track frame: '+card['track_id'])
             card=historical
             assert_before(store,[card],before_id)

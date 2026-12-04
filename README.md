@@ -1,5 +1,7 @@
 # Serein
 
+**[更新与问题日志](docs/issue-history.md)** · [排错指南](docs/troubleshooting.md) · [反馈问题](https://github.com/Yinglianchun/Serein/issues)
+
 <a href="https://github.com/DasterProkio/awesome-ai-companion">
   <img src="https://raw.githubusercontent.com/DasterProkio/awesome-ai-companion/main/assets/featured-in-awesome-ai-companion.png" alt="Featured in Awesome AI Companion" height="24">
 </a>
@@ -192,7 +194,7 @@ Track 不设按时间删除的期限。归线默认回看最近三天内实际�
 
 窗影由当前聊天主模型在换窗前明确写下，分成“我眼中的你”“我眼中的自己”和“这一窗发生的事”。醒来页的两张画像只读展示最新窗影的前两节，长文可展开，不需要手动编辑。它保存这一窗的视角，不生成 Scene，也不进入普通向量召回；关闭窗影功能会停用写入工具，但不会删除已有内容。
 
-开窗续接是另一项独立开关，默认关闭。在侧栏“换窗”页选择最新窗影、最近 10 条 Event、收藏的 Scene、自选 Event／Scene，以及最近或尚未整理的原话。两个续接入口在功能设置独立开关，可同时开启：默认在经过 Serein 网关的聊天中发送 `/resume`；开启 MCP 入口后，客户端也可调用只读 `resume` 工具。已通过指令加载本轮资料时，无须再次调用工具。新窗口使用独立的 `X-Serein-Window-ID`。换窗页可分页预览，读完全部资料后复制；资料仍来自当前实例。只有勾选的材料在明确触发后进入上下文，不会额外运行语义召回。
+开窗续接是另一项独立开关，默认关闭。在侧栏“换窗”页选择最新窗影、最近 Event 和最近 Scene（可分别设置 1–50 条，默认各 10 条）、收藏的 Scene、自选 Event／Scene，以及最近或尚未整理的原话。两个续接入口在功能设置独立开关，可同时开启：默认在经过 Serein 网关的聊天中发送 `/resume`；开启 MCP 入口后，客户端也可调用只读 `resume` 工具。已通过指令加载本轮资料时，无须再次调用工具。新窗口使用独立的 `X-Serein-Window-ID`。换窗页可分页预览，读完全部资料后复制；资料仍来自当前实例。只有勾选的材料在明确触发后进入上下文，不会额外运行语义召回。
 
 如果聊天界面、后端和换窗动作都由自己管理，还可以读取同一份结构化续接资料，通过 Codex App Server 新建 thread 并预装所选内容。这个示例不会让 Serein 网页直接控制 Codex，也不改写 Codex 会话文件；见 [Codex 换窗包接入说明](docs/codex-continuity-packet.md) 与 [示例目录](examples/codex-continuity-packet/README.md)。
 
@@ -296,13 +298,15 @@ bash scripts/one_click.sh
 
 OAuth 按规范只在 HTTPS 域名（或本机 localhost）上授权；直接使用公网 IP 的 HTTP 入口时，使用支持自定义请求头的静态 Key 方式。MCP OAuth 会自动发现授权端点，使用 PKCE；Gateway Key 只输入 Serein 自己的授权页，不放进服务器 URL、回调 URL或客户端名称。静态 MCP 与聊天 API 继续共用 Gateway Key，可从安装输出、`deploy/connection-guide.txt` 或 `deploy/secrets/api-token` 读取。主菜单 6 更换 Key 后，旧静态 Key 和已发放的 OAuth code/token 都会失效。模型厂商的 API Key 仅填在 **设置 → 模型**。
 
-新窗口需要独立的 `X-Serein-Window-ID`；未填写时使用默认会话，共用召回冷却。开启开窗续接后，可自选带入最近 1–50 条原话；“最近原话”和“尚未整理的原话”互斥，打开一个会关闭另一个。命令方式在经过网关的聊天中发送 `/resume`，也可以在指令后接上想聊的话；MCP 方式调用 `resume` 并读完全部分页。两个入口可独立开启或同时开启，侧栏“换窗”可预览资料。[模型与客户端配置](docs/model-settings.md)
+聊天接入只需 Base URL 和 Gateway Key。客户端可选 Chat Completions 或 OpenAI Responses。若上游要求通过 Responses 同时使用推理和工具，在客户端切换聊天协议，并在 Serein 选择支持 Responses 的上游模型。有能力自动传窗口 ID 的客户端可用 `X-Serein-Window-ID` 区分续接会话。网关自动召回冷却和心绪由实例共用。开启开窗续接后，可自选带入最近 1–50 条原话；“最近原话”和“尚未整理的原话”互斥，打开一个会关闭另一个。命令方式在经过网关的聊天中发送 `/resume`，也可以在指令后接上想聊的话；MCP 方式调用 `resume` 并读完全部分页。两个入口可独立开启或同时开启，侧栏“换窗”可预览资料。[模型与客户端配置](docs/model-settings.md)
 
 ### 导入、备份与升级
 
 进入安装目录运行 `se`，选择 **1 · 拉取上游代码并重建**：用 Git 拉取 `main` 的最新提交，准备完成后停止本实例、按选择备份、更新源码并重新构建启动。无需发布 Release 或发行包；已成功安装同一提交时不重复构建。数据、配置、Key 和用户自建文件保留，Git 拉取失败不会停服。首次安装时，菜单 1 提供全新安装与旧库迁移引导。旧下载包脚本需一次性接入，详见[自动拉取上游更新](docs/interactive-install.md#自动拉取上游更新)。
 
 网页支持聊天记录、Operit 记忆备份，以及 **64 MiB 以内的旧 Ombre tar / tar.gz 备份**。也可输入运行 Serein 的机器上的旧库路径，预览后在浏览器一键导出所选旧库 ZIP。先预览再确认，后台进度可暂停、续跑；旧边只用程序规则转换为五种关系；不确定项保留原记录并报告，不生成泛“相关”边。早期版本未正确转换的旧边，可在一键菜单 **8 · 旧边转换补救** 单独补跑，详见[补救说明](docs/interactive-install.md#旧边转换补救)。旧“自我锚点”正文不迁入，心绪状态与备忘照旧，流动的“自我”由窗影承接。[导入格式](docs/file-imports.md)
+
+已有手写卡片和引用原话时，可以通过 MCP 逐张导入为 Scene。字段说明、跨会话绑定和可直接发送的 JSON 见[手写卡批量导入接口](docs/scene-card-import.md)。
 
 旧 Ombre 公开版的梦境与暗房按原格式随完整旧库迁入：梦境读取 `state/dreams/`，暗房读取 `state/darkroom/entries.jsonl` 及相关状态文件，**不要求 `diary.db`**。备份必须包含 `state`；只带 `buckets` 的备份无法补齐梦境和暗房。
 

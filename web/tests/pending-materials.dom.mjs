@@ -24,7 +24,8 @@ const item={id:17,batch_id:'synthetic',status:'open',kind:'writing',reason:'Synt
 globalThis.fetch=async(url,options={})=>{
   requests.push({url,body:options.body?JSON.parse(options.body):null});let result;
   if(url.endsWith('/pending/17'))result={id:17,batch_id:'synthetic',messages:[{id:101,role:'user',content:'SYNTHETIC_ORIGINAL'},
-    {id:102,role:'assistant',content:'L'.repeat(2000)}],last_attempt:{output_text:'SYNTHETIC_BAD_OUTPUT'}};
+    {id:102,role:'assistant',content:'L'.repeat(2000)}],last_attempt:{id:2,output_text:'SYNTHETIC_LATEST_OUTPUT'},
+    last_error:{id:1,error:'Synthetic earlier error',output_text:'SYNTHETIC_BAD_OUTPUT'}};
   else if(url.endsWith('/resume-pending'))result={status:busy?'busy':'resumed'};
   else if(url.endsWith('/next'))result={status:'queued'};
   else if(url.endsWith('/status'))result={pending_materials:[{...item,status:archived?'archived_only':skipped?'resolved_skipped':'resolved',resolved_event_ids:skipped||archived?[]:['event-synthetic']}]};
@@ -36,14 +37,18 @@ globalThis.fetch=async(url,options={})=>{
   return {ok:true,json:async()=>structuredClone(result)};
 };
 const button=text=>[...document.querySelectorAll('button')].find(node=>node.textContent===text);
-async function render(status){if(root)await act(async()=>root.unmount());requests.length=0;skipped=false;archived=false;await act(async()=>{root=mount({status,pending_materials:[item]});});}
+async function render(status,attempts=[],pending=item){if(root)await act(async()=>root.unmount());requests.length=0;skipped=false;archived=false;await act(async()=>{root=mount({status,attempts,pending_materials:[pending]});});}
 async function click(text){await act(async()=>{button(text).click();});}
 after(async()=>{if(root)await act(async()=>root.unmount());dom.window.close();stop();for(const c of channels){c.port1.close();c.port2.close();}globalThis.MessageChannel=NativeChannel;await rm(directory,{recursive:true,force:true});});
 test('pending summaries do not fetch originals until explicitly opened',async()=>{
   await render();assert.match(document.body.textContent,/已切分待补写/);assert(!requests.length);
   assert.match(document.body.textContent,/book-chat/);assert.match(document.body.textContent,/raw:101/);assert.match(document.body.textContent,/FIRST_SNIPPET/);
   assert(!document.body.textContent.includes('SYNTHETIC_ORIGINAL'));
-  await click('查看原话与最后输出');assert.match(document.body.textContent,/SYNTHETIC_BAD_OUTPUT/);assert.match(document.body.textContent,/SYNTHETIC_ORIGINAL/);
+  await click('查看原话与最后输出');assert.match(document.body.textContent,/SYNTHETIC_ORIGINAL/);
+  const detail=document.querySelector('.pending-material-detail');
+  assert.equal(detail.querySelector('.pending-output').textContent,'SYNTHETIC_LATEST_OUTPUT');
+  const previous=[...detail.querySelectorAll('details')].find(node=>node.querySelector('summary')?.textContent==='查看上一次错误');
+  assert(!previous.open);assert.match(previous.textContent,/SYNTHETIC_BAD_OUTPUT/);
   assert.equal(document.querySelectorAll('.pending-originals article').length,2);
   assert.equal(document.querySelector('.pending-originals article pre').textContent,'SYNTHETIC_ORIGINAL');
 });
@@ -55,6 +60,15 @@ test('continuing a pending item sends its id and starts work only after resume',
 test('a busy pipeline does not start another task',async()=>{
   await render();busy=true;await click('从失败步骤继续');busy=false;assert(!requests.some(r=>r.url.endsWith('/next')));assert.match(document.body.textContent,/整理正在运行/);
 });
+
+test('a fully deferred cut offers inspection and explicit replanning',async()=>{
+  await render('idle',[],{...item,resume_requires_replan:true});
+  assert.match(document.querySelector('.pending-material [role=status]').textContent,/本批原话全部暂缓/);
+  assert(!button('继续整理这批材料')&&!button('从失败步骤继续'));
+  assert(!button('查看原话与最后输出').disabled);
+  await click('重新切分，保留归线');
+  assert.deepEqual(requests[0].body,{pending_id:17,replan:true});
+});
 test('smaller batches require preview and an explicit confirmation',async()=>{
   await render();await click('按更小材料重新整理');assert(!requests.some(r=>r.url.endsWith('/rebatch')));await click('确认拆小并整理');assert.deepEqual(requests.find(r=>r.url.endsWith('/rebatch')).body,{batch_id:'synthetic',max_input_chars:5000,confirm:'REBATCH_PIPELINE_BATCH'});
 });
@@ -65,6 +79,24 @@ test('locating the longest original opens its complete text and focuses the corr
   const message=document.querySelector('[data-raw-id="102"]');
   assert.equal(message.querySelector('details').open,true);
   assert.equal(message.querySelector('pre').textContent.length,2000);
+});
+
+test('attempt history shows the recorded model and prompt and opens only its own batch',async()=>{
+  const attempt={id:42,batch_id:'synthetic',role:'track_router:0',model:'previous-model',prompt_chars:90000,
+    attempt:1,output_chars:0,error:'Upstream returned HTTP 400'};
+  await render('completed',[attempt]);
+  const history=document.querySelector('summary').parentElement;
+  history.open=true;
+  assert.match(history.textContent,/上游拒绝了归线请求/);
+  assert.match(history.textContent,/previous-model/);
+  assert(history.textContent.includes((90000).toLocaleString()));
+  assert.match(history.textContent,/本批 2 条原话/);
+  assert.equal(requests.length,0);
+  await click('查看最长原话');
+  assert.equal(document.activeElement.dataset.rawId,'102');
+  await render('completed',[{...attempt,batch_id:'other',model:null,prompt_chars:null}]);
+  assert.equal(button('查看最长原话'),undefined);
+  assert(!document.querySelector('summary').parentElement.textContent.includes('请求提示词'));
 });
 
 test('skipping is limited to the selected batch and requires a preview plus confirmation',async()=>{
@@ -214,6 +246,7 @@ test('an archive error stays in the visible dialog and does not claim completion
 
 test('a running task still permits material inspection while preventing competing recovery actions',async()=>{
   await render('running');
+  assert.match(document.querySelector('.pending-material [role=status]').textContent,/后台正在整理/);
   for(const label of ['从失败步骤继续','重新切分，保留归线','按更小材料重新整理','跳过本批，保留原话'])assert.equal(button(label).disabled,true);
   await click('查看原话与最后输出');assert.equal(requests.length,1);
 });
@@ -280,4 +313,39 @@ test('MCP completion dismisses a pending confirmation instead of leaving a finis
   assert.equal(document.querySelector('.pending-finish-dialog').open,false);
   assert.equal(document.querySelectorAll('.pending-material').length,0);
   assert(!requests.some(request=>request.url.endsWith('/archive-pending')));
+});
+
+test('queued and individually running materials explain the lock beside their recovery controls',async()=>{
+  for(const [status,itemStatus,reason] of [['queued','open','后台整理已排队'],['idle','running','本批已在处理中']]){
+    await render(status,[],{...item,status:itemStatus});
+    assert(document.querySelector('.pending-material [role=status]').textContent.includes(reason));
+    assert(button('从失败步骤继续').disabled);
+    await click('从失败步骤继续');
+    assert.equal(requests.length,0);
+    assert(!button('查看原话与最后输出').disabled);
+  }
+});
+
+test('a deferred batch can continue and gives immediate feedback while the request is pending',async()=>{
+  await render('idle',[],{...item,last_attempt:{role:'event_curator',output_chars:950}});
+  const cardStatus=()=>document.querySelector('.pending-material [role=status]').textContent;
+  assert.match(cardStatus(),/可以继续/);
+  assert(!button('从失败步骤继续'));
+  let finish;
+  const originalFetch=globalThis.fetch;
+  globalThis.fetch=async(...args)=>{
+    if(args[0].endsWith('/resume-pending'))await new Promise(resolve=>{finish=resolve;});
+    return originalFetch(...args);
+  };
+  try{
+    await click('继续整理这批材料');
+    assert.match(cardStatus(),/正在处理刚才的操作/);
+    assert(button('继续整理这批材料').disabled);
+    assert(!button('查看原话与最后输出').disabled);
+  }finally{
+    await act(async()=>finish?.());
+    globalThis.fetch=originalFetch;
+  }
+  assert.deepEqual(requests[0].body,{pending_id:17,replan:false});
+  assert.match(document.body.textContent,/event-synthetic/);
 });
