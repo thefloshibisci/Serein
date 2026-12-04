@@ -259,7 +259,7 @@ test('unfinished short chats stay actionable in one list until explicitly finish
   assert.equal(document.querySelector('.pending-materials__waiting'),null);
   assert(!document.body.textContent.includes('等后续'));assert(!document.body.textContent.includes('等待后续'));assert(!document.body.textContent.includes('不需要你处理'));
   assert.match(document.querySelector('.pending-material h4').textContent,/待办 18 · 已切分待补写/);
-  assert(button('从失败步骤继续'));assert(button('重新切分，保留归线'));
+  assert(button(parked.last_attempt?.error?'从失败步骤继续':'继续整理这批材料'));assert(button('重新切分，保留归线'));
   assert(button('只保留原话'));assert.match(document.body.textContent,/MCP/);
   await act(async()=>{root.unmount();root=mount({status:'idle',pending_materials:[parked,item]});});
   assert.match(document.body.textContent,/有 2 批材料待处理/);assert.equal(document.querySelectorAll('.pending-materials > .pending-material').length,2);
@@ -347,5 +347,5 @@ test('a deferred batch can continue and gives immediate feedback while the reque
     globalThis.fetch=originalFetch;
   }
   assert.deepEqual(requests[0].body,{pending_id:17,replan:false});
-  assert.match(document.body.textContent,/event-synthetic/);
+  assert.match(document.body.textContent,/已恢复这批材料/);assert.equal(document.querySelectorAll('.pending-material').length,0);
 });

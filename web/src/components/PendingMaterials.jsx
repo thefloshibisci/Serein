@@ -142,12 +142,12 @@ export function PendingMaterials({work,onChange,onStatus,id,active=true}) {
     }catch(e){setError(e.message);}finally{setBusy(false);}
   }
   const open=items.filter(item=>['open','running'].includes(item.status));
-  const lastOutput=detail?.last_error||detail?.last_attempt;
+  const lastOutput=detail?.last_attempt||detail?.last_error;
   const attempts=(work??observedWork)?.attempts||[];
   const attemptBatch=attempts.length?items.find(item=>item.batch_id===attempts[0].batch_id):null;
   const longest=attemptBatch?.locator?.longest_message;
   return <section id={id} className="settings-group pending-materials" aria-label="待处理材料" tabIndex={-1}><div className="settings-group__heading"><h3>待处理材料</h3>
-    <p>先核对是哪段聊天，再处理这一批。这里保留原话、错误输出与已完成步骤，尚未补写的内容不会作为新 Event 保存。</p></div>
+    <p>可以在这里处理，也可以让已连接 MCP 的助手处理。这里保留原话、错误输出与已完成步骤，尚未补写的内容不会作为新 Event 保存。</p></div>
     {attempts.length>0&&<details><summary>模型返回与纠错记录</summary>
       {attemptBatch&&<p>本批 {attemptBatch.originals} 条原话，共 {attemptBatch.original_chars.toLocaleString()} 字符
         {longest&&<>{` · 最长一条 ${longest.chars.toLocaleString()} 字符 `}<button type="button" className="settings-link"
@@ -172,7 +172,7 @@ export function PendingMaterials({work,onChange,onStatus,id,active=true}) {
         {item.locator.longest_message&&<p className="pending-material__meta">最长原话：{roleNames[item.locator.longest_message.role]||item.locator.longest_message.role} · raw:{item.locator.longest_message.id} · {item.locator.longest_message.chars.toLocaleString()} 字符{' '}
           <button type="button" className="settings-link" disabled={loadingId===item.id} onClick={()=>read(item.id,item.locator.longest_message.id)}>定位这条原话</button></p>}
       </>}
-      {item.reason!==item.last_attempt?.error&&<p className="pending-material__reason">{displayPipelineReason(item.reason)}</p>}
+      {!item.waiting_for_continuation&&item.reason!==item.last_attempt?.error&&<p className="pending-material__reason">{displayPipelineReason(item.reason)}</p>}
       {item.last_attempt&&<p>最后步骤：<AttemptSummary attempt={item.last_attempt}/></p>}
       <p className="pending-material__reason" role="status">{waitMessage||(item.resume_requires_replan?'本批原话全部暂缓。可以等待后续材料，也可以重新切分。':'可以继续整理这批材料。')}</p>
       <div className="settings-actions"><button type="button" disabled={loadingId===item.id} onClick={()=>read(item.id)}>{loadingId===item.id?'正在读取原话…':'查看原话与最后输出'}</button>

@@ -432,7 +432,7 @@ def _resumable(conn,pending_id,replan):
     data=json.loads(row['input_json']);ids=set(json.loads(row['source_ids_json']))
     if not p.runtime_compatible(data) and not replan:raise Conflict('版本已变化，请选择重新切分，不复用旧执行计划')
     if not ids or not ids.issubset(m['id'] for m in data.get('routing_messages',[])):
-        raise Conflict('待处理原话不在完整冻结快照中')
+        raise Conflict('待处理原话已变化，不在完整冻结快照中')
     if not replan and resume_requires_replan(conn,row,data,ids):
         raise Conflict('这批切分已完成，原话全部暂缓，没有待补写的 Event。可以等待后续材料，或选择“重新切分，保留归线”。')
     frozen={m['id']:_message_key(m) for m in data.get('routing_messages',[]) if m['id'] in ids}
