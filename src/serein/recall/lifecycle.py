@@ -132,7 +132,7 @@ def _restored_missing(conn, store, tables, semantic):
     return False
 
 
-def _reconcile(database, index, *, writable, semantic):
+def _reconcile(database, index, *, writable, semantic, guard=None):
     # mode=rw cannot create an artifact. Validating on this connection also lets
     # SQLite recover its own hot rollback journal after an interrupted cleanup.
     # The lock order matches refresh_index: index, then canonical read snapshot.
@@ -158,7 +158,23 @@ def _reconcile(database, index, *, writable, semantic):
                             marks = ','.join('?' for _ in batch)
                             conn.execute(f'DELETE FROM {table} WHERE {column} IN ({marks})', batch)
         missing = _restored_missing(conn, reader.store, tables, semantic)
-        conn.commit()
+        conn.commit()  # Preserve durable deletion evidence even on concurrent restore.
+        if guard is not None:
+            state, version, identities = guard
+            if state.versions()[0] != version:
+                # Discard the old canonical snapshot
+                # and validate only deletion membership and restored coverage.
+                reader.store.conn.rollback()
+                version, index_version = state.versions()
+                reader.store.conn.execute('BEGIN')
+                if (confirmed_deleted(reader.store) != deleted or
+                        _restored_missing(conn, reader.store, tables, semantic) != missing or
+                        state.versions() != (version, index_version)):
+                    raise ConcurrentMemoryChange('Memory changed during index maintenance; retry recall')
+            if (_stat(database)[:2], _stat(index)[:2]) != identities:
+                raise ConcurrentMemoryChange('Memory changed during index maintenance; retry recall')
+            if state.versions()[0] != version:
+                raise ConcurrentMemoryChange("Memory changed during index maintenance; retry recall")
         return len(victims), missing
 
 
@@ -206,7 +222,7 @@ def reconcile_deleted(settings):
                 removed, missing = _reconcile(database, index, writable=settings.writable,
                                                semantic=bool(settings.embedding))
                 if state.versions()[0] != version or _stat(database)[:2] != identities[0]:
-                    raise ValueError('Memory changed during index maintenance; retry recall')
+                    raise ConcurrentMemoryChange('Memory changed during index maintenance; retry recall')
                 state.missing = missing
                 checked = True
             finally:
@@ -216,14 +232,31 @@ def reconcile_deleted(settings):
             checked = token != state.token
             removed = 0
             if checked:
-                removed, missing = _reconcile(database, index, writable=settings.writable,
-                                               semantic=bool(settings.embedding))
-                # Never approve an incomplete restored snapshot after a
-                # canonical writer committed during maintenance. Retry on the
-                # next request; no provider request has started at this point.
-                if state.versions()[0] != versions[0] or _stat(database)[:2] != identities[0]:
-                    state.token = None
-                    raise ValueError('Memory changed during index maintenance; retry recall')
+                state.token = None
+                removed, missing = _reconcile(database, index, writable=True,
+                    semantic=bool(settings.embedding), guard=(state, versions[0], identities))
+                # Keep the pre-scan token, never mask a later commit.
+                if state.versions()[0] != versions[0]:
+                    token = None
                 state.token, state.missing = token, missing
         _require_preparation(state.missing)
         return {'removed': removed, 'checked': checked}
+
+
+class ConcurrentMemoryChange(ValueError):
+    """A concurrent commit invalidated the maintenance snapshot."""
+
+
+def check_before_recall(settings, deadline_at=None):
+    """Retry only pre-provider maintenance. Never accept an unstable snapshot."""
+    import time
+    started = time.monotonic()
+    for delay in (0.02, 0.05, None):
+        try:
+            return reconcile_deleted(settings)
+        except ConcurrentMemoryChange:
+            current = time.monotonic()
+            if (delay is None or current + delay >= started + 0.4 or
+                    (deadline_at is not None and current + delay >= deadline_at)):
+                raise
+            time.sleep(delay)
