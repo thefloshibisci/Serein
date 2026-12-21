@@ -36,8 +36,8 @@ class Recall:
             raise ValueError('Unsupported recall ablation')
         if method not in {"lexical", "semantic"} or not 1 <= limit <= 100:
             raise ValueError("Invalid recall method or limit")
-        from .lifecycle import reconcile_deleted
-        reconcile_deleted(self.settings)
+        from .lifecycle import check_before_recall
+        check_before_recall(self.settings, deadline_at)
         if surface_only and (mode != "lookup" or method != "lexical"):
             raise ValueError("surface_only is reserved for lexical lookup")
         query = Query(text, topic, intent, mode, tuple(exclude_ids), tuple(delivered_ids), user_utterance)
@@ -203,8 +203,8 @@ class Recall:
                 "status": "matched" if result["selected_refs"] else "no_match"}
 
     def find_arc(self, text, limit=5):
-        from .lifecycle import reconcile_deleted
-        reconcile_deleted(self.settings)
+        from .lifecycle import check_before_recall
+        check_before_recall(self.settings, deadline_at)
         keywords = list(dict.fromkeys(text.split()))
         matches, ranks = {}, Counter()
         match_mode = 'all_terms'
