@@ -204,7 +204,7 @@ class Recall:
 
     def find_arc(self, text, limit=5):
         from .lifecycle import check_before_recall
-        check_before_recall(self.settings, deadline_at)
+        check_before_recall(self.settings)
         keywords = list(dict.fromkeys(text.split()))
         matches, ranks = {}, Counter()
         match_mode = 'all_terms'
