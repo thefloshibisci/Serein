@@ -585,7 +585,8 @@ def test_optional_jobs_use_selected_models(deployment,monkeypatch):
     captured=[]
     async def complete(model,payload,**options):
         captured.append(model['model'])
-        assert payload['thinking']=={'type':'disabled'} and 'extra_body' not in payload
+        # Generic synthetic OpenAI endpoint has no declared reasoning control.
+        assert not {'thinking','reasoning','enable_thinking','extra_body'}.intersection(payload)
         return {'choices':[{'message':{'content':'{"status":"ok"}'}}]}
     monkeypatch.setattr('serein.model_runtime.complete',complete)
     result=asyncio.run(jobs.dreams.client.chat.completions.create(model='stale',messages=[],extra_body={'thinking':{'type':'disabled'}}))
@@ -649,7 +650,8 @@ def test_deepseek_tool_requests_fill_only_missing_reasoning_content_without_muta
      {'reasoning':{'effort':'none'}}),
     ({'model':'ordinary','base_url':'https://provider.example/v1','protocol':'openai'},{}),
 ])
-def test_persona_task_replaces_legacy_thinking_with_provider_option(deployment,monkeypatch,model,expected):
+@pytest.mark.parametrize('task',['persona','dreams'])
+def test_persona_task_replaces_legacy_thinking_with_provider_option(deployment,monkeypatch,model,expected,task):
     import asyncio
     from serein.model_runtime import TaskClient
     settings,_=deployment;captured=[]
@@ -659,7 +661,7 @@ def test_persona_task_replaces_legacy_thinking_with_provider_option(deployment,m
         captured.append(payload)
         return {'choices':[{'message':{'content':'{}'}}]}
     monkeypatch.setattr('serein.model_runtime.complete',complete)
-    asyncio.run(TaskClient(settings.database,'persona').create(messages=[],
+    asyncio.run(TaskClient(settings.database,task).create(messages=[],
         extra_body={'thinking':{'type':'disabled'}},response_format={'type':'json_object'}))
     private={key:captured[0][key] for key in ('thinking','reasoning','enable_thinking') if key in captured[0]}
     assert private==expected

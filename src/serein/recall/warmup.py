@@ -1,7 +1,7 @@
 """Prepare existing vector values in memory before live HTTP accepts requests.
 
 This never prepares an index, generates embeddings or records a recall. Only
-the exact-value vector decoder is shared with requests; visibility is not cached.
+vector inputs are reused; visibility is rechecked on each request.
 """
 
 import asyncio
@@ -142,6 +142,33 @@ def prepare(settings, *, budget_seconds=30.0):
                         receipt['invalid_vectors'] += 1
                     else:
                         receipt['vectors'] += 1
+            _check_deadline(deadline)
+            import jieba
+            jieba.initialize()
+            _check_deadline(deadline)
+            if len(owners) >= 100:
+                stamps = {row['id']: row['stamp'] for row in index.execute(
+                    "SELECT id,stamp FROM documents WHERE kind IN ('event','scene')")
+                    if row['id'] in owners}
+                typed_surface._vector_rows(index, stamps, passages)
+                for row in typed_surface._document_payloads(canonical, stamps):
+                    _check_deadline(deadline)
+                    typed_surface._document_stamp(row['id'], row['kind'], row['revision'],
+                        row['title'], row['body_md'], row['metadata_json'])
+                from .policy import RecallPolicy
+                from .germany.memory_recall.observed_entities import _term_pattern
+                policy_path = RecallPolicy.from_config(selected.recall).germany_policy_file
+                if policy_path:
+                    profile_file = Path(policy_path)
+                    entity_path = json.loads(profile_file.read_text()).get('entity_database')
+                    if entity_path and (profile_file.parent / entity_path).is_file():
+                        entities = _connect(stack, profile_file.parent / entity_path, deadline)
+                        for row in entities.execute('SELECT DISTINCT entity_text FROM observed_entities LIMIT 8192'):
+                            _check_deadline(deadline)
+                            term = row[0]
+                            if term and len(term) <= 128 and not any('一' <= ch <= '鿿' for ch in term):
+                                _term_pattern(term)
+                _check_deadline(deadline)
             receipt.update(status='warmed', reason='existing_vectors_only')
     except _DeadlineReached:
         receipt.update(status='partial', reason='time_budget')
