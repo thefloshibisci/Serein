@@ -336,13 +336,16 @@ def new_batch(database,include_recent,clock=None,*,retry_repair=False):
                 if {item['id'] for item in stable}.intersection(omitted_today):
                     continue
                 with latest.identity_scope(identity(database)):
+                    routing_error=None
                     try:
                         tracks,ordinal=track_state.load_tracks(store,source,session,eligible[0]['id'],task_message,
                                                                lookback_days=policy.get('track_lookback_days',3))
-                    except RoutingRecoveryError:
+                    except RoutingRecoveryError as error:
                         tracks=[];ordinal=track_state.next_ordinal(scope,[{'track_id':row[0]} for row in store.conn.execute('SELECT id FROM pipeline_tracks')])
+                        routing_error=str(error)
                 recent=[task_message(row) for row in store.conn.execute('SELECT * FROM raw_events WHERE source=? AND session_id=? AND id<? AND julianday(created_at)<=julianday(?) ORDER BY id DESC LIMIT 6',(source,session,eligible[0]['id'],eligible[0]['created_at']))][::-1]
                 data={'contract':CONTRACT,'runtime_revision':runtime_revision(),'input_policy':policy,'messages':stable,'parked':parked,'routing_messages':eligible,'tracks':tracks,'next_track_ordinal':ordinal,'scope':scope,'source':source,'recent':recent,'day':watermark.date().isoformat(),'settlement_watermark':watermark.isoformat()}
+                if routing_error:data['routing_evidence_error']=routing_error
                 key='pipeline:'+digest(encode(data))
                 existing=store.conn.execute('SELECT status FROM pipeline_batches WHERE id=?',(key,)).fetchone()
                 if existing:continue
@@ -507,6 +510,8 @@ def mark_needs_repair(database,batch,error,*,settlement=False):
                     '无法恢复原计划时，明确作废本批计划并重新归线。' if settlement else
                     '归线材料需要修复；原话和已完成步骤保留。修复后点击“重新校验并继续”。')}
     if settlement:detail['repair_kind']='event_settlement'
+    elif str(error)=='cached route JSON is invalid' or str(error).startswith('invalid cached Track card: '):
+        detail['repair_kind']='cache_only'
     with Store(database) as store,store.transaction(immediate=True):
         store.conn.execute("UPDATE pipeline_batches SET status='needs_repair',result_json=? WHERE id=?",(encode(detail),batch['id']))
         data=json.loads(batch['input_json'])
@@ -2066,11 +2071,7 @@ async def _advance_frozen(database,*,include_recent=False,runner=None,retry_repa
             if router_jobs(database,batch):
                 routed=await route_batch(database,batch,data,runner)
             else:
-                try:
-                    routed=None if data.get('ignore_route_cache') else cached_route_result(database,data)
-                except RoutingRecoveryError:
-                    if 'components' in data:raise
-                    routed=None
+                routed=None if data.get('ignore_route_cache') else cached_route_result(database,data)
                 if routed is None:
                     if data.get('routing_evidence_error'):
                         raise RoutingRecoveryError(data['routing_evidence_error'])
@@ -2282,20 +2283,32 @@ async def _flush_routes_frozen(database):
         if scope in held:continue
         units=flushable_dialogue_units(messages,now=current)
         if len(units)<5:continue
+        # Only skip wholly cached units. Partial cache is visible repair evidence,
+        # never permission to reroute a suffix using a made-up envelope boundary.
+        partial=any(any(m['id'] in cached for m in u) and not all(m['id'] in cached for m in u) for u in units)
         units=[u for u in units if not all(m['id'] in cached for m in u)]
         if not units:continue
         messages=[row for unit in units for row in unit]
         with Store(database) as store:
             with latest.identity_scope(identity(database)):
+                routing_error=None
                 try:
                     tracks,ordinal=track_state.load_tracks(store,source,session,messages[0]['id'],task_message,
                                                            lookback_days=config['policy'].get('track_lookback_days',3))
-                except RoutingRecoveryError:
+                except RoutingRecoveryError as error:
                     tracks=[];ordinal=track_state.next_ordinal(scope,[{'track_id':row[0]} for row in store.conn.execute('SELECT id FROM pipeline_tracks')])
+                    routing_error=str(error)
             recent=[task_message(r) for r in store.conn.execute('SELECT * FROM raw_events WHERE source=? AND session_id=? AND id<? AND julianday(created_at)<=julianday(?) ORDER BY id DESC LIMIT 6',(source,session,messages[0]['id'],messages[0]['created_at']))][::-1]
             data={'contract':CONTRACT,'runtime_revision':runtime_revision(),'input_policy':config['policy'],'routing_messages':messages,'tracks':tracks,'next_track_ordinal':ordinal,'scope':scope,'recent':recent,'day':current.astimezone(TZ).date().isoformat()}
+            if routing_error:data['routing_evidence_error']=routing_error
             key='route:'+digest(encode(data));batch={'id':key,'scope':scope,'input_json':encode(data)}
             store.conn.execute("INSERT OR IGNORE INTO pipeline_batches(id,scope,input_json,status) VALUES (?,?,?,'routing_only')",(key,scope,batch['input_json']))
+        if routing_error:
+            mark_needs_repair(database,batch,RoutingRecoveryError(routing_error))
+            continue
+        if partial:
+            mark_needs_repair(database,batch,RoutingRecoveryError('Partially cached dialogue unit; review the complete frozen envelope.'))
+            continue
         try:await _publish_routes(database,batch,data)
         except RoutingRecoveryError as error:mark_needs_repair(database,batch,error)
         except PausedBatch as error:pending_materials.park(database,batch,error)
@@ -2313,44 +2326,43 @@ async def scheduled_advance(database):
     return await execute(database,'pipeline',lambda:_scheduled_advance(database),scheduled=True)
 
 
-def _auto_unstick(database):
-    """Automatically rebuild unrouted holds and retry transient model pauses once."""
-    with Store(database,read_only=True) as store:
-        unrouted=[row['id'] for row in store.conn.execute(
-            "SELECT b.id FROM pipeline_batches b WHERE b.status='needs_repair' AND "+SCOPE_HEAD+
-            " AND NOT EXISTS (SELECT 1 FROM pipeline_jobs j WHERE j.batch_id=b.id AND (j.role LIKE 'event_curator:%' OR j.role LIKE 'event_writer:%'))")]
-        paused=[row['id'] for row in store.conn.execute(
-            "SELECT b.id FROM pipeline_batches b WHERE b.status='paused_failure' AND "+SCOPE_HEAD)]
-        retained=list(store.conn.execute(
-            "SELECT pm.id,b.status FROM pipeline_pending_materials pm JOIN pipeline_batches b ON b.id=pm.batch_id "
-            "WHERE pm.status='open' AND b.status IN ('waiting_materials','done')"))
-    from .pipeline_recovery import _rebuild
-    for batch_id in unrouted:
-        try:_rebuild(database,batch_id)
-        except Exception:pass
-    for batch_id in paused:
-        key='auto_retry:'+batch_id
-        with Store(database,read_only=True) as store:
-            if store.conn.execute('SELECT 1 FROM background_state WHERE name=?',(key,)).fetchone():continue
+def _recover_bad_cache(database):
+    """One scheduled rebuild per unchanged set of originals, never a history reset."""
+    from ..pipeline_source_guard import assert_readable
+    from .pipeline_recovery import _rebuild, _recovery_scope
+    with Store(database, read_only=True) as store:
+        candidates = list(store.conn.execute(
+            "SELECT b.id FROM pipeline_batches b WHERE b.status='needs_repair' AND " + SCOPE_HEAD +
+            " AND json_extract(b.result_json,'$.repair_kind')='cache_only' ORDER BY " + QUEUE_ORDER))
+    for row in candidates:
+        batch_id = row['id']
         try:
-            retry_batch(database,batch_id)
-            with Store(database) as store:store.conn.execute('INSERT OR IGNORE INTO background_state VALUES (?,?)',(key,encode({'at':now()})))
-        except Exception:pass
-    for pending_id,batch_status in retained:
-        key='auto_pending:'+str(pending_id)
-        with Store(database,read_only=True) as store:
-            if store.conn.execute('SELECT 1 FROM background_state WHERE name=?',(key,)).fetchone():continue
-        try:
-            pending_materials.resume(database,pending_id,replan=batch_status!='done')
-            with Store(database) as store:store.conn.execute('INSERT OR IGNORE INTO background_state VALUES (?,?)',(key,encode({'at':now()})))
-        except Exception:pass
+            with Store(database) as store, store.transaction(immediate=True):
+                batch, data, routing, stable = _recovery_scope(store,batch_id)
+                detail = json.loads(batch['result_json'] or '{}')
+                if (batch['status']!='needs_repair' or detail.get('repair_kind')!='cache_only'
+                        or not runtime_compatible(data) or data['scope']!=batch['scope']
+                        or any(k in data for k in ('components','routing_result','rebuild_of',
+                            'routing_evidence_error','isolation_parent','isolated_groups','recovery_downgrade'))
+                        or store.conn.execute('SELECT 1 FROM pipeline_jobs WHERE batch_id=?',(batch_id,)).fetchone()):
+                    continue
+                assert_readable(store.conn, data)
+                if len(routing)!=len(stable) or routing!=stable:
+                    continue
+                key='auto_cache_repair:'+digest(encode([data['scope'], sorted(m['id'] for m in stable)]))
+                claim=store.conn.execute('INSERT OR IGNORE INTO background_state VALUES (?,?)',
+                                         (key,encode({'batch_id':batch_id,'at':now()})))
+                if not claim.rowcount:continue
+            return _rebuild(database,batch_id,auto_cache=True)
+        except (ValueError,TypeError,KeyError,IndexError):
+            continue  # Keep the existing visible hold for manual review.
 
 
 async def _scheduled_advance(database):
     if not read_settings(database)['pipeline']['auto_enabled']:
         return {'status':'auto_paused'}
     initialize(database)
-    _auto_unstick(database)
+    _recover_bad_cache(database)
     await flush_routes(database)
     current=datetime.now(TZ);day=current.date().isoformat()
     if current.hour<3:return {'status':'waiting_settlement_window'}

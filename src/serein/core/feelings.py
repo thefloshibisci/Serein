@@ -23,8 +23,10 @@ def unit_number(value, name):
 
 
 def access_status(store, doc):
-    if not doc or doc['lifecycle'] == 'deleted' or store.conn.execute(
-            'SELECT 1 FROM deletions WHERE document_id=?', (doc['id'],)).fetchone():
+    # A historical tombstone alone is not current state after an explicit restore.
+    # A missing or currently deleted owner still revokes every frozen revision.
+    if not doc or doc['lifecycle'] == 'deleted' or not store.conn.execute(
+            "SELECT 1 FROM documents WHERE id=? AND lifecycle!='deleted'", (doc['id'],)).fetchone():
         return 'unavailable'
     meta = doc['metadata']
     if meta.get('locked') or meta.get('visibility') in ('locked', 'deleted'):

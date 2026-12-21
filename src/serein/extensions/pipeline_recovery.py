@@ -437,12 +437,21 @@ async def recover_batch(database, batch_id, action, confirm, max_input_chars=Non
     return await execute(database, 'pipeline', operation)
 
 
-def _rebuild(database, batch_id, *, recovery_action=None, max_input_chars=None, resume_pending_id=None):
+def _rebuild(database, batch_id, *, recovery_action=None, max_input_chars=None, resume_pending_id=None, auto_cache=False):
     from . import pipeline as p
     p.initialize(database)
     with Store(database) as store, store.transaction(immediate=True):
         from . import pipeline_groups as groups
         candidate=store.conn.execute('SELECT input_json FROM pipeline_batches WHERE id=?',(batch_id,)).fetchone()
+        if auto_cache:
+            from ..pipeline_source_guard import assert_readable
+            held, frozen, routing, stable = _recovery_scope(store,batch_id)
+            assert_readable(store.conn,frozen)
+            if (json.loads(held['result_json'] or '{}').get('repair_kind')!='cache_only'
+                    or frozen.get('routing_evidence_error') or routing!=stable
+                    or not p.runtime_compatible(frozen) or 'rebuild_of' in frozen
+                    or store.conn.execute('SELECT 1 FROM pipeline_jobs WHERE batch_id=?',(batch_id,)).fetchone()):
+                raise Conflict('Automatic repair eligibility changed')
         container=bool(candidate and json.loads(candidate[0]).get('isolated_groups'))
         prepared=None;retired_children=[];completed_children=[]
         if container:
@@ -538,6 +547,7 @@ def _rebuild(database, batch_id, *, recovery_action=None, max_input_chars=None, 
         audit = {'status': 'superseded_repair', 'replacement_batch_id': replacement,
                  'confirmed_at': now(), 'previous_result': previous_result,
                  'discarded_route_cache': cache}
+        if auto_cache:audit['automatic_cache_repair']=True
         if container:
             audit.update(completed_batch_ids=completed_children,superseded_child_batch_ids=[c['id'] for c in retired_children])
         if fresh.get('recovery_downgrade'):
