@@ -126,6 +126,86 @@ def _rows_for_ids(conn, statement, identifiers):
         yield from conn.execute(statement.format(','.join('?' for _ in batch)), batch)
 
 
+# Cache only the vector rows for a matching index generation. Never reuse
+# canonical visibility decisions, query, ranking or final response.
+_ROW_LOCK = Lock()
+_ROW_STATE = {}
+
+
+def clear_vector_rows():
+    with _ROW_LOCK:
+        if "db" in _ROW_STATE:
+            _ROW_STATE["db"].close()
+        _ROW_STATE.clear()
+
+
+def _read_vectors(conn, stamps, passages):
+    def decode(row):
+        try:
+            return _decode_vector(row['embedding'])
+        except (TypeError, ValueError):
+            return None
+    whole = [(r['id'], decode(r)) for r in _rows_for_ids(conn,
+             'SELECT id,embedding FROM vectors WHERE id IN ({})', stamps)]
+    parts = []
+    if passages:
+        for r in _rows_for_ids(conn,
+                'SELECT * FROM passages WHERE document_id IN ({}) AND embedding IS NOT NULL', stamps):
+            if stamps.get(r['document_id']) == r['stamp']:
+                parts.append((r['document_id'], {k:r[k] for k in
+                    ('ordinal','start_offset','end_offset','text')}, decode(r)))
+    return whole, parts
+
+
+def _vector_rows(conn, stamps, passages):
+    import sqlite3
+    import os
+    path = conn.execute('PRAGMA database_list').fetchone()[2]
+    if not path or conn.in_transaction or len(stamps) < 100:
+        return _read_vectors(conn, stamps, passages)
+    with _ROW_LOCK:
+        # data_version is comparable only on the same SQLite connection.
+        # Replace the watcher on atomic swaps, process changes or file changes.
+        stat = os.stat(path)
+        identity = (os.getpid(), path, stat.st_dev, stat.st_ino)
+        state = _ROW_STATE
+        if state.get('identity') != identity:
+            if 'db' in state:
+                state['db'].close()
+            state.clear()
+            db = sqlite3.connect(Path(path).as_uri()+'?mode=ro', uri=True, check_same_thread=False)
+            db.row_factory = sqlite3.Row
+            state.update(identity=identity, db=db)
+        db = state['db']
+        version = db.execute('PRAGMA data_version').fetchone()[0]
+        key = (version, stat.st_mtime_ns, stat.st_ctime_ns, passages, stat.st_size)
+        if state.get('key') == key and stamps.items() <= state['stamps'].items():
+            if state['stamps'] == stamps:
+                return state['rows']
+            # Startup may have warmed a superset; reapply live eligibility.
+            return tuple([r for r in group if r[0] in stamps] for group in state['rows'])
+        state.pop('key', None)
+        state.pop('rows', None)
+        rows = _read_vectors(db, stamps, passages)
+        if (len(rows[0])+len(rows[1]) <= _VECTOR_CACHE_LIMIT and
+                version == db.execute('PRAGMA data_version').fetchone()[0]):
+            state.update(key=key, rows=rows, stamps=dict(stamps))
+        return rows
+
+
+def _score(query, stored):
+    if not hasattr(math, 'sumprod'):
+        return round(_dot(query, stored), 4)
+    try:
+        value = math.sumprod(query, stored)
+        # Reuse original arithmetic near rounding boundaries or for unusual data.
+        if abs(value) <= 1.001 and abs(value*10000 - round(value*10000)) < .49999:
+            return round(value, 4)
+    except (OverflowError, ValueError):
+        pass
+    return round(_dot(query, stored), 4)
+
+
 class Snapshot:
     def __init__(self, search, query, policy, embedding, cutoff, use_passages, settings):
         self.search, self.query = search, query
@@ -228,31 +308,17 @@ class Snapshot:
                 meta.get('date') or meta.get('created') or doc['created_at'] or meta.get('updated_at') or '')
             self.catalog[doc['id']] = {'owner_kind': doc['kind'], 'title': doc['title'], 'body': body,
                 'memory_date': str(day), 'recallable': obj['surface_state']['can_surface']}
-        for row in _rows_for_ids(search.conn,
-                'SELECT id,embedding FROM vectors WHERE id IN ({})', self.catalog):
-            if row['id'] in self.catalog:
-                try:
-                    stored_vector = _decode_vector(row['embedding'])
-                except (TypeError, ValueError, json.JSONDecodeError):
-                    self.suppressed['invalid_whole_vector'] += 1
-                    continue
-                if len(stored_vector) == len(vector):
-                    self.whole[row['id']] = round(_dot(vector,stored_vector),4)
-        if use_passages and search.has_passages:
-            for row in _rows_for_ids(search.conn,
-                    'SELECT * FROM passages WHERE document_id IN ({}) AND embedding IS NOT NULL', stamps):
-                if row['document_id'] not in stamps or row['stamp'] != stamps[row['document_id']]:
-                    continue
-                try:
-                    stored_vector = _decode_vector(row['embedding'])
-                except (TypeError, ValueError, json.JSONDecodeError):
-                    self.suppressed['invalid_passage_vector'] += 1
-                    continue
-                if len(stored_vector) != len(vector):
-                    continue
-                self.passages.setdefault(row['document_id'], []).append({k:row[k] for k in
-                    ('ordinal','start_offset','end_offset','text') } | {
-                    'score': round(_dot(vector,stored_vector),4)})
+        whole, parts = _vector_rows(search.conn, stamps, bool(use_passages and search.has_passages))
+        for key, stored_vector in whole:
+            if stored_vector is None:
+                self.suppressed['invalid_whole_vector'] += 1
+            elif len(stored_vector) == len(vector):
+                self.whole[key] = _score(vector, stored_vector)
+        for key, part, stored_vector in parts:
+            if stored_vector is None:
+                self.suppressed['invalid_passage_vector'] += 1
+            elif len(stored_vector) == len(vector):
+                self.passages.setdefault(key, []).append({**part, 'score': _score(vector, stored_vector)})
         for rows in self.passages.values():
             rows.sort(key=lambda row:(-row['score'],row['ordinal']))
         self.cue_allowed=set()

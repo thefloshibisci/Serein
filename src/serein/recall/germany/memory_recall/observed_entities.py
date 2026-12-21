@@ -28,6 +28,15 @@ def _term_pattern(term: str):
 def _term_spans(text: str, term: str, *, limit: int=8) -> list[tuple[int, int]]:
     if not text or not term:
         return []
+    if len(term) > len(text):
+        return []
+    ideograph = re.search(r'[一-鿿]', term)
+    if ideograph and ideograph[0] not in text:
+        return []
+    # Literal CJK ideographs have no IGNORECASE variants or ASCII boundaries.
+    if limit == 1 and re.fullmatch(r'[一-鿿]+',term):
+        start=text.find(term)
+        return [] if start < 0 else [(start,start+len(term))]
     return [match.span() for match in list(_term_pattern(term).finditer(text))[:limit]]
 
 def _query_intent(query: str) -> tuple[str, str]:

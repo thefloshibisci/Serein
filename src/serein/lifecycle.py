@@ -22,6 +22,8 @@ async def lifespan(application):
             await asyncio.gather(*tasks,return_exceptions=True)
         from .recall.lifecycle import close_monitors
         close_monitors(application.settings.database)
+        from .recall.typed_surface import clear_vector_rows
+        clear_vector_rows()
 
 
 async def index_job(settings):
