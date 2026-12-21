@@ -17,11 +17,13 @@ from fastapi import APIRouter, HTTPException, Header, BackgroundTasks, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from ..deployment import read_settings, task_model, chat_models, client_model_id
 from ..chat_context import ClientContext
+from ..chat_trimming import trim_dialogue
 from ..model_runtime import request_for, AnthropicStream, complete, UpstreamError, safe_upstream_http_error
 from ..core.store import digest, encode, Conflict
 from .. import chat_resume
 from ..chat_observation import ChatObservation, recall_summary
 from ..chat_archive import prepare_turn, archive_turn, archive_user_turn
+from .anthropic_messages import dialogue as messages_dialogue, wire_request as messages_wire, messages_stream
 from .responses import ResponseInput, assistant_output, previous_tool_turn, remember_tool_turn, response_stream
 
 
@@ -147,20 +149,41 @@ def routes(settings, services, auth):
             rows = [{'id':state['upstream']['model'], 'object':'model', 'owned_by':'configured-upstream'}]
         return {'object':'list', 'data':rows}
 
+    @router.get('/anthropic/v1/models')
+    def anthropic_models():
+        rows = []
+        for row in models()['data']:
+            model = task_model(settings.database, 'chat', requested=row['id'])
+            if model and model.get('protocol') == 'anthropic':
+                rows.append({'id': row['id'], 'display_name': row['name'], 'type': 'model',
+                             'created_at': '1970-01-01T00:00:00Z'})
+        return {'data': rows, 'has_more': False, 'first_id': rows[0]['id'] if rows else None,
+                'last_id': rows[-1]['id'] if rows else None}
+
+    @router.post('/anthropic/v1/messages')
+    @router.post('/v1/messages')
     @router.post('/v1/chat/completions')
     @router.post('/v1/responses')
     async def chat(body: dict, request: Request, background_tasks: BackgroundTasks, x_serein_window_id: str = Header(default=''),
                    x_ombre_session_id: str = Header(default='')):
         observation = ChatObservation(settings.database)
         responses = request.url.path.endswith('/responses')
+        anthropic = request.url.path.endswith('/messages')
         try:
             return await run_chat(body, background_tasks, x_serein_window_id, x_ombre_session_id, observation,
-                                  responses=responses)
+                                  responses=responses, anthropic=anthropic)
         except asyncio.CancelledError:
             observation.finish('interrupted', reason='client_disconnected')
             raise
         except HTTPException as exc:
             observation.finish('failed', reason=str(exc.detail))
+            if anthropic:
+                detail = exc.detail if isinstance(exc.detail, dict) else {'message': str(exc.detail)}
+                kind = {401:'authentication_error', 403:'permission_error', 404:'not_found_error',
+                        413:'request_too_large', 429:'rate_limit_error', 529:'overloaded_error'}.get(
+                    exc.status_code, 'invalid_request_error' if exc.status_code < 500 else 'api_error')
+                return JSONResponse({'type':'error', 'error':{'message':detail['message'], 'type':kind}},
+                                    status_code=exc.status_code, headers=exc.headers)
             if responses:
                 detail = exc.detail if isinstance(exc.detail, dict) else {'message': str(exc.detail)}
                 return JSONResponse({'error': {'message': detail['message'], 'code': detail.get('code'),
@@ -171,11 +194,13 @@ def routes(settings, services, auth):
             observation.finish('failed', reason='request_failed')
             raise
 
-    async def run_chat(body, background_tasks, x_serein_window_id, x_ombre_session_id, observation, responses):
+    async def run_chat(body, background_tasks, x_serein_window_id, x_ombre_session_id, observation, responses, anthropic=False):
         body = deepcopy(body)
         options = body.pop('serein', {})
         native = ResponseInput(body) if responses else None
-        incoming = native.messages if responses else body.get('messages')
+        original_messages_request = deepcopy(body) if anthropic else None
+        incoming = (messages_dialogue(body, context) if anthropic else
+                    native.messages if responses else body.get('messages'))
         if not responses and (not isinstance(incoming, list) or not incoming or any(not isinstance(item, dict) for item in incoming)):
             raise HTTPException(400, 'messages must be a nonempty list of messages')
         if not isinstance(options, dict) or options.keys() - {'memory','window_id','delivered_ids'}:
@@ -201,7 +226,9 @@ def routes(settings, services, auth):
             if not model:
                 raise HTTPException(503, 'Configure upstreams and models in Settings')
             return model
-        model = chat_model() if responses else None
+        model = chat_model() if responses or anthropic else None
+        if anthropic and model.get('protocol') != 'anthropic':
+            raise HTTPException(400, 'Select an Anthropic Messages upstream for this endpoint')
         if responses and model.get('protocol') == 'anthropic':
             raise HTTPException(400, 'Select an OpenAI-compatible upstream that supports /v1/responses')
         history_prefix = (body.get('previous_response_id') or '') if responses else ''
@@ -235,16 +262,20 @@ def routes(settings, services, auth):
             background_tasks.add_task(run_queued_image_turn, settings, queued)
             observation.payload['image_transcription'] = {'status':'scheduled','mode':'async',
                 'images':len(archive_input['user']['attachments'])}
-        if not responses:
+        if model is None:
             model = chat_model()
         upstream_session = {'go_session_id': explicit_window} if model.get('opencode_go_session') else {}
         if responses:
             upstream_session['responses'] = True
+        elif not anthropic:
+            upstream_session['map_reasoning_effort'] = True
         cache_contract={'model':{k:v for k,v in model.items() if k!='api_key'}, 'memory':use_memory,
                         'operit':state['upstream']['operit_enabled'], 'identity':state['identity'],
                         'features':state['features'],'assignments':state['assignments'], 'resume':state['resume'],
                         'eyes_fallback':image_receipt.get('fallback') == 'text_only',
                         'clock':state['clock']}
+        if anthropic:
+            cache_contract['anthropic_messages'] = True
         if responses:
             cache_contract['responses'] = [body.get('previous_response_id'),body.get('conversation'),body.get('instructions')]
         cache_window = window_id + ':' + digest(encode(cache_contract)) if window_id else uuid4().hex
@@ -334,11 +365,21 @@ def routes(settings, services, auth):
                 context.pending_turn_injections[cache_window][snapshot_key]['resume_items'] = resume_items
                 context.pending_turn_injections[cache_window][snapshot_key]['resume_snapshot'] = resume_snapshot
                 context.pending_turn_injections[cache_window][snapshot_key]['recall_observation'] = summary
+        if state['upstream']['context_trim_enabled'] and not resume_snapshot:
+            # Clip only the outgoing view. Archive and continuation matching
+            # continue to use the client's original input.
+            stateless = not native or (
+                not any(key in body for key in ('previous_response_id', 'conversation', 'prompt'))
+                and all(item.get('type', 'message') == 'message' and
+                        item.get('role') in ('system', 'developer', 'user', 'assistant')
+                        for item in native.items))
+            if stateless:
+                body['messages'] = trim_dialogue(body['messages'], state['upstream']['context_keep_turns'])
         if responses:
             prepared = body.pop('messages')
             if 'input' in body or prepared:
                 body['input'] = native.wire_input(prepared)
-        else:
+        elif not anthropic:
             context._restore_cached_reasoning_content(cache_window,body['messages'])
         observation.prepared(selected, summary, recall_state=recall_state, replayed=replay)
         receipt_id = observation.receipt_id
@@ -359,7 +400,7 @@ def routes(settings, services, auth):
             if resume_snapshot:
                 chat_resume.remember(services, window_id, resume_snapshot)
             if window_id:
-                if not responses:
+                if not responses and not anthropic:
                     context._update_reasoning_cache(cache_window,message)
                 context._update_turn_injection_snapshot_after_assistant(cache_window,
                     {'turn_injection_snapshot':{'snapshot_key':snapshot_key}},message)
@@ -395,10 +436,22 @@ def routes(settings, services, auth):
                 observation.finish('failed', reason='response_'+str(result['status']))
         if not body.get('stream'):
             try:
-                result = await complete(model,body,window_id=window_id,**upstream_session)
+                if anthropic:
+                    url, headers, payload = messages_wire(model, original_messages_request, body['messages'], context)
+                    timeout = httpx.Timeout(model.get('request_timeout_seconds', 120), connect=15, pool=15)
+                    async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as client:
+                        response = await client.post(url, headers=headers, json=payload)
+                        if not response.is_success:
+                            raise UpstreamError(response)
+                        result = response.json()
+                    message = context._anthropic_response_body_to_openai_message(result)
+                    if message is None:
+                        raise ValueError('Upstream returned no assistant message')
+                else:
+                    result = await complete(model,body,window_id=window_id,**upstream_session)
                 if responses:
                     finish_response(result)
-                else:
+                elif not anthropic:
                     message = result['choices'][0]['message']
             except (UpstreamError, httpx.HTTPStatusError) as exc:
                 if headers_out['X-Serein-Resume']=='loaded' and chat_resume.context_limit(exc.response):
@@ -410,7 +463,10 @@ def routes(settings, services, auth):
             if not responses:
                 completed(message)
             return JSONResponse(result,headers=headers_out,background=background_tasks)
-        url,headers,payload = request_for(model,body,window_id=window_id,**upstream_session)
+        if anthropic:
+            url, headers, payload = messages_wire(model, original_messages_request, body['messages'], context)
+        else:
+            url,headers,payload = request_for(model,body,window_id=window_id,**upstream_session)
         client = httpx.AsyncClient(timeout=120,follow_redirects=False)
         try:
             response = await client.send(client.build_request('POST',url,headers=headers,json=payload),stream=True)
@@ -430,6 +486,10 @@ def routes(settings, services, auth):
         if responses:
             return StreamingResponse(response_stream(response,client,finish_response,observation),
                 media_type='text/event-stream',headers=headers_out,background=background_tasks)
+        if anthropic:
+            return StreamingResponse(messages_stream(response, client, AnthropicStream(model['model']), context,
+                                                    completed, observation),
+                                     media_type='text/event-stream', headers=headers_out, background=background_tasks)
         async def chunks():
             stream_state={'message':{'role':'assistant','content':'','reasoning_content':''},'tool_calls_by_index':{}}
             converter=AnthropicStream(model['model']) if model.get('protocol')=='anthropic' else None

@@ -1,3 +1,4 @@
+import { Copy } from "@phosphor-icons/react";
 import { useEffect, useRef, useState } from "react";
 import { instanceSettings } from "../storage/instanceStore.js";
 import {UpstreamSettings} from "./UpstreamSettings.jsx";
@@ -24,8 +25,14 @@ const taskLinks = {
   reranker:{href:"https://cloud.siliconflow.cn/i/NCXr2PLP",label:"硅基流动（邀请链接）"},
 };
 
+function CopyButton({label,disabled,onClick}) {
+  return <button type="button" className="gateway-copy" aria-label={label} title={label}
+    disabled={disabled} onClick={onClick}><Copy size={20} aria-hidden="true" /></button>;
+}
+
 function GatewayConnection() {
-  const baseUrl = `${window.location.origin}/v1`;
+  const origin = window.location.origin;
+  const endpoints = [["OpenAI", "/v1"], ["Anthropic", "/anthropic"]];
   const [status, setStatus] = useState("");
   const [working, setWorking] = useState(false);
 
@@ -88,17 +95,22 @@ function GatewayConnection() {
 
   return <section className="settings-group" aria-label="聊天客户端接入">
     <div className="settings-group__heading"><h3>聊天客户端接入</h3></div>
-    <div className="settings-field"><span>Base URL</span><code>{baseUrl}</code>
-      <button type="button" disabled={working} onClick={()=>copy("Base URL", async()=>baseUrl)}>复制 Base URL</button>
-    </div>
-    <div className="settings-field"><span>Gateway Key</span><span aria-label="密钥已隐藏">••••••••••••</span>
-      <div className="settings-actions">
-        <button type="button" disabled={working} onClick={()=>copy("Gateway Key", async()=>{
+    {endpoints.map(([name,path])=><div className="settings-field gateway-address" key={name}>
+      <span>{name} Base URL</span>
+      <div className="gateway-value">
+        <code>{origin}<wbr/>{path}</code>
+        <CopyButton label={`复制 ${name} 地址`} disabled={working} onClick={()=>copy(name+" Base URL", async()=>origin+path)}/>
+      </div>
+    </div>)}
+    <div className="settings-field gateway-address"><span>Gateway Key</span>
+      <div className="gateway-value">
+        <code aria-label="密钥已隐藏">••••••••••••</code>
+        <CopyButton label="复制 Gateway Key" disabled={working} onClick={()=>copy("Gateway Key", async()=>{
           const {key} = await requestKey("copy");
           if (typeof key !== "string" || !key) throw new Error("未取得 Gateway Key。");
           return key;
-        })}>复制 Gateway Key</button>
-        <button type="button" disabled={working} onClick={rotate}>更换 Gateway Key</button>
+        })}/>
+        <button type="button" className="settings-link" aria-label="更换 Gateway Key" disabled={working} onClick={rotate}>更换</button>
       </div>
     </div>
     {status && <p role="status">{status}</p>}
@@ -109,6 +121,14 @@ export function ModelSettings({page,onOpenEventGuide,onOpenPipeline,onOpenCatalo
   recallThreshold,setRecallThreshold,candidateThresholdDraft,setCandidateThresholdDraft,
   passageDraft,setPassageDraft}) {
   const [config,setConfig]=useState(null);
+  const [contextKeepTurns,setContextKeepTurns] = useState(null);
+  const [contextTrimDraft,setContextTrimDraft] = useState(null);
+  const contextTrimEnabled = contextTrimDraft ?? config?.upstream.context_trim_enabled ?? false;
+  const keepTurns = contextKeepTurns ?? config?.upstream.context_keep_turns ?? 20;
+  const trimChanged = contextTrimEnabled !== (config?.upstream.context_trim_enabled ?? false)
+    || (contextTrimEnabled && Number(keepTurns) !== (config?.upstream.context_keep_turns ?? 20));
+  const [trimStatus,setTrimStatus]=useState("");
+  const [reuseExistingVectors, setReuseExistingVectors] = useState(false);
   const [indexDraft,setIndexDraft]=useState({});
   const [cooldownDraft,setCooldownDraft]=useState({});
   const cooldownMode=cooldownDraft.cooldown_mode ?? config?.recall?.cooldown_mode ?? 'rounds';
@@ -120,21 +140,25 @@ export function ModelSettings({page,onOpenEventGuide,onOpenPipeline,onOpenCatalo
   const passagesEnabled=passageDraft.passages_enabled ?? config?.recall?.passages_enabled ?? false;
   const passageMinChars=passageDraft.passage_min_chars ?? config?.recall?.passage_min_chars ?? 500;
   const threshold=recallThreshold ?? config?.recall?.direct_threshold ?? 0.65;
-  const bodyCandidateThreshold=candidateThresholdDraft.body_candidate_threshold ?? config?.recall?.body_candidate_threshold ?? 0.50;
-  const cueCandidateThreshold=candidateThresholdDraft.cue_candidate_threshold ?? config?.recall?.cue_candidate_threshold ?? 0.55;
-  const directPoolLimit=candidateThresholdDraft.direct_pool_limit ?? config?.recall?.direct_pool_limit ?? 20;
-  const validThreshold=threshold!=='' && Number.isFinite(Number(threshold)) && Number(threshold)>=0 && Number(threshold)<=1;
-  const validCandidateThresholds=[bodyCandidateThreshold,cueCandidateThreshold].every(value=>
-    value!=='' && Number.isFinite(Number(value)) && Number(value)>=0 && Number(value)<=1);
   const upstreamForm=useRef(null);
   const [agentDraft,setAgentDraft]=useState(null);
   const [status,setStatus]=useState("");
-  const [busy,setBusy]=useState(false);
+  const [working,setBusy]=useState(false);
+  const [savingCount,setSavingCount]=useState(0);
+  const [autoStatus,setAutoStatus]=useState("");
+  const [saveErrors,setSaveErrors]=useState({});
+  const [dreamDraft,setDreamDraft]=useState({});
+  const saveQueue=useRef({tail:Promise.resolve(),version:0});
+  const savedModelIds=useRef(new Set());
+  const busy=working||savingCount>0;
+  function rememberCatalog(value) {
+    savedModelIds.current=new Set([...value.models,...upstreamModels(value.upstreams || [])].map(model=>model.id));
+  }
   const [pendingWork,setPendingWork]=useState(null);
   const pendingCount=pendingWork?.pending_materials?.filter(item=>['open','running'].includes(item.status)).length||0;
   useEffect(()=>{
     let active=true;
-    instanceSettings().then(value=>{if(active)setConfig(value);}).catch(error=>{if(active)setStatus(error.message);});
+    instanceSettings().then(value=>{if(active){rememberCatalog(value);setConfig(value);}}).catch(error=>{if(active)setStatus(error.message);});
     const saved=event=>setConfig(current=>current?{...current,settings_version:event.detail.settings_version,recall:event.detail.recall,features:event.detail.features,pipeline:current.pipeline}:current);
     window.addEventListener('serein:settings-saved',saved);
     return()=>{active=false;window.removeEventListener('serein:settings-saved',saved);};
@@ -159,7 +183,57 @@ export function ModelSettings({page,onOpenEventGuide,onOpenPipeline,onOpenCatalo
     const state=await readIndexStatus();
     setConfig(current=>({...current,index_status:state}));
   }
-  function option(key,value) {setConfig(current=>({...current,upstream:{...current.upstream,[key]:value}}));}
+  function saveConfiguration(section,key,value,onSaved) {
+    if(working)return;
+    const queue=saveQueue.current;
+    setSavingCount(count=>count+1);
+    setAutoStatus("保存中…");
+    queue.version=Math.max(queue.version,config.settings_version);
+    queue.tail=queue.tail.then(async()=>{
+      try {
+        const result=await instanceSettings({expected_version:queue.version,[section]:{[key]:value}});
+        queue.version=result.settings_version;
+        setConfig(current=>({...current,settings_version:result.settings_version,
+          memory_ready:result.memory_ready,index_status:result.index_status,
+          [section]:{...current[section],[key]:result[section][key]},
+          upstream:{...current.upstream,...(section==='upstream'?{[key]:result.upstream[key]}:{}),
+            memory_enabled:result.upstream.memory_enabled}
+        }));
+        onSaved?.();
+        setSaveErrors(current=>{const next={...current};delete next[key];return next;});
+        setAutoStatus("已保存");
+      } catch(error){setSaveErrors(current=>({...current,[key]:error.message}));}
+      finally{setSavingCount(count=>count-1);}
+    });
+  }
+  function option(key,value) {saveConfiguration('upstream',key,value);}
+  function chooseModel(key,value) {
+    if(value&&!savedModelIds.current.has(value)){
+      setConfig(current=>({...current,assignments:{...current.assignments,[key]:value}}));
+      setAutoStatus("此模型尚未保存，请先到「模型」页保存上游与模型。");
+      return;
+    }
+    saveConfiguration('assignments',key,value);
+  }
+  function clearField(setDraft,key,submitted) {
+    setDraft(current=>{
+      if(current[key]!==submitted)return current;
+      const next={...current};delete next[key];return next;
+    });
+  }
+  function saveNumber(section,key,input,saved,setDraft,scale=1) {
+    if(input.value===String(saved)){
+      setSaveErrors(current=>{const next={...current};delete next[key];return next;});
+      setAutoStatus("");
+      return;
+    }
+    if(input.value===''||!input.validity.valid){
+      setSaveErrors(current=>({...current,[key]:`请输入 ${input.min} 到 ${input.max} 之间的有效数字。`}));
+      return;
+    }
+    const submitted=input.value;
+    saveConfiguration(section,key,Number(submitted)/scale,()=>clearField(setDraft,key,submitted));
+  }
   function pipelineOption(key,value) {
     setPipelineDraft(current=>({...current,[key]:value}));
     setConfig(current=>({...current,pipeline:{...current.pipeline,[key]:value}}));
@@ -179,36 +253,38 @@ export function ModelSettings({page,onOpenEventGuide,onOpenPipeline,onOpenCatalo
     });
     return {models,upstreams:upstreamsForSave(config.upstreams || [],upstreamForm.current),assignments:config.assignments};
   }
-  async function save(event,catalogOnly=false) {
-    event.preventDefault();setBusy(true);setStatus("");
+  async function saveTrim() {
+    if (busy || !trimChanged) return;
+    setTrimStatus("");
+    if (contextTrimEnabled && (!Number.isInteger(Number(keepTurns)) || Number(keepTurns)<1 || Number(keepTurns)>200)) {
+      setTrimStatus("保留轮数需填写 1 到 200 之间的整数。");
+      return;
+    }
+    setBusy(true);
     try {
-      const modelsAndAssignments=modelChanges();
-      if(catalogOnly){
-        const result=await instanceSettings({expected_version:config.settings_version,...modelsAndAssignments});
-        setConfig(current=>({...current,settings_version:result.settings_version,models:result.models,upstreams:result.upstreams,assignments:result.assignments,
-          memory_ready:result.memory_ready,index_status:result.index_status,
-          upstream:{...current.upstream,memory_enabled:result.memory_ready?current.upstream.memory_enabled:result.upstream.memory_enabled}}));
-        setStatus("上游、模型与各功能的模型选择已保存。");
-        return;
-      }
-      if(!validThreshold)throw new Error('召回阈值需填写 0 到 1 之间的数字。');
-      if(!validCandidateThresholds)throw new Error('候选扩展门槛需填写 0 到 1 之间的数字。');
-      if(directPoolLimit===''||!Number.isInteger(Number(directPoolLimit))||Number(directPoolLimit)<6||Number(directPoolLimit)>100)
-        throw new Error('候选池上限需填写 6 到 100 之间的整数。');
-      if(passageMinChars===''||!Number.isInteger(Number(passageMinChars))||Number(passageMinChars)<1||Number(passageMinChars)>100000)
-        throw new Error('长文起切字数需填写 1 到 100000 之间的整数。');
-      for(const [value,max,label] of [[embeddingBatchSize,64,'向量每批条数'],[embeddingConcurrency,4,'向量请求并发数']])
-        if(value===''||!Number.isInteger(Number(value))||Number(value)<1||Number(value)>max)throw new Error(`${label}需填写 1 到 ${max} 之间的整数。`);
-      for (const key of ['cooldown_rounds','cooldown_hours']) {
-        if (key in cooldownDraft && (!Number.isInteger(Number(cooldownDraft[key])) || Number(cooldownDraft[key]) < 1 || Number(cooldownDraft[key]) > 10000))
-          throw new Error('冷却轮数与小时数需填写 1 到 10000 之间的整数。');
-      }
-      const result=await instanceSettings({expected_version:config.settings_version,...modelsAndAssignments,dream:config.dream,
-        recall:{...passageDraft,...Object.fromEntries(Object.entries(cooldownDraft).map(([key,value])=>[key,key==='cooldown_mode'?value:Number(value)])),...Object.fromEntries(Object.entries(indexDraft).map(([key,value])=>[key,key==='index_catch_up'?value:Number(value)])),...('passage_min_chars' in passageDraft?{passage_min_chars:Number(passageMinChars)}:{}),
-          ...(recallThreshold!==null?{direct_threshold:Number(threshold)}:{}),
-          ...Object.fromEntries(Object.entries(candidateThresholdDraft).map(([key,value])=>[key,Number(value)]))},upstream:{
-        writer_enabled:config.upstream.writer_enabled,memory_enabled:config.upstream.memory_enabled,operit_enabled:config.upstream.operit_enabled}});
-      setConfig(current=>({...result,pipeline:current.pipeline}));setIndexDraft({});setCooldownDraft({});setRecallThreshold(null);setCandidateThresholdDraft({});setPassageDraft({});setStatus("设置已保存。");
+      const result=await instanceSettings({expected_version:config.settings_version,upstream:{
+        context_trim_enabled:contextTrimEnabled,
+        ...(contextTrimEnabled?{context_keep_turns:Number(keepTurns)}:{})
+      }});
+      setConfig(current=>({...current,settings_version:result.settings_version,upstream:{
+        ...current.upstream,context_trim_enabled:result.upstream.context_trim_enabled,
+        context_keep_turns:result.upstream.context_keep_turns
+      }}));
+      setContextTrimDraft(null);setContextKeepTurns(null);
+      setTrimStatus("上下文裁剪已保存。");
+    } catch(error){setTrimStatus(error.message);}
+    finally{setBusy(false);}
+  }
+  async function saveCatalog(event) {
+    event.preventDefault();
+    if(busy)return;
+    setBusy(true);setStatus("");
+    try {
+      const result=await instanceSettings({expected_version:config.settings_version,...modelChanges()});
+      rememberCatalog(result);
+      setConfig(current=>({...current,settings_version:result.settings_version,models:result.models,upstreams:result.upstreams,assignments:result.assignments,
+        memory_ready:result.memory_ready,index_status:result.index_status,upstream:{...current.upstream,memory_enabled:result.upstream.memory_enabled}}));
+      setStatus("上游、模型与各功能的模型选择已保存。");
     } catch(error){setStatus(error.message);}
     finally{setBusy(false);}
   }
@@ -216,11 +292,12 @@ export function ModelSettings({page,onOpenEventGuide,onOpenPipeline,onOpenCatalo
     setConfig(current=>({...current,assignments:{...current.assignments,[key]:value}}));
   }
   async function saveSummary(event) {
-    event.preventDefault();setBusy(true);setStatus('');
+    event.preventDefault();if(busy)return;setBusy(true);setStatus('');
     try {
       const result=await instanceSettings({expected_version:config.settings_version,
         ...modelChanges(),pipeline:pipelineDraft,
         ...(agentDraft!==null?{features:{pipeline_agent:agentDraft}}:{})});
+      rememberCatalog(result);
       setConfig(current=>({...current,settings_version:result.settings_version,pipeline:result.pipeline,features:result.features,
         models:result.models,upstreams:result.upstreams,assignments:result.assignments,
         memory_ready:result.memory_ready,index_status:result.index_status,
@@ -240,10 +317,11 @@ export function ModelSettings({page,onOpenEventGuide,onOpenPipeline,onOpenCatalo
   }
   async function prepare() {
     if(busy)return;
+    setReuseExistingVectors(false);
     setBusy(true);setStatus("正在准备路由和记忆向量，这会调用你选择的 embedding 模型…");
     setConfig(current=>({...current,memory_ready:false}));
     try {
-      const result=await prepareMemoryIndex({loadSettings:instanceSettings});
+      const result=await prepareMemoryIndex({loadSettings:instanceSettings,reuseExistingVectors});
       if(result.config)setConfig(result.config);
       setStatus(result.message);
     } finally{setBusy(false);}
@@ -253,12 +331,12 @@ export function ModelSettings({page,onOpenEventGuide,onOpenPipeline,onOpenCatalo
       {page==="models" && <GatewayConnection />}
       <section className="settings-group" aria-label="上游与模型">
         {!config&&!status&&<p role="status">正在读取模型设置…</p>}
-        {config&&<form ref={upstreamForm} onSubmit={event=>save(event,true)}>
+        {config&&<form ref={upstreamForm} onSubmit={saveCatalog}>
       <div className="settings-group__heading"><h3>上游与模型</h3></div>
       <p className="model-connection-help">按上游管理模型，密钥只保存在服务端。模型列表与各功能的模型选择会一起保存，自动摘要的其他设置单独保存。</p>
-      <UpstreamSettings modelIds={availableModels.map(m=>m.id)} assignments={config.assignments} upstreams={config.upstreams || []} onChange={changeUpstreams} onImported={value=>{setConfig(value);setPipelineDraft({});}} busy={busy} setBusy={setBusy} setStatus={setStatus} />
-          <button type="button" className="settings-link" onClick={onOpenAssignments}>选择各功能使用的模型</button>
-          <div className="settings-actions"><button disabled={busy} type="submit">{busy?"处理中…":"保存上游与模型"}</button></div>
+      <UpstreamSettings modelIds={availableModels.map(m=>m.id)} assignments={config.assignments} upstreams={config.upstreams || []} onChange={changeUpstreams} onImported={value=>{rememberCatalog(value);setConfig(value);setPipelineDraft({});}} busy={busy} setBusy={setBusy} setStatus={setStatus} />
+          各功能使用的模型 · <button type="button" className="settings-link" aria-label="分配各功能使用的模型" onClick={onOpenAssignments}>分配</button>
+          <div className="settings-actions"><button className="upstream-action" disabled={busy} type="submit" aria-label="保存上游与模型">{busy?"保存中":"保存"}</button></div>
         </form>}
         <p role="status">{status}</p>
       </section>
@@ -266,42 +344,52 @@ export function ModelSettings({page,onOpenEventGuide,onOpenPipeline,onOpenCatalo
     <div role="tabpanel" id="settings-content-configuration" aria-labelledby="settings-tab-configuration" aria-hidden={page!=="configuration"} inert={page!=="configuration"}>
       <section className="settings-group" aria-label="各功能使用的模型">
         {!config&&!status&&<p role="status">正在读取配置…</p>}
-        {config&&<form onSubmit={save}>
+        {config&&<form onSubmit={event=>event.preventDefault()} onKeyDown={event=>{
+          if(event.key==='Enter'&&event.target.type==='number'&&!event.nativeEvent.isComposing){
+            event.preventDefault();event.target.blur();
+          }
+        }}>
       <div className="settings-group__heading"><h3>基础配置</h3><p>先选择检索模型并准备索引，再开启聊天记忆。</p></div>
-      <p className="model-connection-help">保存时会一并保存模型列表与各功能的模型选择，自动摘要的其他设置单独保存。</p>
+      <p className="model-connection-help">这页设置改完后自动保存，数字和文字在离开输入框时保存。上下文裁剪需单独确认。</p>
+      <p className="configuration-save-status" role="status">{savingCount>0?"保存中…":Object.keys(saveErrors).length?`有设置未保存：${Object.values(saveErrors).at(-1)}`:autoStatus}</p>
       <div className="model-assignments">{['embedding','reranker'].map(key=><div className="settings-field model-assignment" key={key}>
         <span><label htmlFor={`task-model-${key}`}>{tasks[key]}</label> · <a className="settings-link model-assignment__link" href={taskLinks[key].href} target="_blank" rel="noreferrer">{taskLinks[key].label}</a></span>
-        <select id={`task-model-${key}`} aria-label={tasks[key]} value={config.assignments[key] || ''} onChange={event=>setConfig(current=>({...current,assignments:{...current.assignments,[key]:event.target.value}}))}>
+        <select id={`task-model-${key}`} aria-label={tasks[key]} value={config.assignments[key] || ''} onChange={event=>chooseModel(key,event.target.value)}>
           <option value="">未选择</option>{taskModelOptions(availableModels,config.assignments,key).map(model=><option key={model.id} value={model.id}>{model.upstream_name}/{model.label || model.model || '新模型'}</option>)}
         </select></div>)}</div>
       <p><button type="button" className="settings-link" onClick={onOpenCatalog}>管理上游与模型</button></p>
       <label className="settings-toggle"><span><strong>聊天时自动带入记忆</strong><small>{memoryAvailabilitySummary(config)}</small></span>
-        <input type="checkbox" role="switch" disabled={!config.memory_ready} checked={config.upstream.memory_enabled} onChange={event=>option("memory_enabled",event.target.checked)} /></label>
+        <input type="checkbox" role="switch" disabled={working||!config.memory_ready} checked={config.upstream.memory_enabled} onChange={event=>option("memory_enabled",event.target.checked)} /></label>
+      <label className="settings-toggle"><span><strong>本次准备时复用兼容的旧向量</strong>
+        <small>仅同一上游的同一模型（例如只换 Serein 内的别名）、向量设置与维度一致时可复用。上游若原地更换了模型版本，复用可能影响召回准确率；不同模型会重新生成。</small></span>
+        <input type="checkbox" role="switch" disabled={busy||!config.assignments.embedding} checked={reuseExistingVectors} onChange={event=>setReuseExistingVectors(event.target.checked)} /></label>
       <div className="settings-actions"><button disabled={busy || !config.assignments.embedding || (config.index_status && config.index_status.status !== "ready")} type="button" onClick={prepare}>建立 / 补齐检索索引</button>
         <button type="button" disabled={busy} onClick={async()=>{try{await refreshIndexStatus();}catch(error){setStatus(error.message);}}}>刷新索引状态</button>
         {(config.index_status?.status === 'paused' || config.index_status?.status === 'running') && <button type="button" disabled={busy} onClick={recoverIndex}>修正后恢复索引</button>}
       </div>
       <p role="status">{indexSafetySummary(config.index_status)}</p>
-      <p className="model-connection-help">先保存配置；首次使用或更换 Embedding 后准备索引。日常新增、修改记忆由后台处理。</p>
+      <p className="model-connection-help">首次使用或更换 Embedding 后准备索引。日常新增、修改记忆由后台处理。</p>
       <details className="settings-menu">
       <summary><span>其他功能使用的模型<small>叙事卷、心绪、梦境、打标与归档</small></span></summary>
       <div className="model-assignment-groups">{taskGroups.filter(group=>group.key!=="events").map(group=><section className="model-assignment-group" key={group.key} aria-labelledby={`model-group-${group.key}`}>
         <div className="model-assignment-group__heading"><h4 id={`model-group-${group.key}`}>{group.title}</h4><p>{group.help}</p></div>
         <div className="model-assignments">{group.tasks.filter(key=>!['embedding','reranker'].includes(key)).map(key=>{const link=taskLinks[key];return <div className="settings-field model-assignment" key={key}>
           <span><label htmlFor={`task-model-${key}`}>{tasks[key]}</label>{link&&<> · <a className="settings-link model-assignment__link" href={link.href} target="_blank" rel="noreferrer">{link.label}</a></>}</span>
-          <select id={`task-model-${key}`} aria-label={tasks[key]} value={config.assignments[key] || ""} onChange={event=>setConfig(current=>({...current,assignments:{...current.assignments,[key]:event.target.value}}))}>
+          <select id={`task-model-${key}`} aria-label={tasks[key]} value={config.assignments[key] || ""} onChange={event=>chooseModel(key,event.target.value)}>
             <option value="">未选择</option>{taskModelOptions(availableModels,config.assignments,key).map(model=><option key={model.id} value={model.id}>{model.upstream_name}/{model.label || model.model || "新模型"}</option>)}
           </select></div>})}</div>
       </section>)}</div>
       <p className="model-connection-help">“打标”为事件和 Scene 补充主域大标签、提取有原文出处的实体，也为长记忆已有的 cues 绑定 passage。已有主域和正文保持不变；实体别名只留作建议。主域与短描述在地下室的“主域边界”管理。</p>
       <p className="model-connection-help">“Event · Arc 归档”为可选任务：先按 Event 正文中的关键词缩小已有 Arc，再让模型判断是否归入。它不读取聊天原话或叙事卷正文，不创建新 Arc；留空即关闭。</p>
       {config.assignments.dreams&&<><label className="settings-field"><span>每日做梦概率（%）</span>
-        <input type="number" min="0" max="100" step="1" value={Math.round((config.dream?.daily_probability??0.4)*100)}
-          onChange={event=>setConfig(current=>({...current,dream:{...current.dream,daily_probability:Number(event.target.value)/100}}))}/>
+        <input type="number" min="0" max="100" step="1" value={dreamDraft.daily_probability ?? Math.round((config.dream?.daily_probability??0.4)*100)}
+          onChange={event=>setDreamDraft(current=>({...current,daily_probability:event.target.value}))}
+          onBlur={event=>saveNumber('dream','daily_probability',event.target,Math.round((config.dream?.daily_probability??0.4)*100),setDreamDraft,100)}/>
         <small>每天凌晨 4 点后检查一次；0% 不做梦，100% 有新材料就做梦。最近新建的 Event／Scene 最多 5 条；都没有才读新日记。修改和召回不会成为新材料。</small></label>
       <label className="settings-field"><span>梦境 · 主模型 Prompt</span>
-        <textarea rows={8} maxLength={40000} value={config.dream?.main_prompt||''} placeholder="填入聊天主模型的身份、性格和表达设定；留空沿用默认梦境规则。"
-          onChange={event=>setConfig(current=>({...current,dream:{...current.dream,main_prompt:event.target.value}}))}/>
+        <textarea rows={8} maxLength={40000} value={dreamDraft.main_prompt ?? config.dream?.main_prompt ?? ''} placeholder="填入聊天主模型的身份、性格和表达设定；留空沿用默认梦境规则。"
+          onChange={event=>setDreamDraft(current=>({...current,main_prompt:event.target.value}))}
+          onBlur={event=>{const value=event.target.value;if(value!==(config.dream?.main_prompt??''))saveConfiguration('dream','main_prompt',value,()=>clearField(setDreamDraft,'main_prompt',value));}}/>
         <small>作为梦境模型的背景设定，保存后下一次做梦生效。梦境写作规则会一同发送。</small></label></>}
       <label className="settings-toggle"><span><strong>启用 API Writer</strong><small>{config.features.narrative_tools?'已由主模型通过工具读写叙事卷，自动 Writer 已关闭。':'生成预览，确认保存后才写入叙事卷。使用自己的 Agent，可打开“配置”页的接入说明。'}</small></span><input type="checkbox" role="switch" disabled={config.features.narrative_tools} checked={config.upstream.writer_enabled} onChange={event=>option("writer_enabled",event.target.checked)} /></label>
       </details>
@@ -309,41 +397,56 @@ export function ModelSettings({page,onOpenEventGuide,onOpenPipeline,onOpenCatalo
       <summary><span>长文分段检索<small>{passagesEnabled?'已开启':'未开启'} · Passage 与起切字数</small></span></summary>
       <label className="settings-toggle"><span><strong>长文分段检索（Passage）</strong>
         <small>帮助找回长 Event / Scene 中的具体细节，避免只匹配整篇主题。预先分段、后台补向量，聊天只读已有索引；独立日记和叙事卷暂不适用。详见“使用说明 → 长文分段”。</small></span>
-        <input type="checkbox" role="switch" aria-label="长文分段检索" disabled={busy} checked={passagesEnabled}
-          onChange={event=>setPassageDraft(current=>({...current,passages_enabled:event.target.checked}))}/></label>
+        <input type="checkbox" role="switch" aria-label="长文分段检索" disabled={working} checked={passagesEnabled}
+          onChange={event=>saveConfiguration('recall','passages_enabled',event.target.checked)}/></label>
       <label className="settings-field">长文起切字数（默认 500）
-        <input type="number" min="1" max="100000" step="1" disabled={busy} value={passageMinChars}
-          onChange={event=>setPassageDraft(current=>({...current,passage_min_chars:event.target.value}))}/></label>
+        <input type="number" min="1" max="100000" step="1" disabled={working} value={passageMinChars}
+          onChange={event=>setPassageDraft(current=>({...current,passage_min_chars:event.target.value}))}
+          onBlur={event=>saveNumber('recall','passage_min_chars',event.target,config.recall?.passage_min_chars??500,setPassageDraft)}/></label>
       <small>有效正文超过此字数才分段，汉字、字母和标点均按字符计。保存后应用于新写入或正文修改的记忆；已有分段保留，不自动全库重切。开启后可点“建立 / 补齐检索索引”一次性补齐旧记忆缺失的分段。</small>
       </details>
       <details className="settings-menu"><summary>自动召回冷却</summary>
         <label className="settings-field">冷却方式<select value={cooldownMode}
-          onChange={event=>setCooldownDraft(current=>({...current,cooldown_mode:event.target.value}))}>
+          onChange={event=>saveConfiguration('recall','cooldown_mode',event.target.value)}>
           <option value="rounds">按成功对话轮次</option><option value="hours">按小时</option>
         </select></label>
         <label className="settings-field">{cooldownMode==='rounds'?'冷却轮数':'冷却小时数'}
           <input type="number" required min="1" max="10000" step="1" value={cooldownDuration}
-            onChange={event=>setCooldownDraft(current=>({...current,[cooldownField]:event.target.value}))}/>
+            onChange={event=>setCooldownDraft(current=>({...current,[cooldownField]:event.target.value}))}
+            onBlur={event=>saveNumber('recall',cooldownField,event.target,config.recall?.[cooldownField]??(cooldownMode==='rounds'?5:24),setCooldownDraft)}/>
         </label>
         <p className="model-connection-help">网关聊天共用冷却，最多保留最近 200 条记忆交付记录。</p>
       </details>
       <details className="settings-menu"><summary><span>索引处理速度<small>每批 {embeddingBatchSize} 条 · 并发 {embeddingConcurrency}</small></span></summary>
         <p>默认每批最多 16 条、同时 1 个向量请求。按提供方的批量与限流要求调整，正文和长文分段共用这些设置；保存后生效。</p>
-        <label className="settings-field">向量每批条数<input type="number" min="1" max="64" step="1" disabled={busy} value={embeddingBatchSize}
-          onChange={event=>setIndexDraft(current=>({...current,embedding_batch_size:event.target.value}))}/></label>
-        <label className="settings-field">向量请求并发数<input type="number" min="1" max="4" step="1" disabled={busy} value={embeddingConcurrency}
-          onChange={event=>setIndexDraft(current=>({...current,embedding_concurrency:event.target.value}))}/></label>
+        <label className="settings-field">向量每批条数<input type="number" min="1" max="64" step="1" disabled={working} value={embeddingBatchSize}
+          onChange={event=>setIndexDraft(current=>({...current,embedding_batch_size:event.target.value}))}
+          onBlur={event=>saveNumber('recall','embedding_batch_size',event.target,config.recall?.embedding_batch_size??16,setIndexDraft)}/></label>
+        <label className="settings-field">向量请求并发数<input type="number" min="1" max="4" step="1" disabled={working} value={embeddingConcurrency}
+          onChange={event=>setIndexDraft(current=>({...current,embedding_concurrency:event.target.value}))}
+          onBlur={event=>saveNumber('recall','embedding_concurrency',event.target,config.recall?.embedding_concurrency??1,setIndexDraft)}/></label>
         <label className="settings-toggle"><span><strong>加快后台索引追赶</strong><small>有积压时，每轮最多处理 500 条待办，并连续推进；关闭时沿用每轮 100 条、间隔 5 秒。失败暂停和显式恢复规则保持不变。</small></span>
-          <input type="checkbox" role="switch" disabled={busy} checked={indexDraft.index_catch_up ?? config.recall?.index_catch_up ?? false}
-            onChange={event=>setIndexDraft(current=>({...current,index_catch_up:event.target.checked}))}/></label>
+          <input type="checkbox" role="switch" disabled={working} checked={config.recall?.index_catch_up ?? false}
+            onChange={event=>saveConfiguration('recall','index_catch_up',event.target.checked)}/></label>
       </details>
       <details className="settings-menu"><summary><span>召回门槛<small>候选范围与最终筛选 · 当前阈值 {threshold}</small></span></summary>
       <RecallThresholdSettings config={config} draft={recallThreshold} setDraft={setRecallThreshold}
-        candidateDraft={candidateThresholdDraft} setCandidateDraft={setCandidateThresholdDraft} disabled={busy}
-        onSaved={result=>setConfig(current=>({...current,settings_version:result.settings_version,recall:result.recall}))}/>
+        candidateDraft={candidateThresholdDraft} setCandidateDraft={setCandidateThresholdDraft} disabled={working}
+        onSaveField={(key,input,fallback)=>saveNumber('recall',key,input,config.recall?.[key]??fallback,
+          key==='direct_threshold'?callback=>setRecallThreshold(current=>{const draft=callback({direct_threshold:current});return draft.direct_threshold??null;}):setCandidateThresholdDraft)}/>
       </details>
       <details className="settings-menu"><summary><span>客户端与 Agent 接入<small>Operit 上下文与叙事卷 Agent</small></span></summary>
       <label className="settings-toggle"><span><strong>整理 Operit 注入上下文</strong><small>识别系统前缀、附件和工作区，保留工具续轮的稳定上下文。</small></span><input type="checkbox" role="switch" checked={config.upstream.operit_enabled} onChange={event=>option("operit_enabled",event.target.checked)} /></label>
+      <label className="settings-toggle"><span><strong>上下文裁剪</strong><small>仅缩短发送给上游的聊天历史，不删除原话或记忆。客户端已裁剪也可以直接使用。</small></span>
+        <input type="checkbox" role="switch" checked={contextTrimEnabled} disabled={busy}
+          onChange={event=>{setContextTrimDraft(event.target.checked);setTrimStatus("");}}/></label>
+      {(contextTrimEnabled||trimChanged)&&<div className="settings-actions context-trim-actions">
+        {contextTrimEnabled&&<label className="settings-field">保留最近对话轮数
+          <input type="number" min="1" max="200" step="1" required disabled={busy}
+            value={keepTurns} onChange={event=>{setContextKeepTurns(event.target.value);setTrimStatus("");}}/></label>}
+        <button type="button" disabled={busy||!trimChanged} onClick={saveTrim}>保存裁剪</button>
+      </div>}
+      {trimStatus&&<p className="model-connection-help" role="status">{trimStatus}</p>}
           <AgentGuide initial="writer" label="配置 Agent 撰写叙事卷" />
       </details>
           <details className="settings-menu"><summary><span>索引准备说明<small>何时需要准备、复用范围与模型开销</small></span></summary>
@@ -352,20 +455,24 @@ export function ModelSettings({page,onOpenEventGuide,onOpenPipeline,onOpenCatalo
             <p>更换 Embedding 后会为新模型准备独立索引，正文和分段向量需要重新生成；已保存的共享分段布局可复用，尚未迁入共享布局的旧分段不保证复用。</p>
             <p>首次配置、更换 Embedding、页面提示检索规则需要更新、首次给旧记忆开启 Passage，或确认有缺失向量时再按。按钮读取已保存的模型和 Passage 设置。准备期间会暂时撤下检索就绪标记，失败需重试完成；正常使用时不必反复点击。</p>
           </details>
-          <div className="settings-actions"><button disabled={busy} type="submit">{busy?"处理中…":"保存配置"}</button></div>
         </form>}
         <p role="status">{status}</p>
       </section>
     </div>
     <div role="tabpanel" id="settings-content-summary" aria-labelledby="settings-tab-summary" aria-hidden={page!=="summary"} inert={page!=="summary"}>
-      <section className="settings-group" aria-label="自动摘要管理"><div className="settings-group__heading"><h3>自动摘要管理</h3><p>开关、模型、输入范围与执行方式在这里统一保存；模型列表与其他功能的模型选择也会一起保存。</p></div>
+      <section className="settings-group" aria-label="自动摘要管理"><div className="settings-group__heading"><div className="summary-title"><h3>自动摘要管理</h3><button type="button" className="settings-link" onClick={onOpenEventGuide} aria-label="费用与模型调用说明">费用</button></div><p>开关、模型、输入范围与执行方式在这里统一保存；模型列表与其他功能的模型选择也会一起保存。</p></div>
       {!config&&!status&&<p role="status">正在读取自动摘要设置…</p>}
-      {pendingCount>0&&<div className="pending-materials__notice" role="status">有 {pendingCount} 批材料待处理。可以让已连接 MCP 的助手处理，或在下方选择只保留原话。{' '}
-        <button type="button" className="settings-link" onClick={()=>{const target=document.getElementById('summary-pending-materials');const panel=document.getElementById('settings-content-summary');if(target&&panel)panel.scrollTop+=target.getBoundingClientRect().top-panel.getBoundingClientRect().top-16;target?.focus({preventScroll:true});}}>定位并处理卡住的材料</button></div>}
-      <button type="button" className="settings-link" onClick={onOpenEventGuide}>了解模型调用与费用</button>
+      {pendingCount>0&&<div className="pending-materials__notice" role="status">有 {pendingCount} 批材料待处理，原话与错误记录已保留。{' '}
+        <button type="button" className="settings-link" onClick={()=>{const target=document.getElementById('summary-pending-materials');const panel=document.getElementById('settings-content-summary');if(target&&panel)panel.scrollTop+=target.getBoundingClientRect().top-panel.getBoundingClientRect().top-16;target?.focus({preventScroll:true});}} aria-label="定位待处理材料">定位</button></div>}
       <p className="model-connection-help">Event Writer 要核对原话、人物、因果和修订，再写出自然正文；建议为“原话 · Event 写作”选择理解和写作能力较强的模型。</p>
+      <div className="summary-boundary">
+        {pendingWork?.auto_boundary_originals>0&&<strong>{pendingWork.auto_boundary_originals.toLocaleString()} 条旧原话未加入整理</strong>}
+        <div className="summary-route">查看进度与恢复旧原话
+          <button type="button" className="settings-link" onClick={onOpenPipeline} aria-label="去导入页，查看整理进度与恢复旧原话">去导入</button>
+        </div>
+      </div>
       {config&&<form onSubmit={saveSummary}><fieldset className="model-settings-fields" disabled={busy}>
-      <label className="settings-toggle"><span><strong>自动摘要</strong><small>自动把新聊天整理为 Event。每次从关闭改为开启时，从保存后的新原话开始，不补跑此前积压。</small></span><input type="checkbox" role="switch" checked={config.pipeline.auto_enabled!==false} onChange={event=>pipelineOption('auto_enabled',event.target.checked)}/></label>
+      <label className="settings-toggle"><span><strong>自动摘要</strong><small>开启并保存后，只自动整理新原话。重新开启不会补做旧原话。</small></span><input type="checkbox" role="switch" checked={config.pipeline.auto_enabled!==false} onChange={event=>pipelineOption('auto_enabled',event.target.checked)}/></label>
       <label className="settings-field"><span>自动 Event 执行方式</span><select value={config.pipeline.execution_mode||'legacy'} onChange={event=>pipelineOption('execution_mode',event.target.value)}>
         {(!config.pipeline.execution_mode||config.pipeline.execution_mode==='legacy')&&<option value="legacy">沿用旧配置（各阶段分别执行）</option>}<option value="api">API</option><option value="agent">Agent</option></select></label>
       <p className="model-connection-help">API 模式选好归线、切分和 Event 写作三个阶段模型即可，无需配置 Agent。“API Writer”只控制叙事卷写作。</p>
@@ -420,10 +527,9 @@ export function ModelSettings({page,onOpenEventGuide,onOpenPipeline,onOpenCatalo
       <p className="model-connection-help">图片逐张转录后交给切分和 Writer；异步转录失败或图片模型留空时，流水线尝试用归线模型转录；无法读取图片则只保留发送图片的数量。图片转录 API 需支持图片和 JSON；Writer 只读文字与转录，不需要视觉能力。</p>
       <p className="model-connection-help">Agent 模式下，阶段模型选择作为执行提示，执行器需按提示使用相应模型。</p>
       <label className="settings-toggle"><span><strong>自动摘要 Agent 工具</strong><small>允许外部 Agent 领取任务、提交结果和重建计划；与自动摘要开关独立。</small></span><input type="checkbox" role="switch" checked={agentDraft??!!config.features.pipeline_agent} onChange={event=>setAgentDraft(event.target.checked)}/></label>
-          <AgentGuide label="配置 Agent 整理 Event" />
+          <AgentGuide label="指南" />
       </details>
-      <p><button type="button" className="settings-link" onClick={onOpenPipeline}>查看整理进度与导入原话</button></p>
-      <div className="settings-actions"><button disabled={busy} type="submit">{busy?'处理中…':'保存自动摘要设置'}</button></div>
+      <div className="settings-actions"><button disabled={busy} type="submit" aria-label="保存自动摘要设置">{busy?"保存中":"保存"}</button></div>
       </fieldset></form>}<p role="status">{status}</p></section>
       {page==='summary'&&<PendingMaterials id="summary-pending-materials" onStatus={setPendingWork}/>}
     </div>

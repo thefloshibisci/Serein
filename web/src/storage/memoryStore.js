@@ -37,7 +37,7 @@ function relationDirection(edge, endpoint) {
   return endpoint === "source" ? "outgoing" : "incoming";
 }
 
-function mergeLiveMemoryProjection(snapshotScenes, liveProjection, { includeSnapshotOnly = true } = {}) {
+export function mergeLiveMemoryProjection(snapshotScenes, liveProjection, { includeSnapshotOnly = true } = {}) {
   if (!Array.isArray(liveProjection?.scenes)) {
     return snapshotScenes;
   }
@@ -48,7 +48,7 @@ function mergeLiveMemoryProjection(snapshotScenes, liveProjection, { includeSnap
     if (sourceId) snapshotBySourceId.set(sourceId, scene);
   });
 
-  const sceneIdBySourceId = new Map();
+  const sceneIdBySourceId = new Map(Object.keys(liveProjection.relatedTitles || {}).map(id => [id, id]));
   const mergedById = new Map(
     includeSnapshotOnly ? snapshotScenes.map((scene) => [scene.id, scene]) : [],
   );
@@ -85,6 +85,7 @@ function mergeLiveMemoryProjection(snapshotScenes, liveProjection, { includeSnap
       relationCount: fallback?.relationCount || 0,
       narrativeRefs: fallback?.narrativeRefs || [],
       favorite: liveScene.favorite === true,
+      favoriteRevision: liveScene.favorite_revision || 0,
       status: liveScene.status === "已沉底" ? "已沉底" : "可浮现",
       storageStatus: String(liveScene.storage_status || ""),
       storageType: String(liveScene.type || ""),
@@ -143,6 +144,7 @@ function mergeLiveMemoryProjection(snapshotScenes, liveProjection, { includeSnap
     });
   }
 
+  if (liveProjection.page || (!snapshotScenes.length && liveProjection.scenes.every(s=>!s.memory_time && !s.recorded_at))) return [...mergedById.values()];
   return [...mergedById.values()].sort(compareScenesByTime);
 }
 

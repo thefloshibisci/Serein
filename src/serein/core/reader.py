@@ -5,7 +5,7 @@ import json
 import re
 
 from .notebook import read_entry, resolve_entry
-from .store import Store
+from .store import Store, ordered_sources
 
 
 KINDS = {"scene", "event", "narrative", "diary", "darkroom", "upload", "shadow", "dream", "feel", "plan"}
@@ -146,8 +146,12 @@ class Reader:
         if access_status(self.store, document) != 'available':
             return self._result(kind, target, 'locked')
         historical = document["body_revision"] != current["revision"]
+        # An explicit read transaction pins current and all following surface
+        # queries. Autocommit readers retain their independent current read.
+        surface = (self.store._surface_state(target, current) if self.store.conn.in_transaction
+                   else self.store.surface_state(target))
         result = self._result(kind, target, current["lifecycle"], readable=True,
-                              document=document, surface_state=self.store.surface_state(target),
+                              document=document, surface_state=surface,
                               evidence_scope="unavailable_for_revision" if historical else "current_bindings")
         if is_feel:
             from .feelings import source_views
@@ -158,12 +162,23 @@ class Reader:
                 for r in self.store.conn.execute("SELECT * FROM personal_records WHERE scope='annotation' AND document_id=? AND deleted=0 ORDER BY created_at,key",(target,))]
             result['annotations_scope']='current_personal_notes_not_evidence'
         if with_evidence and not historical and not is_feel:
+            # New bindings may carry no metadata. Their original timestamp lives on the source.
+            rows = self.store.conn.execute("""
+                SELECT b.*,s.source_key,s.content,s.content_sha256,
+                    coalesce(json_extract(b.metadata_json,'$.created_at'),
+                             json_extract(s.metadata_json,'$.created_at')) AS created_at,
+                    coalesce(json_extract(b.metadata_json,'$.source_system'),
+                             json_extract(s.metadata_json,'$.source_system')) AS source_system,
+                    coalesce(json_extract(b.metadata_json,'$.session_id'),
+                             json_extract(s.metadata_json,'$.session_id')) AS session_id,
+                    coalesce(json_extract(b.metadata_json,'$.message_id'),
+                             json_extract(s.metadata_json,'$.message_id')) AS message_id
+                FROM evidence_bindings b JOIN sources s ON s.id=b.source_id
+                WHERE b.document_id=? AND b.active=1 ORDER BY b.rowid""", (target,))
             result["evidence"] = [{"binding_id": row["id"], "source_id": row["source_id"],
                                    "source_key": row["source_key"], "content": row["content"],
                                    "content_sha256": row["content_sha256"], "metadata": json.loads(row["metadata_json"])}
-                                  for row in self.store.conn.execute(
-                                      "SELECT b.*,s.source_key,s.content,s.content_sha256 FROM evidence_bindings b "
-                                      "JOIN sources s ON s.id=b.source_id WHERE b.document_id=? AND b.active=1 ORDER BY b.id", (target,))]
+                                  for row in ordered_sources(self.store.conn, rows)]
         return result
 
     def _material_references(self, document):

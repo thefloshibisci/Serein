@@ -11,6 +11,8 @@ import { togetherCaption } from "../storage/togetherDate.js";
 
 const tabs = [["appearance", "外观"], ["features", "功能"], ["models", "模型"], ["configuration", "配置"], ["summary", "自动摘要管理"], ["originals", "原文档案"], ["imports", "对话导入"], ["migration", "旧库迁移"], ["update", "更新版本"]];
 
+const fadeMin = 48, fadeMax = 82;
+
 export function SettingsPanel({
   open,
   onClose,
@@ -44,9 +46,14 @@ export function SettingsPanel({
     return panels[index] ? panels[index].offsetLeft - panels[0].offsetLeft : 0;
   }
   function selectTab(key) {
+    if(key!=="configuration")finishConfigurationInput();
     selectedTab.current = key;
     setVisited(current => current.has(key) ? current : new Set([...current, key]));
     setTab(key);
+  }
+  function finishConfigurationInput() {
+    const focused=document.activeElement;
+    if(focused?.matches('#settings-content-configuration input[type="number"], #settings-content-configuration textarea'))focused.blur();
   }
   function showTab(key) {
     const index = tabs.findIndex(([name]) => name === key);
@@ -86,6 +93,7 @@ export function SettingsPanel({
   return (
     <>
       <section
+        id="serein-settings"
         className="settings-panel settings-page"
         aria-labelledby="settings-title"
         hidden={!open}
@@ -97,7 +105,7 @@ export function SettingsPanel({
         }}
       >
         <header className="settings-panel__header">
-          <button type="button" aria-label="返回上一页" onClick={onClose}>
+          <button type="button" aria-label="返回上一页" onClick={()=>{finishConfigurationInput();onClose();}}>
             <ArrowLeft size={19} weight="light" aria-hidden="true" />
           </button>
           <div>
@@ -187,7 +195,7 @@ export function SettingsPanel({
               />
               <small id="meeting-date-help" className="anniversary-help">{togetherCaption(anniversary.draft, anniversary.today)} · 相遇当天算第 1 天，按当前设备日期计算。</small>
             </label>
-            <div className="settings-actions"><button type="button" disabled={anniversary.busy} onClick={anniversary.onSave}>{anniversary.busy ? "保存中…" : "保存日期"}</button></div>
+            <div className="settings-actions"><button type="button" aria-label="保存日期" disabled={anniversary.busy} onClick={anniversary.onSave}>{anniversary.busy ? "保存中…" : "保存"}</button></div>
             <p role="status">{anniversary.status}</p>
 
             <label className="settings-field">
@@ -198,20 +206,24 @@ export function SettingsPanel({
 
             <details className="settings-menu">
             <summary><span>封面细节<small>白色过渡、头像柔光</small></span></summary>
-            <label className="settings-range">
+            <label className="settings-range cover-fade">
               <span>
-                <strong>白色过渡位置</strong>
+                <strong id="cover-fade-label">白色过渡位置</strong>
                 <output>{coverSettings.fadeStart}%</output>
               </span>
               <input
                 type="range"
-                min="48"
-                max="82"
+                aria-labelledby="cover-fade-label"
+                aria-describedby="cover-fade-hint"
+                aria-valuetext={`${coverSettings.fadeStart}%`}
+                min={fadeMin}
+                max={fadeMax}
+                style={{ "--fade-progress": `${100 * (coverSettings.fadeStart - fadeMin) / (fadeMax - fadeMin)}%` }}
                 step="1"
                 value={coverSettings.fadeStart}
                 onInput={(event) => onCoverSetting("fadeStart", Number(event.currentTarget.value))}
               />
-              <small>越往左，白色越早出现。</small>
+              <small id="cover-fade-hint">越往左，白色越早出现。</small>
             </label>
 
             <label className="settings-toggle settings-toggle--cover">
@@ -254,7 +266,7 @@ export function SettingsPanel({
           </div>
           {open && ["models", "configuration", "summary"].some(key => visited.has(key)) ? <ModelSettings page={tab} onOpenEventGuide={onOpenEventGuide} recallThreshold={recallThreshold} setRecallThreshold={setRecallThreshold}
             candidateThresholdDraft={candidateThresholdDraft} setCandidateThresholdDraft={setCandidateThresholdDraft}
-            passageDraft={passageDraft} setPassageDraft={setPassageDraft} onOpenPipeline={()=>showTab("imports")} onOpenCatalog={()=>showTab("models")} onOpenAssignments={()=>showTab("configuration")} /> :
+            passageDraft={passageDraft} setPassageDraft={setPassageDraft} onOpenPipeline={()=>{showTab("imports");document.getElementById("settings-tab-imports")?.focus();}} onOpenCatalog={()=>showTab("models")} onOpenAssignments={()=>showTab("configuration")} /> :
             tabs.slice(2, 5).map(([key]) => <div key={key} role="tabpanel" id={`settings-content-${key}`} aria-labelledby={`settings-tab-${key}`} aria-hidden="true" inert />)}
           <div role="tabpanel" id="settings-content-originals" aria-labelledby="settings-tab-originals" aria-hidden={tab !== "originals"} inert={tab !== "originals"}>
             {open && tab === "originals" && <OriginalArchive />}

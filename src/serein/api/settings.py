@@ -1,6 +1,6 @@
 from urllib.parse import urlsplit
 from fastapi import APIRouter, HTTPException, Query, Response
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator, model_serializer, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator, model_validator, model_serializer, ValidationError
 from ..deployment import read_settings, save_settings, TASKS, DEFAULT_FEATURES, DEFAULT_RESUME
 from typing import Literal
 from datetime import date
@@ -40,6 +40,8 @@ class UpstreamPatch(BaseModel):
     writer_enabled: bool | None = None
     memory_enabled: bool | None = None
     operit_enabled: bool | None = None
+    context_trim_enabled: bool | None = Field(default=None, strict=True)
+    context_keep_turns: int | None = Field(default=None, strict=True, ge=1, le=200)
     _endpoint = field_validator('base_url')(api_base)
 
 
@@ -77,6 +79,7 @@ class TokenizerWindow(BaseModel):
 
 class ModelEntry(ModelConnection):
     reasoning_content_compat: Literal['auto', 'on', 'off'] = 'auto'
+    reasoning_effort_conversion: Literal['off', 'manual'] = 'off'
     id: str = Field(min_length=1, max_length=100)
     label: str = Field(min_length=1, max_length=100)
     model: str = Field(min_length=1, max_length=200)
@@ -84,6 +87,8 @@ class ModelEntry(ModelConnection):
     tokenizer: TokenizerWindow | None = None
     query_instruction: str = Field(default='', max_length=1000)
     document_instruction: str = Field(default='', max_length=1000)
+    reranker_endpoint: str | None = Field(default=None, max_length=2000)
+    _reranker_endpoint = field_validator('reranker_endpoint')(api_base)
 
     @model_serializer(mode='wrap')
     def preserve_explicit_tokenizer_clear(self, handler):
@@ -96,6 +101,7 @@ class ModelEntry(ModelConnection):
 class ModelRoute(BaseModel):
     model_config = ConfigDict(extra='forbid', str_strip_whitespace=True)
     reasoning_content_compat: Literal['auto', 'on', 'off'] = 'auto'
+    reasoning_effort_conversion: Literal['off', 'manual'] = 'off'
     id: str = Field(min_length=1, max_length=200)
     upstream_model: str = Field(min_length=1, max_length=200)
     label: str = Field(default='', max_length=100)
@@ -103,6 +109,8 @@ class ModelRoute(BaseModel):
     tokenizer: TokenizerWindow | None = None
     query_instruction: str = Field(default='', max_length=1000)
     document_instruction: str = Field(default='', max_length=1000)
+    reranker_endpoint: str | None = Field(default=None, max_length=2000)
+    _reranker_endpoint = field_validator('reranker_endpoint')(api_base)
 
 
 class UpstreamEntry(ModelConnection):
@@ -492,9 +500,12 @@ def routes(settings, auth):
         except IndexBlocked as error:
             raise HTTPException(409, str(error)) from None
 
+    class MemoryPreparation(BaseModel):
+        reuse_existing_vectors: StrictBool = False
+
     @router.post('/v1/settings/prepare-memory')
-    def prepare_memory():
-        return prepare_selected(settings)
+    def prepare_memory(body: MemoryPreparation | None = None):
+        return prepare_selected(settings, reuse_existing_vectors=True) if body and body.reuse_existing_vectors else prepare_selected(settings)
 
     from ..compat.publication import publication_configured
     if not publication_configured(settings,'domain_recall_policy'):
@@ -556,6 +567,8 @@ def routes(settings, auth):
             where = f'第 {location[1] + 1} 个上游' if len(location) > 1 and isinstance(location[1], int) else '上游列表'
             if location[-1] == 'base_url':
                 message = '请在 base_url 填写纯 HTTP(S) 地址，去掉链接标记、账号密码、查询参数和片段。'
+            elif location[-1] == 'reranker_endpoint':
+                message = '请填写纯 HTTP(S) 重排地址，不含账号密码、查询参数和片段。'
             elif location[-1] == 'name':
                 message = '请填写有效的上游名称。'
             elif 'models' in location:

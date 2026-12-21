@@ -95,7 +95,7 @@ const listCalls = () => calls.filter(call => call.path === '/__serein/live/fact-
 const directory = await mkdtemp(join(tmpdir(), 'serein-memory-refresh-dom-'));
 let root;
 try {
-  const output = await build({ stdin: { contents: `import React,{act} from 'react';import {createRoot} from 'react-dom/client';import {MemoryPage} from './src/pages/MemoryPage.jsx';export {act};export function mount(){const root=createRoot(document.getElementById('root'));root.render(<MemoryPage/>);return root;}`, resolveDir: process.cwd(), loader: 'jsx' }, jsx: 'automatic', bundle: true, platform: 'node', format: 'esm', write: false, loader: { '.css': 'empty' }, define: { 'process.env.NODE_ENV': '"development"', 'import.meta.env.BASE_URL': '"/"' } });
+  const output = await build({ stdin: { contents: `import React,{act} from 'react';import {createRoot} from 'react-dom/client';import {MemoryPage} from './src/pages/MemoryPage.jsx';export {act};export function mount(){const root=createRoot(document.getElementById('root'));root.render(<MemoryPage initialMode="cached"/>);return root;}`, resolveDir: process.cwd(), loader: 'jsx' }, jsx: 'automatic', bundle: true, platform: 'node', format: 'esm', write: false, loader: { '.css': 'empty' }, define: { 'process.env.NODE_ENV': '"development"', 'import.meta.env.BASE_URL': '"/"' } });
   const path = join(directory, 'bundle.mjs'); await writeFile(path, output.outputFiles[0].text);
   const { act, mount } = await import(pathToFileURL(path));
   const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
