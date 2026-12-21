@@ -180,7 +180,10 @@ def retain_legacy_batches(conn):
     from . import pipeline as p
     revision=p.runtime_revision()
     for row in conn.execute("""SELECT * FROM pipeline_batches
-        WHERE status IN ('pending','routing_only','retry_wait','needs_repair')
+        WHERE (status IN ('pending','routing_only','retry_wait','needs_repair')
+               OR (status IN ('paused_failure','waiting_materials') AND
+                   (json_extract(input_json,'$.isolation_parent') IS NOT NULL
+                    OR json_extract(input_json,'$.isolated_groups') IS NOT NULL)))
           AND (status<>'needs_repair' OR COALESCE(json_extract(result_json,'$.repair_kind'),'')<>'runtime_contract')
           AND (json_extract(input_json,'$.contract') IS NULL OR json_extract(input_json,'$.contract')<>?
                OR json_extract(input_json,'$.runtime_revision') IS NULL OR json_extract(input_json,'$.runtime_revision')<>?)""",
@@ -189,9 +192,9 @@ def retain_legacy_batches(conn):
         detail={'status':'needs_repair','batch_id':row['id'],'scope':row['scope'],'repair_kind':'runtime_contract',
                 'reason':'版本已更新，旧任务原话与输出已保留；可按当前设置重新整理或预览拆批。',
                 'note':'其他聊天可继续，旧任务不会自动重发。'}
-        if row['status']=='needs_repair':detail['previous_result']=json.loads(row['result_json'] or '{}')
+        if row['status']=='needs_repair' or row['result_json']:detail['previous_result']=json.loads(row['result_json'] or '{}')
         conn.execute("UPDATE pipeline_batches SET status='needs_repair',result_json=? WHERE id=?",(encode(detail),row['id']))
-    for row in conn.execute("SELECT b.* FROM pipeline_batches b WHERE b.status IN ('needs_repair','paused_failure','waiting_materials') AND NOT EXISTS (SELECT 1 FROM pipeline_pending_materials pm WHERE pm.batch_id=b.id)").fetchall():
+    for row in conn.execute("SELECT b.* FROM pipeline_batches b WHERE b.status IN ('needs_repair','paused_failure','waiting_materials') AND json_extract(b.input_json,'$.isolated_groups') IS NULL AND NOT EXISTS (SELECT 1 FROM pipeline_pending_materials pm WHERE pm.batch_id=b.id)").fetchall():
         data=json.loads(row['input_json'])
         ids=[m['id'] for m in data.get('messages',data.get('routing_messages',[]))
              if not conn.execute('SELECT 1 FROM raw_processing WHERE raw_id=?',(m['id'],)).fetchone()]
@@ -225,7 +228,7 @@ def retain(conn, batch, data, source_ids, reason, *, publish_routes=True):
         (batch['id'],batch['scope'],kind,encode(ids),str(reason)[:1000],now()))
 
 
-def park(database,batch,error):
+def park(database,batch,error,*,group_local_failure=False,omission_pause=None):
     from . import pipeline as p
     with Store(database) as store,store.transaction(immediate=True):
         row=store.conn.execute('SELECT * FROM pipeline_batches WHERE id=?',(batch['id'],)).fetchone()
@@ -235,9 +238,10 @@ def park(database,batch,error):
         ids=[m['id'] for m in data.get('messages',data.get('routing_messages',[]))
              if not store.conn.execute('SELECT 1 FROM raw_processing WHERE raw_id=?',(m['id'],)).fetchone()]
         retain(store.conn,dict(row),data,ids,error)
-        previous=json.loads(row['result_json'] or '{}')
+        previous=omission_pause or json.loads(row['result_json'] or '{}')
         result={key:previous[key] for key in ('job_id','failures') if key in previous}
         result.update({'status':'retained','batch_id':batch['id'],'reason':str(error)[:1000],
+                'group_local_failure':group_local_failure,
                 'pending':len(ids),'note':'材料及最后错误输出已保留在待处理区，不再自动重复请求。'}
         )
         store.conn.execute("UPDATE pipeline_batches SET status='waiting_materials',result_json=? WHERE id=?",(encode(result),batch['id']))
@@ -471,11 +475,19 @@ def resume(database,pending_id,*,replan=False):
             return {**_rebuild(database,broken['batch_id'],resume_pending_id=pending_id),'status':'resumed'}
     with Store(database) as store,store.transaction(immediate=True):
         row,data,ids=_resumable(store.conn,pending_id,replan)
+        if data.get('isolation_parent') and replan and row['batch_status']!='done':
+            from .pipeline_groups import detach_for_recovery
+            detach_for_recovery(store,row['batch_id'])
+            data=json.loads(store.conn.execute('SELECT input_json FROM pipeline_batches WHERE id=?',(row['batch_id'],)).fetchone()[0])
         batch_id=row['batch_id']
         data['resume_pending_id']=pending_id
+        # Preserve the claim across a batch change, without carrying over a
+        # discarded plan. A newly selected target has no priority on replan.
+        data['resume_target_ids']=sorted(_reserved_targets(store.conn,batch_id))
         if row['batch_status']=='done' or replan:
             new_id='pipeline:'+uuid4().hex
             fresh=deepcopy(data);fresh.pop('task_snapshot_compacted',None)
+            fresh.pop('isolation_parent',None);fresh.pop('isolation_group_id',None)
             fresh.setdefault('queue_order',row['queue_order'])
             fresh['pending_previous_batch_id']=batch_id
             fresh['messages']=[m for m in data.get('messages',data['routing_messages']) if m['id'] in ids]
@@ -518,7 +530,39 @@ def resume(database,pending_id,*,replan=False):
                     store.conn.execute('UPDATE pipeline_jobs SET output_json=NULL WHERE id=?',(job['id'],))
         store.conn.execute('DELETE FROM pipeline_job_failures WHERE job_id IN (SELECT id FROM pipeline_jobs WHERE batch_id=? AND output_json IS NULL)',(batch_id,))
         store.conn.execute("UPDATE pipeline_pending_materials SET status='running',updated_at=? WHERE id=?",(now(),pending_id))
+        if data.get('isolation_parent'):
+            store.conn.execute("UPDATE pipeline_batches SET status='pending',result_json=NULL WHERE id=? AND status='paused_failure'",
+                               (data['isolation_parent'],))
         return {'status':'resumed','batch_id':batch_id}
+
+
+def _precedes(current,other):
+    # Resume/replan can replace a batch. Require stable pending order AND
+    # strictly separated original ranges (the same source order as catalog).
+    if (not current or current['id']>=other['id'] or other['status']!='open'
+            or other['batch_status'] not in ('done','waiting_materials')):
+        return False
+    earlier=json.loads(current['source_ids_json'])
+    later=json.loads(other['source_ids_json'])
+    return bool(earlier and later and max(earlier)<min(later))
+
+
+def _reserved_targets(conn,batch_id):
+    # A partial settlement retains even the jobs it already committed.
+    return {r[0] for r in conn.execute("""
+        SELECT base.value FROM pipeline_jobs j,json_each(j.output_json,'$.events') event,
+            json_each(event.value,'$.base_event_ids') base
+        WHERE j.batch_id=:batch AND j.role LIKE 'event_curator:%'
+        UNION
+        SELECT base.value FROM pipeline_jobs j,json_each(j.output_json,'$._host_curator_omission.base_event_ids') base
+        WHERE j.batch_id=:batch AND j.role LIKE 'event_curator:%'
+        UNION
+        SELECT base.value FROM pipeline_jobs j,json_each(j.request_json,'$.event.base_event_ids') base
+        WHERE j.batch_id=:batch AND j.role LIKE 'event_writer:%'
+        EXCEPT
+        SELECT old.value FROM fact_event_settlement_operations op,json_each(op.result_json,'$.items') item,
+            json_each(item.value,'$.superseded_item_ids') old WHERE op.operation_id=:batch
+    """,{'batch':batch_id})}
 
 
 def assert_targets_available(conn,batch_id,plans):
@@ -527,13 +571,33 @@ def assert_targets_available(conn,batch_id,plans):
     adopting={i for component,_,_ in plans for i in component.get('adopted_pending_ids',[])}
     bases={b for _,plan,_ in plans for event in plan['events'] for b in event['base_event_ids']}
     if not bases:return
-    for row in conn.execute("SELECT id,batch_id FROM pipeline_pending_materials WHERE status IN ('open','running') AND batch_id<>?",(batch_id,)):
-        if row['id'] in adopting:continue
-        for job in conn.execute("SELECT output_json,request_json FROM pipeline_jobs WHERE batch_id=? AND (role LIKE 'event_curator:%' OR role LIKE 'event_writer:%')",(row['batch_id'],)):
-            output=json.loads(job['output_json'] or '{}');request=json.loads(job['request_json'])
-            reserved={b for e in output.get('events',[]) for b in e.get('base_event_ids',[])}
-            reserved.update(request.get('event',{}).get('base_event_ids',[]))
-            if bases & reserved:raise FactEventSettlementBlockedError('旧 Event 仍有待补写材料，请先承接或完成待办 '+str(row['id']))
+    pending=conn.execute("""SELECT pm.id,pm.batch_id,pm.status,pm.source_ids_json,b.status AS batch_status,
+            json_extract(b.input_json,'$.resume_pending_id') AS resumed,
+            json_extract(b.input_json,'$.resume_target_ids') AS prior_targets
+        FROM pipeline_pending_materials pm JOIN pipeline_batches b ON b.id=pm.batch_id
+        WHERE pm.status IN ('open','running') ORDER BY pm.id""").fetchall()
+    if not pending:return
+    current=next((row for row in pending if row['batch_id']==batch_id and row['id']==row['resumed']
+                  and row['batch_status']=='pending'),None)
+    prior=set(json.loads(current['prior_targets'] or '[]')) if current else set()
+    # Once the earlier update lands, the later reservation still protects its
+    # successor. This is only a conflict lookup; never retarget a frozen draft.
+    histories={base:set() for base in bases}
+    for base,old in conn.execute("""WITH RECURSIVE targets(base,id) AS (
+        SELECT value,value FROM json_each(?) UNION
+        SELECT t.base,e.predecessor_id FROM fact_event_replacement_edges e JOIN targets t ON e.successor_id=t.id
+    ) SELECT base,id FROM targets""",(encode(sorted(bases)),)):
+        histories[base].add(old)
+    for row in pending:
+        if row['batch_id']==batch_id or row['id'] in adopting:continue
+        reserved=_reserved_targets(conn,row['batch_id'])
+        if row['status']=='running' or row['batch_status']=='pending':
+            # A newly claimed replan may not have written its first job yet.
+            reserved.update(json.loads(row['prior_targets'] or '[]'))
+        for history in histories.values():
+            if not history & reserved:continue
+            if history & prior and _precedes(current,row):continue
+            raise FactEventSettlementBlockedError('旧 Event 仍有待补写材料，请先承接或完成待办 '+str(row['id'])+'。旧 Event 更新后，请对本批重切分。')
 
 
 def router_context(database,cards,recent,before_id):

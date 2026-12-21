@@ -1,3 +1,4 @@
+import {Plus} from '@phosphor-icons/react';
 import {ModelDiscovery} from "./ModelDiscovery.jsx";
 import {useState} from "react";
 import {createUuid} from "../utils/createUuid.js";
@@ -67,22 +68,32 @@ export function UpstreamSettings({upstreams,modelIds=[],assignments={},onChange,
           <option value="auto">自动（识别 DeepSeek）</option><option value="on">开启（此模型要求 reasoning_content）</option><option value="off">关闭补空</option></select></label>
         <p className="model-connection-help">仅用于 Chat Completions：优先恢复已缓存原文；工具请求或历史含工具调用时，为缺失字段补空。中转隐藏模型名时可手动开启。这不是思考开关，也不能恢复已丢失的推理；关闭只停止补空。请在工具轮次结束后调整，修改设置会切换缓存命名空间。</p>
         </details>
+        {upstream.protocol === "anthropic" && <details><summary>推理强度转换</summary>
+          <label className="settings-field"><span>reasoning_effort 转换</span><select value={model.reasoning_effort_conversion || "off"} onChange={event=>editModel(upstream,index,{reasoning_effort_conversion:event.target.value})}>
+            <option value="off">不转换（默认）</option><option value="manual">Manual thinking（固定预算）</option></select></label>
+          <p className="model-connection-help">仅用于 OpenAI Chat Completions 接入。确认该模型支持手动 thinking 后启用；不会根据模型别名判断能力。low / medium / high 分别使用 1024 / 4096 / 8192 token 预算，客户端的 max_tokens 必须大于对应预算；不增加输出上限。</p>
+          <p className="model-connection-help">显式 thinking 优先。未知档位、预算不足、强制工具、采样冲突或 assistant 预填充时跳过转换，并记录原因；不调整其余参数。原生 Anthropic 入口与后台写作不受此设置影响。</p>
+        </details>}
         {[assignments.embedding,assignments.reranker].includes(model.id)&&<p className="model-connection-help">用于{assignments.embedding===model.id?'向量':'重排'}，不出现在聊天模型列表中。</p>}
-        <details><summary>向量选项</summary>
+        <details><summary>向量与重排选项</summary>
+          <label className="settings-field"><span>Reranker 完整地址（可选）</span><input type="url"
+            value={model.reranker_endpoint || ""} placeholder="留空时使用 API Base URL + /rerank"
+            onChange={event=>editModel(upstream,index,{reranker_endpoint:event.target.value})} /></label>
+          <p className="model-connection-help">仅用于重排，与上游 Base URL 使用相同域名、协议和端口。百炼可填其完整的 /reranks 地址。</p>
           <label className="settings-field"><span>向量维度（可留空自动读取）</span><input type="number" min="1" max="65536" value={model.dimension || ""} onChange={event=>editModel(upstream,index,{dimension:Number(event.target.value) || null})} /></label>
           <label className="settings-field"><span>Embedding 查询指令</span><input value={model.query_instruction || ""} onChange={event=>editModel(upstream,index,{query_instruction:event.target.value})} /></label>
           <label className="settings-field"><span>Embedding 文档指令</span><input value={model.document_instruction || ""} onChange={event=>editModel(upstream,index,{document_instruction:event.target.value})} /></label>
         </details>
-        <button type="button" onClick={()=>edit(upstream.id,{models:upstream.models.filter((_,i)=>i!==index)})}>移除此模型</button>
+        <button type="button" onClick={()=>edit(upstream.id,{models:upstream.models.filter((_,i)=>i!==index)})} aria-label="移除此模型" title="移除此模型">移除</button>
       </div>)}</div>
-      <div className="settings-actions"><button type="button" onClick={()=>edit(upstream.id,{models:[...upstream.models,{id:"",upstream_model:""}]})}>添加模型</button>
-        <button type="button" onClick={()=>onChange(upstreams.filter(item=>item.id!==upstream.id))}>移除上游</button></div>
+      <div className="settings-actions"><button type="button" onClick={()=>edit(upstream.id,{models:[...upstream.models,{id:"",upstream_model:""}]})} aria-label="添加模型" title="添加模型"><Plus size={16} aria-hidden="true"/> 模型</button>
+        <span>上游 · <button type="button" onClick={()=>onChange(upstreams.filter(item=>item.id!==upstream.id))} aria-label="移除上游" title="移除上游">移除</button></span></div>
     </details>)}</div>
-    <div className="settings-actions"><button type="button" onClick={()=>onChange([...upstreams,{id:createUuid(),name:"",base_url:"",protocol:"openai",models:[{id:"",upstream_model:""}]}])}>添加上游</button></div>
+    <div className="settings-actions"><button className="upstream-action" type="button" aria-label="添加上游" onClick={()=>onChange([...upstreams,{id:createUuid(),name:"",base_url:"",protocol:"openai",models:[{id:"",upstream_model:""}]}])}><Plus size={16} aria-hidden="true"/> 添加上游</button></div>
     <details className="upstream-template"><summary>从配置模板导入</summary>
       <p className="model-connection-help">粘贴 gateway.upstreams 模板，导入会替换已保存的上游列表。只想新增上游时，请使用上方“添加上游”并保存。可以用 api_key_env 指定服务端环境变量。</p>
       <label className="settings-field"><span>上游 YAML / JSON 配置</span><textarea rows={12} value={template} onChange={event=>setTemplate(event.target.value)} spellCheck={false} /></label>
-      <button type="button" disabled={busy || !template.trim()} onClick={importTemplate}>导入并保存上游</button>
+      <button type="button" disabled={busy || !template.trim()} onClick={importTemplate} aria-label="导入并保存上游" title="导入并保存上游">导入</button>
     </details>
   </>;
 }

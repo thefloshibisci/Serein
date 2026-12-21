@@ -37,7 +37,11 @@ globalThis.fetch=async(url,options={})=>{
   else if(url.endsWith('/rebatch'))result={status:'rebatched',batches:2};
   else if(url.endsWith('/rebuild'))result={status:'rebuilt'};
   else if(url.endsWith('/retry-batch'))result={status:'resumed'};
-  else if(url.endsWith('/next'))result={status:'queued',stage:'queued'};
+  else if(url.endsWith('/restore-auto-boundary'))result={status:'restored',restored_originals:17};
+  else if(url.endsWith('/next')){
+    if(state.failQueue)throw new Error('queue unavailable');
+    result={status:'queued',stage:'queued'};
+  }
   else assert.equal(url,'/__serein/pipeline/status');
   return {ok:true,json:async()=>structuredClone(result)};
 };
@@ -52,7 +56,7 @@ const output=await build({stdin:{contents:`import React,{act} from 'react';impor
 const bundle=join(directory,'bundle.mjs');await writeFile(bundle,output.outputFiles[0].text);
 const {act,mount}=await import(pathToFileURL(bundle));
 const wait=()=>new Promise(resolve=>setTimeout(resolve,20));
-const button=text=>[...document.querySelectorAll('button')].find(node=>node.textContent.trim()===text);
+const button=text=>[...document.querySelectorAll('button')].find(node=>(node.getAttribute("aria-label")||node.textContent.trim())===text);
 async function render(value){
   if(root)await act(async()=>{root.unmount();root=null;await wait();});
   state=value;requests.length=0;
@@ -72,6 +76,19 @@ test('a rejected old-plan request is explained without showing a pipeline failur
   assert.equal(document.querySelectorAll('.import-error').length,0);
   assert.equal(button('继续整理').disabled,false);
   assert(!requests.some(item=>item.body));
+});
+
+test('an upgraded isolated parent keeps rebuild confirmation scoped to that parent',async()=>{
+  const value=held('runtime_contract');
+  value.result.batch_id='pipeline:isolated-parent';
+  value.blocked_scopes[0].batch_id='pipeline:isolated-parent';
+  value.blocked_scopes.push({...value.blocked_scopes[0],batch_id:'pipeline:group:failed-child'});
+  await render(value);
+  await click(button('\u67e5\u770b\u91cd\u5efa\u786e\u8ba4'));
+  assert(!requests.some(row=>row.url.endsWith('/rebuild')));
+  await click(button('\u786e\u8ba4\u4f5c\u5e9f\u65e7\u8ba1\u5212\u5e76\u91cd\u65b0\u5f52\u7ebf'));
+  assert.deepEqual(requests.find(row=>row.url.endsWith('/rebuild')).body,
+    {batch_id:'pipeline:isolated-parent',confirm:'REBUILD_PIPELINE_BATCH'});
 });
 
 test('runtime contract explains the hold and requires explicit rebuild confirmation',async()=>{
@@ -212,6 +229,14 @@ test('a busy recovery leaves confirmation open without starting another task',as
   assert(document.querySelector('#pipeline-recovery-title').closest('dialog').open);
   assert.match(document.body.textContent,/正在运行/);
   assert(!requests.some(item=>item.url.endsWith('/next')));
+});
+test('a failed queue request keeps the successful recovery receipt',async()=>{
+  await render({status:'idle',auto_boundary_originals:17,failQueue:true});
+  await click(button('恢复并整理这批原话'));
+  assert(!requests.some(item=>item.url.endsWith('/restore-auto-boundary')));
+  await click(button('确认恢复并整理'));
+  assert.deepEqual(requests.find(item=>item.url.endsWith('/restore-auto-boundary')).body,{confirm:'RESTORE_AUTO_BOUNDARY'});
+  assert.match(document.body.textContent,/17 条.*排队请求失败.*queue unavailable/);
 });
 after(async()=>{
   if(root)await act(async()=>root.unmount());

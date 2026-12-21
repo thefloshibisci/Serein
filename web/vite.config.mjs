@@ -801,7 +801,7 @@ function sereinMemoryBridge() {
         try {
           const result = await callSereinBackend(candidates || indexStatus || resumeIndex ? "/v1/settings" + request.url : prepare ? "/v1/settings/prepare-memory" : discovery ? "/v1/settings/models/discover" : template ? "/v1/settings/upstreams-template" : "/v1/settings", {
             method: request.method,
-            ...(request.method === "PATCH" || resumeIndex || template || discovery ? { body: await readJsonBody(request, 256_000) } : {}),
+            ...(request.method === "PATCH" || prepare || resumeIndex || template || discovery ? { body: await readJsonBody(request, 256_000) } : {}),
           }, {timeout: prepare ? 600_000 : 30_000});
           response.statusCode = result.status; response.end(JSON.stringify(result.payload));
         } catch {
@@ -812,7 +812,7 @@ function sereinMemoryBridge() {
         response.setHeader("Content-Type","application/json; charset=utf-8");
         response.setHeader("Cache-Control","no-store");
         const action=request.url?.split("?")[0];
-          if(!(request.method==="GET" && (["/status","/progress"].includes(action) || /^\/(?:attempts|pending)\/\d+$/.test(action))) && !(request.method==="POST" && ["/next","/submit","/rebuild","/retry-image","/retry-batch","/restore-auto-boundary","/recovery-preview","/skip-batch","/rebatch","/resume-pending","/archive-pending"].includes(action))) {
+          if(!(request.method==="GET" && (["/status","/progress"].includes(action) || /^\/(?:attempts|pending)\/\d+$/.test(action))) && !(request.method==="POST" && ["/next","/submit","/rebuild","/retry-image","/retry-batch","/restore-auto-boundary","/recovery-preview","/skip-batch","/rebatch","/resume-pending","/archive-pending","/resolve-pending"].includes(action))) {
           response.statusCode=405;response.end(JSON.stringify({error:"method_not_allowed"}));return;
         }
         if(request.method==="POST" && (!String(request.headers["content-type"]).startsWith("application/json") ||
@@ -911,6 +911,24 @@ function sereinMemoryBridge() {
           response.statusCode = 502; response.end(JSON.stringify({ error: "personal_save_unavailable" }));
         }
       });
+      server.middlewares.use("/__serein/live/memory-page", async (request, response) => {
+        response.setHeader("Content-Type", "application/json; charset=utf-8");
+        if (request.method !== "POST") { response.statusCode = 405; response.end(); return; }
+        try {
+          const body = await readJsonBody(request);
+          const upstream = body.detailId
+            ? await callSereinDashboard("/api/fact-events/read-many", {
+                method: "POST", body: { item_ids: [body.detailId], include_sources: true },
+              })
+            : await callSereinDashboard("/api/serein/memory-page", { method: "POST", body });
+          response.statusCode = upstream.status;
+          response.end(JSON.stringify(upstream.payload));
+        } catch {
+          response.statusCode = 502;
+          response.end(JSON.stringify({ error: "memory_page_unavailable" }));
+        }
+      });
+
       server.middlewares.use("/__serein/live/memory-scenes", async (request, response) => {
         response.setHeader("Content-Type", "application/json; charset=utf-8");
         if (request.method !== "POST") {

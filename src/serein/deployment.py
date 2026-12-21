@@ -11,7 +11,8 @@ from .core.store import Store, encode, Conflict, now
 
 DEFAULT_IDENTITY = {'user_name': 'User', 'ai_name': 'AI'}
 DEFAULT_UPSTREAM = {'base_url': '', 'model': '', 'writer_model': '', 'api_key': '',
-                    'writer_enabled': False, 'memory_enabled': False, 'operit_enabled': True}
+                    'writer_enabled': False, 'memory_enabled': False, 'operit_enabled': True,
+                    'context_trim_enabled': False, 'context_keep_turns': 20}
 DEFAULT_FEATURES = {'memos':False, 'persona':False, 'anti_retreat':False, 'window_shadows':False, 'association':False, 'write_context':False, 'relations_auto_accept':False, 'resume':False, 'originals':False, 'favorites':False, 'narrative_tools':False, 'narrative_nightly_organize':False, 'event_to_scene':False, 'current_time':False, 'image_transcription_async':False, 'image_eyes':False}
 DEFAULT_FEATURES.update(dream_read=False, dream_morning=False, memory_candidates=False, pipeline_agent=False)
 DEFAULT_CLOCK = {'timezone':'Asia/Shanghai'}
@@ -73,10 +74,30 @@ def feature_enabled(database, name):
     return bool(read_settings(database)['features'].get(name,False))
 
 
+def reranker_url(model):
+    base = model['base_url']
+    endpoint = model.get('reranker_endpoint')
+    if not endpoint:
+        return base + '/rerank'
+
+    def origin(value):
+        url = urlsplit(value)
+        port = url.port if url.port is not None else (443 if url.scheme == 'https' else 80)
+        return url.scheme, url.hostname, port
+
+    # This request reuses the upstream's credentials. An override is a path
+    # on that upstream, not permission to send its API key to another origin.
+    url = urlsplit(endpoint)
+    if (url.scheme not in ('http', 'https') or not url.hostname or url.username or url.password
+            or url.query or url.fragment or not url.path.strip('/') or origin(endpoint) != origin(base)):
+        raise ValueError('Reranker 完整地址必须是同一上游的 HTTP(S) 接口，不含账号密码、查询参数或片段。')
+    return endpoint
+
+
 def grouped_upstreams(state):
     """Present legacy connections in the same editor without losing credentials."""
     groups = deepcopy(state['upstreams'])
-    route_keys = ('id','label','dimension','query_instruction','document_instruction','tokenizer','reasoning_content_compat')
+    route_keys = ('id','label','dimension','query_instruction','document_instruction','tokenizer','reasoning_content_compat','reasoning_effort_conversion','reranker_endpoint')
     for model in state['models']:
         connection = {key:value for key,value in model.items() if key not in (*route_keys,'model')}
         group = next((item for item in groups if all(item.get(key, '') == connection.get(key, '')
@@ -211,8 +232,13 @@ def save_settings(database, changes):
         if changes.get('features',{}).get('anti_retreat') is False:
             store.conn.execute("UPDATE background_state SET value_json=json_set(value_json,'$.pending',json('{}'),'$.token','','$.running_until',0) WHERE name LIKE 'anti_retreat:%'")
         catalog = configured_models(current)
+        for item in catalog:
+            if item.get('reranker_endpoint'):
+                reranker_url(item)
         if any(item.get('reasoning_content_compat', 'auto') not in ('auto', 'on', 'off') for item in catalog):
             raise ValueError('Unknown reasoning content compatibility policy')
+        if any(item.get('reasoning_effort_conversion', 'off') not in ('off', 'manual') for item in catalog):
+            raise ValueError('Unknown reasoning effort conversion mode')
         known = {item['id'] for item in catalog}
         if len(known) != len(catalog):
             raise ValueError('模型内部 ID 重复。不同上游使用同一模型时，请分别设置不同的 id，upstream_model 保留提供方的模型号。')
