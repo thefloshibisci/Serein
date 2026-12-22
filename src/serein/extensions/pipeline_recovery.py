@@ -238,6 +238,8 @@ def recover_cached_routes(database, data, assignments):
             candidates[key] = dict(row)
     if len(candidates) > MAX_HISTORY_BATCHES:
         raise p.RoutingRecoveryError('route history exceeds bounded producer recovery limit')
+    overlapping_changes=set()
+    proved=set()
     possibilities = {key: {} for key in expected}
     for batch in candidates.values():
         try:
@@ -257,6 +259,14 @@ def recover_cached_routes(database, data, assignments):
             if ([key for key in expected if key in overlap] !=
                     [key for key in source_messages if key in overlap]):
                 continue
+            # Never merge inconsistent frames. Distinguish a split producer
+            # only if each current assignment has its own independent proof.
+            if overlap and all(_message_key(expected[k])==_message_key(source_messages[k]) for k in overlap):
+                owned={k for k in overlap if linked.get(k)==batch['id']}
+                if owned and all(actual.get(k)==wanted[k] for k in owned):
+                    proved.update(owned)
+                    if any(k in linked and k not in owned and actual.get(k)!=wanted[k] for k in overlap):
+                        overlapping_changes.update(owned)
             if not overlap or any(_message_key(expected[key]) != _message_key(source_messages[key])
                                   or actual.get(key) != wanted[key] for key in overlap):
                 continue
@@ -271,6 +281,9 @@ def recover_cached_routes(database, data, assignments):
     if any(len(values) > 1 for values in possibilities.values()):
         raise p.RoutingRecoveryError('ambiguous historical routes; explicit plan rebuild required')
     if any(not values for values in possibilities.values()):
+        missing={k for k,v in possibilities.items() if not v}
+        if proved==set(expected) and missing<=overlapping_changes:
+            raise p.OverlapRecoveryError('recorded route history cannot prove the frozen input range')
         if linked:
             raise p.RoutingRecoveryError('recorded route history cannot prove the frozen input range')
         return None

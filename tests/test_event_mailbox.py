@@ -395,3 +395,25 @@ def test_draft_does_not_schedule_models_or_index_work(setup,monkeypatch):
         assert store.conn.execute("SELECT count(*) FROM documents WHERE kind='scene'").fetchone()[0]==0
         assert [tuple(row) for row in store.conn.execute('SELECT * FROM index_outbox ORDER BY sequence')]==initial_outbox
         assert [tuple(row) for row in store.conn.execute('SELECT * FROM scene_jobs ORDER BY sequence')]==initial_jobs
+
+
+@pytest.mark.parametrize('choice',['keep','skip'])
+def test_opt_in_titles_and_decision(setup,choice):
+    settings,services,key=setup
+    assert 'browse_event_titles' not in tools_for(settings)
+    save_settings(settings.database,{'features':{'event_autonomy':True}})
+    tools=tools_for(settings)
+    assert tools['browse_event_titles']()['items']==[{'event_id':key,'title':'Event'}]
+    assert 'decide_pending_event' not in tools_for(Settings(settings.database,writable=False))
+    assert tools['inspect_pending_event'](key)['event']['readable']
+    choose=tools['decide_pending_event']
+    with pytest.raises(Conflict):choose(key,1,1,choice)
+    first=choose(key,1,0,choice)
+    assert first==choose(key,1,0,choice)
+    assert not tools['browse_event_titles']()['items']
+    with pytest.raises(Conflict):choose(key,1,1,choice)
+    with pytest.raises(Conflict):tools['inspect_pending_event'](key)
+    if choice=='keep':assert tools['promote_event_to_scene'](key,'Title','Rewritten','cue')['id']
+    else:assert services.read(key)['readable']
+    save_settings(settings.database,{'features':{'event_autonomy':False}})
+    with pytest.raises(ValueError):tools['browse_event_titles']()

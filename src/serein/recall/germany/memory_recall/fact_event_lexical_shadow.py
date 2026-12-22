@@ -275,6 +275,7 @@ class FactEventLexicalShadowIndex:
             return {"status": "ok", "candidate_count": 0, "matches": []}
         placeholders = ",".join("?" for _ in query_terms)
         with closing(self._connect()) as conn:
+            conn.execute('PRAGMA cache_size=-16384')
             corpus = conn.execute(
                 "SELECT COUNT(*) AS n, COALESCE(AVG(doc_len), 1) AS avgdl FROM lexical_documents"
             ).fetchone()
@@ -291,7 +292,7 @@ class FactEventLexicalShadowIndex:
                 return {"status": "ok", "candidate_count": 0, "matches": []}
             rows = conn.execute(
                 f"""
-                SELECT d.*, t.term, t.weighted_tf, t.fields_json
+                SELECT d.item_id,d.item_type,d.doc_len,d.body,d.title,d.atomic_question,t.term,t.weighted_tf,t.fields_json
                 FROM lexical_terms t
                 JOIN lexical_documents d ON d.item_id=t.item_id
                 WHERE t.term IN ({placeholders})

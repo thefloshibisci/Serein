@@ -306,12 +306,11 @@ class Store:
             # One active Scene must contain every exact, active source snapshot.
             # Several partial Scenes are not silently combined into full coverage.
             covering = [row[0] for row in self.conn.execute(
-                "SELECT s.id FROM documents s WHERE s.kind='scene' AND s.lifecycle='active' "
-                "AND EXISTS (SELECT 1 FROM evidence_bindings e WHERE e.document_id=? AND e.active=1) "
-                "AND NOT EXISTS (SELECT 1 FROM evidence_bindings e WHERE e.document_id=? AND e.active=1 "
-                "AND NOT EXISTS (SELECT 1 FROM evidence_bindings b WHERE b.document_id=s.id "
-                "AND b.active=1 AND b.source_id=e.source_id)) ORDER BY s.id",
-                (document_id, document_id),
+                "WITH wanted AS (SELECT DISTINCT source_id FROM evidence_bindings WHERE document_id=? AND active=1) "
+                "SELECT s.id FROM documents s JOIN evidence_bindings b ON b.document_id=s.id AND b.active=1 "
+                "JOIN wanted w ON w.source_id=b.source_id WHERE s.kind='scene' AND s.lifecycle='active' "
+                "GROUP BY s.id HAVING COUNT(DISTINCT b.source_id)=(SELECT COUNT(*) FROM wanted) ORDER BY s.id",
+                (document_id,),
             )]
             if covering:
                 reasons.append("covered_by_scene")

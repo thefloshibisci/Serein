@@ -12,6 +12,7 @@ const features = {
   anti_retreat:['防撤退','使用“心绪/防撤退”模型，回复后异步判断、下一轮提示。同一窗口冷却 6 轮且至少 10 分钟。'],
   window_shadows:['窗影','由 agent 主动写下窗口侧影，也可按倒数第几篇读取；1 是最新一篇，多个数字用逗号分隔。关闭后不注册窗影工具。'],
   originals:['原话工具','按文字、日期、角色找原话，默认最多返回 10 条；按 ID 读全文和同会话前后文。上传工具可明确保存当前可见原话，无需经过聊天网关，不会自动完整备份。关闭后不注册这些工具。'],
+  event_autonomy:['主模型自主挑选','需同时开启 Event 升为 Scene。允许主模型查看待选标题，按需读取原话、自主选入或跳过。跳过不删原 Event，已跳过项不会重新出现。'],
   event_to_scene:['Event 升为 Scene','把明确选中的 Event 放入信箱，读过原话后编辑正文与召回入口，再手动升为 Scene；也可由主模型处理选中的草稿。默认关闭，已有记忆和草稿保留。'],
   memory_candidates:['记忆候选工具','允许模型提出、查看和审核 Scene 候选。关闭后隐藏 propose_memory、list_candidates、review_memory，已有候选保留。'],
   favorites:['收藏工具','让模型读取、收藏或取消收藏 Event 和 Scene。读取默认每页 10 条；写入和状态工具可传 favorite。关闭不影响页面收藏。'],
@@ -27,7 +28,7 @@ const fallbackTimeZones = ['Asia/Shanghai','UTC','Asia/Tokyo','Asia/Singapore','
 const timeZones = [...new Set([...fallbackTimeZones,...(Intl.supportedValuesOf?.('timeZone')||[])])];
 const featureGroups = [
   ['陪伴与日常','备忘、心绪、梦境与窗影',['memos','persona','anti_retreat','dream_read','dream_morning','window_shadows']],
-  ['记忆与工具','原话查阅、收藏、记忆候选与关系',['originals','favorites','memory_candidates','event_to_scene','association','write_context','relations_auto_accept']],
+  ['记忆与工具','原话查阅、收藏、记忆候选与关系',['originals','favorites','memory_candidates','event_to_scene','event_autonomy','association','write_context','relations_auto_accept']],
   ['叙事卷','主模型读写与夜间整理',['narrative_tools','narrative_nightly_organize']],
   ['图片识别补充','聊天主模型不能识图时的处理方式',['image_eyes']],
 ];

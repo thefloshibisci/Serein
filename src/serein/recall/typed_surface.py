@@ -11,6 +11,19 @@ from copy import copy
 from functools import lru_cache
 import json
 import math
+import hashlib
+from contextvars import ContextVar
+
+_hook_clock = ContextVar('hook_clock', default=None)
+
+
+def mark(stage):
+    trace = _hook_clock.get()
+    if trace is not None:
+        tick = time.monotonic()
+        trace['ms'][stage] = round(1000*(tick-trace['last']))
+        trace['last'] = tick
+
 from operator import mul
 import re
 from threading import Lock
@@ -32,7 +45,7 @@ from ..deployment import read_from_store
 
 
 _VECTOR_CACHE_LIMIT = 4096
-_VECTOR_CACHE: OrderedDict[str, array] = OrderedDict()
+_VECTOR_CACHE: OrderedDict[bytes, array] = OrderedDict()
 _VECTOR_CACHE_LOCK = Lock()
 
 try:
@@ -62,7 +75,8 @@ def _document_payloads(conn, identifiers):
 
 def _decode_vector(raw):
     """Decode a stored JSON vector once, keyed by its exact serialized value."""
-    key = str(raw)
+    text = str(raw)
+    key = hashlib.sha256(text.encode('utf-8','surrogatepass')).digest()
     with _VECTOR_CACHE_LOCK:
         cached = _VECTOR_CACHE.get(key)
         if cached is not None:
@@ -72,17 +86,17 @@ def _decode_vector(raw):
     # CLI-only installs and legacy inputs unsupported by it retain stdlib
     # parsing, including its validation and exception types.
     if _vector_json is None:
-        values = json.loads(key)
+        values = json.loads(text)
     else:
         try:
-            values = _vector_json.loads(key)
+            values = _vector_json.loads(text)
         except _vector_json.JSONDecodeError:
-            values = json.loads(key)
+            values = json.loads(text)
     # JSON produces only builtin types. The array conversion rejects strings,
     # nulls and containers in C; reject JSON booleans explicitly because their
     # numeric conversion would otherwise accept them as 0/1. Numeric JSON text
     # cannot contain either literal, so this also safely covers nested values.
-    if not isinstance(values, list) or 'true' in key or 'false' in key:
+    if not isinstance(values, list) or 'true' in text or 'false' in text:
         raise ValueError('Stored embedding is not a finite JSON number array')
     try:
         decoded = array('d', values)
@@ -238,9 +252,11 @@ class Snapshot:
             raw_metadata[doc['id']] = doc.pop('metadata_json')
             doc['metadata'] = json.loads(raw_metadata[doc['id']])
             documents[doc['id']] = doc
+        mark('documents')
         source_sets = {}
         for row in canonical.execute("SELECT document_id,source_id FROM evidence_bindings WHERE active=1"):
             source_sets.setdefault(row['document_id'], set()).add(row['source_id'])
+        mark('bindings')
         predecessors = {row[0] for row in canonical.execute("SELECT predecessor_id FROM event_replacements")}
         source_scenes = {}
         for document_id, sources in source_sets.items():
@@ -309,6 +325,7 @@ class Snapshot:
             self.catalog[doc['id']] = {'owner_kind': doc['kind'], 'title': doc['title'], 'body': body,
                 'memory_date': str(day), 'recallable': obj['surface_state']['can_surface']}
         whole, parts = _vector_rows(search.conn, stamps, bool(use_passages and search.has_passages))
+        mark('vector_load')
         for key, stored_vector in whole:
             if stored_vector is None:
                 self.suppressed['invalid_whole_vector'] += 1
@@ -578,6 +595,9 @@ def run(engine, query, result, gate, decision, embedding, *, cutoff, limit, use_
     with Search(engine.settings.database,engine.settings.index) as search:
         association_enabled=read_from_store(search.reader.store)['features']['association']
         snapshot=Snapshot(search,query,engine.policy,embedding,cutoff,use_passages,engine.settings)
+        mark('scoring_and_cues')
+        if deadline_at is not None and time.monotonic() >= deadline_at:
+            return {**result,'status':'skipped','reason':'hook_deadline_after_snapshot'}
         upstream=CandidateGateway()
         upstream.__dict__.update(copy(gate.engine.__dict__))
         entity_index=upstream.observed_entity_shadow_index
@@ -596,6 +616,7 @@ def run(engine, query, result, gate, decision, embedding, *, cutoff, limit, use_
         if recall_ablation=='without_embedding':
             snapshot.whole.clear();snapshot.passages.clear()
         found=upstream.collect_signals(query.text,embedding['embedding'])
+        mark('signals')
         if found.get('status')=='not_retrieved':
             ranked=[];all_entity_matches=[];rows=[];entry_counts=Counter()
         else:
@@ -628,6 +649,7 @@ def run(engine, query, result, gate, decision, embedding, *, cutoff, limit, use_
         surface=upstream._typed_surface_reranker_gate(query.text,scope,gate.debug(decision,user_utterance=query.user_utterance),
                     candidates=rows,owner_entity_matches=owner_matches)
         result['surface_reranker_gate']={**surface,'entity_scope':scope}
+        mark('selection')
         if surface.get('applied') or found.get('status')=='not_retrieved':
             return {**result,'status':'skipped','reason':found.get('reason') or surface['reason']}
         if association_enabled:
@@ -645,7 +667,7 @@ def run(engine, query, result, gate, decision, embedding, *, cutoff, limit, use_
         scores={}
         if admission['mode']=='direct_evidence_rerank' and rows and engine.reranker:
             remaining=deadline_at-time.monotonic() if deadline_at is not None else None
-            if remaining is not None and remaining < 1.8:
+            if remaining is not None and remaining < (.45 if _hook_clock.get() is not None else 1.8):
                 return {**result,'status':'skipped','reason':'hook_deadline_before_reranker','admission':admission}
             from .passages import regions
             documents=[{'ref':upstream._typed_owner_ref(row),'title':snapshot.objects[row['owner_id']]['document']['title'], 'body':'',
@@ -659,7 +681,7 @@ def run(engine, query, result, gate, decision, embedding, *, cutoff, limit, use_
             try:
                 if remaining is not None and isinstance(engine.reranker,RerankerClient):
                     import httpx
-                    with httpx.Client(timeout=max(.05,remaining)) as transport:
+                    with httpx.Client(timeout=max(.05,deadline_at-time.monotonic()-.15)) as transport:
                         scores=engine.reranker(rerank_query,documents,client=transport)
                 else:
                     scores=engine.reranker(rerank_query,documents)
@@ -667,6 +689,7 @@ def run(engine, query, result, gate, decision, embedding, *, cutoff, limit, use_
                 result['reranker_error']=exc.code
             except ValueError:
                 result['reranker_error']='provider_score_unavailable'
+            mark('rerank')
             admission=evaluate_typed_admission_shadow(query.text,admission_scope,rows,rerank_scores=scores,
                                                        direct_threshold=engine.policy.direct_threshold)
         result['admission']={**admission,'rerank_query':rerank_query}

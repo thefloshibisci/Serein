@@ -79,6 +79,10 @@ class PromptLimitError(ValueError):
 class RoutingRecoveryError(ValueError):
     """A durable route cannot be proved safe to use for its frozen batch."""
 
+class OverlapRecoveryError(RoutingRecoveryError):
+    """Replan, never combine conflicting producer frames."""
+
+
 
 def initialize(database):
     with Store(database) as store:
@@ -510,7 +514,8 @@ def mark_needs_repair(database,batch,error,*,settlement=False):
                     '无法恢复原计划时，明确作废本批计划并重新归线。' if settlement else
                     '归线材料需要修复；原话和已完成步骤保留。修复后点击“重新校验并继续”。')}
     if settlement:detail['repair_kind']='event_settlement'
-    elif str(error)=='cached route JSON is invalid' or str(error).startswith('invalid cached Track card: '):
+    elif (isinstance(error,OverlapRecoveryError) or str(error)=='cached route JSON is invalid'
+          or str(error).startswith('invalid cached Track card: ')):
         detail['repair_kind']='cache_only'
     with Store(database) as store,store.transaction(immediate=True):
         store.conn.execute("UPDATE pipeline_batches SET status='needs_repair',result_json=? WHERE id=?",(encode(detail),batch['id']))

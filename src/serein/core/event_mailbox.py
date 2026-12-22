@@ -64,8 +64,28 @@ def current(store,request,*,active=True):
     return event,row,revision
 
 
+def require_autonomy(store):
+    from ..deployment import read_from_store
+    flags=read_from_store(store)['features']
+    if not (flags['event_autonomy'] and flags['event_to_scene']):
+        raise ValueError('Autonomous Event selection is disabled')
+
+
+def pending(store,event_id):
+    from .feelings import access_status
+    doc=store.read(event_id)
+    if (not doc or doc['kind']!='event' or doc['lifecycle']!='active'
+            or access_status(store,doc)!='available' or store.read(promoted_scene_id(event_id))):
+        return False
+    row=row_for(store,event_id)
+    return row is None or json.loads(row['payload_json'])['status']=='pending'
+
+
 def mutate(store,request,action):
     event,row,revision=current(store,request,active=action!='remove')
+    if request.get('autonomous'):
+        require_autonomy(store)
+        if not pending(store,event['id']):raise Conflict('Candidate no longer pending')
     value=json.loads(row['payload_json']) if row else {'status':item_for(store,event['id'])['status'],'draft':{'title':event['title'],'body_md':event['body_md'],'cues':[]},'draft_event_revision':event['revision']}
     if action=='select':
         if value.get('status')=='completed':raise Conflict('Completed entries cannot be selected again')
@@ -118,10 +138,14 @@ def complete(store,row,scene_id):
 class EventMailbox:
     def __init__(self,database):self.database=database
 
-    def list(self,*,status='pending',limit=20,offset=0,processable_only=False,cursor=None):
+    def list(self,*,status='pending',limit=20,offset=0,processable_only=False,cursor=None,titles=False):
         if status not in ('pending','approved','retained','completed','removed','all'):raise ValueError('Invalid mailbox status')
         if type(limit) is not int or not 1<=limit<=100 or type(offset) is not int or offset<0:raise ValueError('Invalid pagination')
         with Store(self.database,read_only=True) as store:
+            if titles:
+                store.conn.execute('BEGIN')
+                require_autonomy(store)
+                if status!='pending':raise ValueError('Expected pending')
             store.conn.create_function('promoted_scene_id',1,promoted_scene_id)
             where="d.kind='event' AND (p.key IS NOT NULL OR (d.lifecycle='active' AND NOT EXISTS (SELECT 1 FROM documents s WHERE s.id=promoted_scene_id(d.id))))";params=[SCOPE]
             join=' FROM documents d LEFT JOIN personal_records p ON p.document_id=d.id AND p.scope=? WHERE '
@@ -142,13 +166,21 @@ class EventMailbox:
                 where+=" AND json_extract(p.payload_json,'$.status')='approved' AND d.lifecycle='active' AND NOT EXISTS (SELECT 1 FROM documents s WHERE s.id=promoted_scene_id(d.id))"
             rows=store.conn.execute('SELECT d.id AS key,d.created_at FROM documents d LEFT JOIN personal_records p ON p.document_id=d.id AND p.scope=? WHERE '+where+
                 ' ORDER BY d.created_at,d.id LIMIT ? OFFSET ?',(*params,limit+1,offset)).fetchall()
-            items=[item_for(store,row['key']) for row in rows[:limit]]
-            return {'items':items,'counts':counts,'has_more':len(rows)>limit,'next_offset':offset+len(items),
-                'next_cursor':base64.urlsafe_b64encode(encode([rows[len(items)-1]['created_at'],rows[len(items)-1]['key']]).encode()).decode() if items else None}
+            if titles:
+                items=[{'event_id':row['key'],'title':store.read(row['key'])['title']}
+                       for row in rows[:limit] if pending(store,row['key'])]
+            else:
+                items=[item_for(store,row['key']) for row in rows[:limit]]
+            return {'items':items,'counts':counts,'has_more':len(rows)>limit,'next_offset':offset+len(rows[:limit]),
+                'next_cursor':base64.urlsafe_b64encode(encode([rows[min(limit,len(rows))-1]['created_at'],rows[min(limit,len(rows))-1]['key']]).encode()).decode() if rows else None}
 
-    def read(self,event_id):
+    def read(self,event_id,*,undecided=False):
         from .reader import Reader
         with Reader(self.database) as reader:
+            if undecided:
+                if not reader.store.conn.in_transaction:reader.store.conn.execute('BEGIN')
+                require_autonomy(reader.store)
+                if not pending(reader.store,event_id):raise Conflict('Candidate unavailable')
             result=item_for(reader.store,event_id,detail=True)
             result['event']=reader.read(event_id,with_evidence=True)
             return result

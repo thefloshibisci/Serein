@@ -37,7 +37,9 @@ class Recall:
         if method not in {"lexical", "semantic"} or not 1 <= limit <= 100:
             raise ValueError("Invalid recall method or limit")
         from .lifecycle import check_before_recall
+        from .typed_surface import mark
         check_before_recall(self.settings, deadline_at)
+        mark('setup')
         if surface_only and (mode != "lookup" or method != "lexical"):
             raise ValueError("surface_only is reserved for lexical lookup")
         query = Query(text, topic, intent, mode, tuple(exclude_ids), tuple(delivered_ids), user_utterance)
@@ -70,6 +72,7 @@ class Recall:
                 import httpx,time
                 with httpx.Client(timeout=max(.05,deadline_at-time.monotonic())) as transport:
                     embedded=client.query(text,client=transport)
+            mark('embedding')
             options = {"query_embedding": embedded, "min_cosine": min_cosine}
         gate, decision = None, None
         if method == "semantic" and mode == "surface" and intent == "direct" and self.policy.routing_file:

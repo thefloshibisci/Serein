@@ -155,6 +155,9 @@ def prepare(settings, *, budget_seconds=30.0):
                     _check_deadline(deadline)
                     typed_surface._document_stamp(row['id'], row['kind'], row['revision'],
                         row['title'], row['body_md'], row['metadata_json'])
+                # Warm hot evidence pages without retaining any access decision.
+                for _ in canonical.execute('SELECT document_id,source_id FROM evidence_bindings WHERE active=1'):
+                    _check_deadline(deadline)
                 from .policy import RecallPolicy
                 from .germany.memory_recall.observed_entities import _term_pattern
                 policy_path = RecallPolicy.from_config(selected.recall).germany_policy_file
