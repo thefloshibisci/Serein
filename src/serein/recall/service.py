@@ -31,7 +31,7 @@ class Recall:
     def run(self, text, *, mode="surface", limit=5, with_evidence=False, method="lexical", min_cosine=None,
             topic=None, intent="direct", exclude_ids=(), delivered_ids=(), use_passages=None,
             body_char_limit=1200, delivered_menu_keys=(), recall_ablation='normal', deadline_at=None,
-            user_utterance=False, surface_only=False):
+            user_utterance=False, surface_only=False, topic_hints=()):
         if recall_ablation not in ('normal','without_cues','without_embedding'):
             raise ValueError('Unsupported recall ablation')
         if method not in {"lexical", "semantic"} or not 1 <= limit <= 100:
@@ -98,7 +98,7 @@ class Recall:
                        cutoff=-1.0, limit=limit,
                        use_passages=self.policy.passages_enabled and use_passages is not False,
                        with_evidence=with_evidence, body_char_limit=body_char_limit,
-                       delivered_menu_keys=delivered_menu_keys, recall_ablation=recall_ablation,deadline_at=deadline_at)
+                       delivered_menu_keys=delivered_menu_keys, recall_ablation=recall_ablation,deadline_at=deadline_at,topic_hints=topic_hints)
         pools, candidates = {}, []
         with Search(self.settings.database, self.settings.index) as search:
             for kind in ("event", "scene"):
