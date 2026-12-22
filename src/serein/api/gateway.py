@@ -66,9 +66,10 @@ def routes(services,auth):
             _hook_clock.reset(token)
             if not simulation:
                 logging.getLogger('uvicorn.error.serein_recall').info(
-                    'hook_ms=%d stages=%s cards=%d budget_skip=%s rerank_error=%s failed=%s',
+                    'hook_ms=%d stages=%s cards=%d budget_skip=%s rerank_error=%s failed=%s vector_mode=%s owners_read=%d',
                     round((time.monotonic()-start)*1000),trace['ms'],len(result.get('cards',[])),
-                    str(result.get('reason','')).startswith('hook_deadline'),bool(result.get('reranker_error')),not result)
+                    str(result.get('reason','')).startswith('hook_deadline'),bool(result.get('reranker_error')),not result,
+                    trace.get('vector_mode','none'),trace.get('owners_read',0))
         if not maximum:
             from ..core.preferences import Preferences, surface
             result = surface(result, Preferences(services._settings.database).match(query))

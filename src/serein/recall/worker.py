@@ -64,6 +64,10 @@ class IndexWorker:
             try:
                 result=update_pending(self.settings, background_poll=True)
                 if result.get('catch_up') and result.get('remaining',0):delay=.1
+                elif result.get('updated') and not self.stop.is_set():
+                    # Outside the guarded (potentially billed) operation.
+                    from .warmup import after_update
+                    after_update(self.settings)
             except IndexBlocked:
                 pass  # Durable pause/backoff/busy state is exposed in Settings.
             except Exception:

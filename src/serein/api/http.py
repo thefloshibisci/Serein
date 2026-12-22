@@ -60,6 +60,8 @@ def create_app(settings, *, token: str, live: bool=False, token_file: Path | Non
         from ..lifecycle import lifespan as application_lifespan
         if live:
             from ..recall.warmup import startup_prepare
+            from ..recall.vector_epochs import setup as setup_vector_epochs
+            await asyncio.to_thread(setup_vector_epochs, settings)
             _app.state.recall_warmup = await startup_prepare(settings)
         async with application_lifespan(application):
             async with mcp_server.session_manager.run():
