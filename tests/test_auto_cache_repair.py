@@ -28,3 +28,26 @@ def test_repair_after_validation(settings,damage):
     else:
         assert result is None
         with Store(db) as store:assert store.conn.execute('SELECT status FROM pipeline_batches WHERE id=?',(batch['id'],)).fetchone()[0]=='needs_repair'
+
+
+def test_split_producer_replans_only_with_proof(settings,monkeypatch):
+    from test_pipeline_route_history import freeze,history
+    from serein.extensions import pipeline_recovery as r
+    db=settings.database
+    ingest(settings)
+    batch,data=freeze(settings)
+    first=history(settings,data,key='route:first')
+    history(settings,data,key='route:second')
+    with Store(db) as store:r.record_routes(store.conn,'route:first',first['assignments'][:1])
+    frames=r._frames
+    def split(db,row):
+        from copy import deepcopy
+        for frame in frames(db,row):
+            item=deepcopy(frame)
+            if row['id']=='route:first':item['assignments'][-1]['routing_role']='context'
+            yield item
+    monkeypatch.setattr(r,'_frames',split)
+    with pytest.raises(p.OverlapRecoveryError) as failure:p.cached_route_result(db,data)
+    p.mark_needs_repair(db,batch,failure.value)
+    assert p._recover_bad_cache(db)['status']=='rebuilt'
+    assert p._recover_bad_cache(db) is None

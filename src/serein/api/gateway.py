@@ -47,13 +47,28 @@ def routes(services,auth):
             raise HTTPException(400,'recall_ablation_requires_simulation_debug_full')
         maximum=max(0,min(5,int(body.get('max_notes',body.get('max_cards',2)))))
         char_limit=max(160,min(2400,int(body.get('max_chars',1200))))
-        deadline=None if simulation else time.monotonic()+9.0
-        result=services.recall(query,method='semantic',mode='surface',min_cosine=.5,limit=max(1,maximum),
-            user_utterance=True,
-            delivered_ids=body.get('delivered_ids',[]),exclude_ids=body.get('exclude_ids',[]),
-            use_passages=body.get('use_passages'),body_char_limit=char_limit,
-            delivered_menu_keys=body.get('delivered_menu_keys',[]),recall_ablation=ablation,
-            deadline_at=deadline, **({'threshold_override':threshold} if threshold is not None else {})) if maximum else {'cards':[],'context':'','selected_refs':[]}
+        from ..recall.typed_surface import _hook_clock, mark
+        import logging
+        start=time.monotonic()
+        deadline=None if simulation else start+4.4
+        trace={'last':start,'ms':{}}
+        token=_hook_clock.set(None if simulation else trace)
+        result={}
+        try:
+            result=services.recall(query,method='semantic',mode='surface',min_cosine=.5,limit=max(1,maximum),
+                user_utterance=True,
+                delivered_ids=body.get('delivered_ids',[]),exclude_ids=body.get('exclude_ids',[]),
+                use_passages=body.get('use_passages'),body_char_limit=char_limit,
+                delivered_menu_keys=body.get('delivered_menu_keys',[]),recall_ablation=ablation,
+                deadline_at=deadline, **({'threshold_override':threshold} if threshold is not None else {})) if maximum else {'cards':[],'context':'','selected_refs':[]}
+        finally:
+            mark('finish')
+            _hook_clock.reset(token)
+            if not simulation:
+                logging.getLogger('uvicorn.error.serein_recall').info(
+                    'hook_ms=%d stages=%s cards=%d budget_skip=%s rerank_error=%s failed=%s',
+                    round((time.monotonic()-start)*1000),trace['ms'],len(result.get('cards',[])),
+                    str(result.get('reason','')).startswith('hook_deadline'),bool(result.get('reranker_error')),not result)
         if not maximum:
             from ..core.preferences import Preferences, surface
             result = surface(result, Preferences(services._settings.database).match(query))

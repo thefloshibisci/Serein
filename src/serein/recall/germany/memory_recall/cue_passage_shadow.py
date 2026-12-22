@@ -10,7 +10,10 @@ from contextlib import closing
 from datetime import datetime, timezone
 from typing import Any, Iterable, Protocol
 
-from openai import AsyncOpenAI
+def AsyncOpenAI(**kwargs):
+    # Only the writable binder needs the SDK, never request-time lookup.
+    from openai import AsyncOpenAI as client
+    return client(**kwargs)
 
 from ..utils import normalize_scene_cues
 
