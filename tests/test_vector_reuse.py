@@ -56,3 +56,137 @@ def test_literal_shortcuts_match_original():
         for text in ['小熊小熊','测试A','测试a','中英a','xA.1 a.1','a+b','sSß','']:
             for n in [1,8]:
                 assert _term_spans(text,term,limit=n)==[m.span() for m in _term_pattern(term).finditer(text)][:n]
+
+
+from contextlib import closing
+from types import SimpleNamespace
+from serein.recall import vector_epochs as epochs, warmup
+from serein.recall.index import APPLICATION_ID
+
+
+@pytest.fixture(params=['delete','wal'])
+def tracked(tmp_path,request):
+    path=tmp_path/'live.sqlite'
+    with closing(sqlite3.connect(path)) as db:
+        db.row_factory=sqlite3.Row
+        db.executescript(f"""pragma application_id={APPLICATION_ID}; pragma user_version=1;
+            pragma journal_mode={request.param};
+            create table settings(key text primary key,value text);
+            insert into settings values('build_counts','{{}}'),('embedding_dimension','2');
+            create table documents(id text primary key,kind text,stamp text);
+            create table vectors(id text primary key,embedding text,dimension integer);
+            create table passages(document_id text,ordinal integer,stamp text,start_offset int,end_offset int,text text,embedding text,primary key(document_id,ordinal));""")
+        stamps=dict.fromkeys(map(str,range(123)),'v1')
+        with db:
+            db.executemany("insert into documents values(?,'scene','v1')",[(k,) for k in stamps])
+            db.execute("insert into vectors select id,'[1,0]',2 from documents")
+            db.execute("insert into passages select id,1,stamp,0,2,'AB','[0,1]' from documents")
+        assert epochs.install(path) and epochs.install(path)
+        token=t._hook_clock.set({})
+        def fetch(count,mode='incremental',parts=True,ids=None):
+            active=stamps if ids is None else ids
+            rows=t._vector_rows(db,active,parts)
+            assert rows==t._read_vectors(db,active,parts)
+            assert t._hook_clock.get()==dict(owners_read=count,vector_mode=mode)
+            return rows
+        try:
+            fetch(len(stamps),'full')
+            yield path,db,stamps,fetch
+        finally:
+            t._hook_clock.reset(token)
+            t.clear_vector_rows()
+
+
+def test_exact_incremental_and_same_stamp_backfills(tracked):
+    path,db,stamps,fetch=tracked
+    fetch(0,'hit')
+    db.execute("update vectors set embedding='[0,1]' where id='2'");db.commit()
+    fetch(1)
+    for value in (None,'[1,0]','bad','[0,1]'):
+        db.execute("update passages set embedding=? where document_id='2'",(value,));db.commit()
+        fetch(1)
+    db.execute("update passages set text='XY' where document_id='10'");db.commit()
+    fetch(1)
+    db.execute("insert or replace into vectors values('5','[0,1]',2)");db.commit()
+    fetch(1)
+    with db:
+        db.execute("delete from vectors where id='6'")
+        db.execute("delete from passages where document_id='6'")
+        db.execute("delete from documents where id='6'")
+    stamps.pop('6');fetch(0)
+    with db:
+        db.execute("insert into documents values('6','scene','v1')")
+        db.execute("insert or ignore into vectors values('6','[0,1]',2)")
+    stamps['6']='v1';fetch(1)
+    with db:
+        db.execute("update documents set stamp='v2' where id='5'")
+        db.execute("update vectors set embedding='[1,0]' where id='5'")
+    stamps['5']='v2';fetch(1)
+    fetch(0,'hit',ids={k:v for k,v in stamps.items() if k!='6'})
+    fetch(0,'hit')
+    fetch(len(stamps),'full',False)
+    fetch(len(stamps),'full')
+
+
+def test_unverified_history_never_reuses_rows(tracked):
+    path,db,stamps,fetch=tracked
+    with db:db.execute("update settings set value='9' where key='embedding_dimension'")
+    fetch(len(stamps),'full')
+    with db:
+        db.execute('drop trigger serein_vector_epochs_v1_vectors_update')
+        db.execute("update vectors set embedding='[0,1]' where id='0'")
+    fetch(len(stamps),'full')
+    assert not epochs.install(path)
+    db.execute("update vectors set embedding='[1,0]' where id='0'");db.commit()
+    fetch(len(stamps),'full')
+    db.execute('BEGIN')
+    try:fetch(len(stamps),'direct')
+    finally:db.rollback()
+
+
+def test_restore_and_concurrent_write(tracked,monkeypatch):
+    path,db,stamps,fetch=tracked
+    with closing(sqlite3.connect(':memory:')) as copy:
+        db.backup(copy)
+        db.execute("update vectors set embedding='[0,1]' where id='0'");db.commit()
+        fetch(1)
+        copy.backup(db)
+        assert t._vector_rows(db,stamps,True)==t._read_vectors(db,stamps,True)
+    db.execute("update vectors set embedding='[0,1]' where id='2'");db.commit()
+    if db.execute('pragma journal_mode').fetchone()[0]=='wal':
+        orig=t._read_vectors
+        def race(reader,changed,parts):
+            db.execute("update vectors set embedding='[0,1]' where id='4'");db.commit()
+            return orig(reader,changed,parts)
+        with monkeypatch.context() as m:
+            m.setattr(t,'_read_vectors',race)
+            t._vector_rows(db,stamps,True)
+            assert t._hook_clock.get()['vector_mode']=='uncached'
+        fetch(2)
+    else:fetch(1)
+
+
+def test_worker_refresh_primes_only_dirty_payloads(tracked,monkeypatch):
+    from serein import configured_models
+    path,db,stamps,fetch=tracked
+    main=path.with_name('main.sqlite')
+    with closing(sqlite3.connect(main)) as canonical,canonical:
+        canonical.execute('create table documents(id,kind,lifecycle,manual_surface)')
+        canonical.executemany("insert into documents values(?,'scene','active',1)",[(k,) for k in stamps])
+    settings=SimpleNamespace(writable=True,index=path,database=main,recall={'passages_enabled':True},embedding={'test':True})
+    monkeypatch.setattr(configured_models,'effective_settings',lambda s:s)
+    monkeypatch.setattr(warmup,'effective_settings',lambda s:s)
+    db.execute("update passages set embedding='[1,0]' where document_id='7'");db.commit()
+    original=t._read_vectors
+    calls=[]
+    def count(reader,changed,parts):
+        calls.append(list(changed))
+        return original(reader,changed,parts)
+    with monkeypatch.context() as m:
+        m.setattr(t,'_read_vectors',count)
+        assert warmup.after_update(settings)=={'vector_mode':'incremental','owners_read':1}
+        t._vector_rows(db,stamps,True)
+        assert calls==[['7']]
+    fetch(0,'hit')
+    settings.writable=False
+    assert not epochs.setup(settings)

@@ -168,7 +168,42 @@ def _read_vectors(conn, stamps, passages):
             if stamps.get(r['document_id']) == r['stamp']:
                 parts.append((r['document_id'], {k:r[k] for k in
                     ('ordinal','start_offset','end_offset','text')}, decode(r)))
+    whole.sort(key=lambda row:row[0])
+    parts.sort(key=lambda row:(row[0],row[1]['ordinal']))
     return whole, parts
+
+
+def _record_cache(mode, owners):
+    trace = _hook_clock.get()
+    if trace is not None:
+        trace['vector_mode'] = mode
+        trace['owners_read'] = owners
+
+
+def _merge_rows(old, fresh, unchanged):
+    whole, parts = ([row for row in group if row[0] in unchanged]+added
+                    for group,added in zip(old, fresh))
+    whole.sort(key=lambda row:row[0])
+    parts.sort(key=lambda row:(row[0],row[1]['ordinal']))
+    return whole,parts
+
+
+def _load_generation(db, state, stamps, passages):
+    from .vector_epochs import snapshot
+    contract, tags = snapshot(db)
+    reusable = set()
+    if (contract is not None and state.get('contract') == contract
+            and state.get('passages') == passages):
+        for key,stamp in stamps.items():
+            tag = tags.get(key)
+            if (tag is not None and tag[0] == stamp and tag == state['tags'].get(key)
+                    and state['stamps'].get(key) == stamp):
+                reusable.add(key)
+    needed = {key:stamp for key,stamp in stamps.items() if key not in reusable}
+    fresh = _read_vectors(db, needed, passages) if needed else ([],[])
+    rows = _merge_rows(state['rows'],fresh,reusable) if reusable else fresh
+    mode = 'incremental' if reusable else 'full'
+    return rows,contract,tags,mode,len(needed)
 
 
 def _vector_rows(conn, stamps, passages):
@@ -176,10 +211,9 @@ def _vector_rows(conn, stamps, passages):
     import os
     path = conn.execute('PRAGMA database_list').fetchone()[2]
     if not path or conn.in_transaction or len(stamps) < 100:
+        _record_cache('direct',len(stamps))
         return _read_vectors(conn, stamps, passages)
     with _ROW_LOCK:
-        # data_version is comparable only on the same SQLite connection.
-        # Replace the watcher on atomic swaps, process changes or file changes.
         stat = os.stat(path)
         identity = (os.getpid(), path, stat.st_dev, stat.st_ino)
         state = _ROW_STATE
@@ -194,16 +228,29 @@ def _vector_rows(conn, stamps, passages):
         version = db.execute('PRAGMA data_version').fetchone()[0]
         key = (version, stat.st_mtime_ns, stat.st_ctime_ns, passages, stat.st_size)
         if state.get('key') == key and stamps.items() <= state['stamps'].items():
+            _record_cache('hit',0)
             if state['stamps'] == stamps:
                 return state['rows']
-            # Startup may have warmed a superset; reapply live eligibility.
+            # A prewarmed superset must never widen live eligibility.
             return tuple([r for r in group if r[0] in stamps] for group in state['rows'])
-        state.pop('key', None)
-        state.pop('rows', None)
-        rows = _read_vectors(db, stamps, passages)
-        if (len(rows[0])+len(rows[1]) <= _VECTOR_CACHE_LIMIT and
-                version == db.execute('PRAGMA data_version').fetchone()[0]):
-            state.update(key=key, rows=rows, stamps=dict(stamps))
+        db.execute('BEGIN')
+        try:
+            rows,contract,tags,mode,count = _load_generation(db,state,stamps,passages)
+        finally:
+            db.rollback()
+        after = os.stat(path)
+        if (after.st_dev,after.st_ino) != (stat.st_dev,stat.st_ino):
+            # As with explicitly pinned readers, use only the caller's index.
+            _record_cache('swap',len(stamps))
+            return _read_vectors(conn,stamps,passages)
+        if (sum(map(len,rows)) <= _VECTOR_CACHE_LIMIT and
+                version == db.execute('PRAGMA data_version').fetchone()[0] and
+                (after.st_mtime_ns,after.st_ctime_ns,after.st_size) == key[1:3]+key[4:]):
+            state.update(key=key,rows=rows,stamps=dict(stamps),passages=passages,
+                         contract=contract,tags=tags)
+        else:
+            mode='uncached'
+        _record_cache(mode,count)
         return rows
 
 

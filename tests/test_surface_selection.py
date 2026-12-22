@@ -21,7 +21,11 @@ def legacy(tmp_path,monkeypatch):
     class Embedding:
         def __init__(self,*a,**kw):pass
         def query(self,text):return dict(query=text,profile=profile,embedding=[1.,0.])
-    monkeypatch.setattr('serein.adapters.embedding.EmbeddingClient',Embedding)
+    # A lazy import (e.g. semantic_setup) can retain a fake class beyond
+    # fixture teardown. Patch methods so all importers see their restoration.
+    from serein.adapters.embedding import EmbeddingClient
+    monkeypatch.setattr(EmbeddingClient,'__init__',Embedding.__init__)
+    monkeypatch.setattr(EmbeddingClient,'query',Embedding.query)
     def build(rows,metadata=None,bodies=None):
         with Store(settings.database) as store:
             for key,kind,score,day in rows:

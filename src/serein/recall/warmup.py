@@ -199,3 +199,37 @@ async def startup_prepare(settings):
     logging.getLogger('uvicorn.error.serein_recall_warmup').info('Recall vector warmup status=%s reason=%s vectors=%s elapsed_ms=%s',
         receipt['status'], receipt['reason'], receipt['vectors'], receipt['elapsed_ms'])
     return receipt
+
+
+def after_update(settings):
+    """Warm existing rows only after the queue is drained. No model or recall."""
+    try:
+        from .vector_epochs import setup
+        started = time.monotonic()
+        if not setup(settings):
+            return
+        selected = effective_settings(settings)
+        with ExitStack() as stack:
+            deadline = started+8
+            main = _connect(stack,selected.database,deadline)
+            db = _connect(stack,selected.index,deadline)
+            owners = {row[0] for row in main.execute(
+                "SELECT id FROM documents WHERE kind IN ('scene','event') AND lifecycle='active' AND manual_surface=1")}
+            stamps = {row[0]:row[1] for row in db.execute(
+                "SELECT id,stamp FROM documents WHERE kind IN ('scene','event')") if row[0] in owners}
+            if not 100 <= len(stamps) <= typed_surface._VECTOR_CACHE_LIMIT:
+                return
+            trace = {}
+            handle = typed_surface._hook_clock.set(trace)
+            try:
+                _check_deadline(deadline)
+                rows = typed_surface._vector_rows(db,stamps,bool(selected.recall.get('passages_enabled')))
+            finally:
+                typed_surface._hook_clock.reset(handle)
+            logging.getLogger('uvicorn.error.serein_recall').info(
+                'vector_refresh=%s owners_read=%d vectors=%d elapsed_ms=%d',
+                trace.get('vector_mode','none'),trace.get('owners_read',0),sum(map(len,rows)),
+                round((time.monotonic()-started)*1000))
+            return trace
+    except Exception:
+        logging.getLogger(__name__).warning('Vector refresh deferred to next retrieval')
