@@ -81,7 +81,7 @@ def tools_for(services, settings):
     def write_scene(content: str, cues: list[str], title: str = '', date: str = '', domain: str = '',
                     evidence_refs: list[dict] | None = None, favorite: StrictBool | None = None,
                     feel_sources: list[dict] | None = None):
-        """Save an authored Scene without summarization, with content and 1..8 short cues. For a subjective feeling pass cues=[] and feel_sources=[{kind:event/scene/source,id,...}]; real readable source versions/hashes are frozen, never factual evidence, and automatic surfacing defaults off. Feel uses content/title only; other Scene options must be omitted. Ordinary Scenes omit feel_sources; evidence_refs are optional and only attached when explicitly requested. Use edit_scene for edits. Read/check before retrying a lost response: independent calls create independent Scenes."""
+        """Save an authored Scene without summarization, with content and 1..8 short cues. For a subjective feeling pass cues=[] and feel_sources=[{kind:event/scene/source,id,...}]; real readable source versions/hashes are frozen, never factual evidence, and automatic surfacing defaults on for new feelings subject to visibility checks. Feel uses content/title only; other Scene options must be omitted. Ordinary Scenes omit feel_sources; evidence_refs are optional and only attached when explicitly requested. Use edit_scene for edits. Read/check before retrying a lost response: independent calls create independent Scenes."""
         if feel_sources is not None:
             if cues or date or domain or evidence_refs is not None or favorite is not None:
                 raise ValueError('Feel uses empty cues, content/title and feel_sources only')

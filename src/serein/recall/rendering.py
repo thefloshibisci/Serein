@@ -133,14 +133,15 @@ def render(hits, *, reader=None, body_char_limit=1200, scope_arc_key='', deliver
             from ..core.feelings import source_views
             lines.append('type: feel — 当时的主观感受，不是事实证据')
             views = source_views(reader.store, doc) if reader else hit['object'].get('feel_sources', [])
-            selected_ids = {h['id'] for h in hits}
+            # An accessible trigger need not itself be eligible for automatic recall.
+            # Show references, never implicitly quote raw, quiet or historical bodies.
+            views = [{key: view[key] for key in ('kind', 'id', 'revision', 'sha256', 'status')
+                      if key in view} for view in views]
             source_lines = []
             # Reference expansions share a small budget even for multi-source
             # feelings. Full version/hash provenance remains on explicit read.
             for origin in views[:3]:
                 line = f"trigger: {origin['kind']}:{origin['id']} revision={origin.get('revision')} sha256={origin.get('sha256')} status={origin['status']}"
-                if origin['status'] == 'available' and origin['id'] not in selected_ids:
-                    line += ' ' + origin.get('summary', '')[:120]
                 source_lines.append(line)
             if len(views) > 3:
                 source_lines.append(f'additional_triggers: {len(views) - 3}; use read_feel for full references')
