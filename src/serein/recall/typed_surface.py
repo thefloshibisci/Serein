@@ -543,8 +543,80 @@ def _entity_matches(index, query, owner_keys):
     return output
 
 
+# Score only text from the current eligible catalog, never the source archive or
+# a previous snapshot. These weights affect entry, not admission or vector scores.
+_WEAK_ANCHORS = frozenset('我们 咱俩 咱们 你们 他们 那天 以前 那个 这个 什么 怎么 谁的 那次 哪些 哪个 上次 这次 那本 一般 喜欢 记得 回忆 之前 自己 现在 一起 还行 知道 时候 宝宝 老公 老婆 还是 当时 几分 多少 有没有 可以 还有 你说 我说 刚才 刚刚 后来 之前'.split())
+_QUANTITY = re.compile(r'(?:几|多少|哪)[个只杯份]?(分钟|小时|[分岁折元块天月年斤克米])([\u4e00-\u9fff]?)')
+_NUMBER = r'[一二三四五六七八九十百千万两零半全\d]+'
+
+
+def _anchor_candidates(snapshot, ranked, text, hints=()):
+    if not snapshot or not ranked or len(text)>384:
+        return []
+    from .germany.memory_recall.fact_event_lexical_shadow import lexical_terms
+    terms = list(dict.fromkeys(t for t in lexical_terms(text)
+        if 2 <= len(t) <= 24 and t not in _WEAK_ANCHORS and re.search('[\u4e00-\u9fff]', t)))[:10]
+    terms.extend(t for t in hints if t not in terms and t not in _WEAK_ANCHORS)
+    if re.search(r'写|创作|连载|笔下', text) and re.search(r'小说|同人|作品|文章|故事', text):
+        terms.extend(t for t in ('同人文','短篇','小说','连载','作品') if t not in terms)
+        authored=True
+    else:
+        authored=False
+    if not terms:
+        return []
+    n=len(ranked)
+    fields=[]; frequency=Counter()
+    for rank,row in enumerate(ranked):
+        doc=snapshot.catalog[row['owner_id']]
+        content=doc['title']+'\n'+doc['body']
+        matches=[t for t in terms if t in content]
+        if matches:
+            fields.append((rank,row,matches,content));frequency.update(matches)
+    weights={t:math.log((n+1)/(count+1)) for t,count in frequency.items()
+             if count<=max(3,n*(.05 if len(t)==2 else .12)) and count<n}
+    quantity=_QUANTITY.search(text)
+    number=re.compile(_NUMBER+quantity[1]) if quantity else None
+    ranked_terms=[]
+    for rank,row,matches,content in fields:
+        specific=[t for t in matches if t in weights]
+        if not specific:continue
+        # Prefer distinct terms appearing near one another over unrelated mentions.
+        score=sum(weights[t] for t in specific)
+        if len(specific)>1:
+            starts=[content.index(t) for t in specific]
+            if max(starts)-min(starts)<80:score+=1.5
+        if authored and re.search(r'(?:写的|写过|创作|笔下|连载|执笔|写完).{0,16}?(?:文|作品|短篇|小说|故事)《',content):
+            score+=10
+        if number:
+            for t in specific:
+                pos=content.index(t);near=content[max(0,pos-40):pos+len(t)+40]
+                if number.search(near) and (not quantity[2] or quantity[2] in near):
+                    score+=3+min(3,len(set(number.findall(near))));break
+        ranked_terms.append((-score,rank,row,specific))
+    ranked_terms.sort(key=lambda x:x[:2])
+    return [(row,terms) for _,_,row,terms in ranked_terms[:3]]
+
+
+def _literal_mismatch(query, document):
+    """Filter obvious analogies for literal quantity questions and priced services."""
+    if re.search(r'比喻|打比方|形容|玩笑|假如|如果|好比|好像|自动续订我',query):return False
+    body=document['body']
+    price=re.search(r'\d+(?:\.\d+)?\s*(?:美?元|块|刀|美元|欧元|英镑)|[$¥￥]\d+',query)
+    if price and re.search('订阅|续费|扣费|续订',query):
+        if re.search(r'(?:订阅|续订)(?:人类|一个人)|(?:假如|比作|打比方).{0,10}订阅',body) and not re.search(r'\d+\s*(?:元|块|刀|美元)|[$¥￥]\d+',body):
+            return True
+    quantity=_QUANTITY.search(query)
+    if not quantity:return False
+    number=re.compile(_NUMBER+quantity[1])
+    matches=list(number.finditer(body))
+    if not matches:return False
+    return all(re.search(r'(?:好比|比作|就像|如同|打比方|比喻)[^，。；！？,\n]{0,10}$',body[max(0,m.start()-16):m.start()]) or
+               (re.search(r'(?:跟|和|像)[^，。；！？,\n]{1,8}$',body[max(0,m.start()-12):m.start()]) and
+                re.match(r'[^，。；！？,\n]{0,5}(?:差不多|一样|似的)',body[m.end():m.end()+10])) for m in matches)
+
+
 def select_candidate_pool(snapshot, found, ranked, entity_matches, query, *, limit=20,
-                          body_threshold=.50, cue_threshold=.55):
+                          body_threshold=.50, cue_threshold=.55, topic_hints=()):
     """Keep six mixed vectors, then require cheap evidence for bounded expansion."""
     cue_by_owner={str(row.get('owner_id') or ''):row for row in _channel_rows(found,'scene','cue_search')
                   if float(row.get('score') or 0)>=cue_threshold}
@@ -620,6 +692,22 @@ def select_candidate_pool(snapshot, found, ranked, entity_matches, query, *, lim
             entity_rows=[{'owner_id':key[1]} for key in entities if key[0]==owner_kind]
             add_expansion(entity_rows,owner_kind,'full_entity_with_recall_intent','entity_expansion')
             if counts['entity_expansion']>=3:break
+    # Protect six vector entries. Use at most three slots, replacing only the
+    # weakest ordinary tail when full. No lexical rank enters the reranker score.
+    anchors=_anchor_candidates(snapshot,ranked,query.text,topic_hints)
+    protected={r['owner_id'] for r,_ in anchors}
+    for row,terms in anchors:
+        key=(row['owner_kind'],row['owner_id'])
+        if key in seen:continue
+        if len(chosen)>=limit:
+            pos=next((i for i in range(len(chosen)-1,5,-1) if chosen[i]['owner_id'] not in protected
+                      and chosen[i]['entry_reasons']==['body_or_passage_floor']),None)
+            if pos is None:break
+            chosen.pop(pos);counts['tail_eligible']-=1;counts['anchor_displaced']+=1
+        candidate=prepare(row,'document_keyword')
+        candidate['candidate_sources'].append('document_keyword')
+        candidate['signal_scores']['matched_keyword_count']=len(terms)
+        chosen.append(candidate);seen.add(key);counts['document_keywords']+=1
     return chosen[:limit],counts
 
 
@@ -638,7 +726,7 @@ def add_related_candidate(snapshot, ranked, rows, query, policy):
 
 
 def run(engine, query, result, gate, decision, embedding, *, cutoff, limit, use_passages,
-        with_evidence, body_char_limit, delivered_menu_keys, recall_ablation, deadline_at=None):
+        with_evidence, body_char_limit, delivered_menu_keys, recall_ablation, deadline_at=None, topic_hints=()):
     with Search(engine.settings.database,engine.settings.index) as search:
         association_enabled=read_from_store(search.reader.store)['features']['association']
         snapshot=Snapshot(search,query,engine.policy,embedding,cutoff,use_passages,engine.settings)
@@ -664,6 +752,11 @@ def run(engine, query, result, gate, decision, embedding, *, cutoff, limit, use_
             snapshot.whole.clear();snapshot.passages.clear()
         found=upstream.collect_signals(query.text,embedding['embedding'])
         mark('signals')
+        topic_hints=tuple(t for t in topic_hints if t not in _WEAK_ANCHORS)
+        if (topic_hints and found.get('status')=='not_retrieved' and
+                found.get('reason')=='global_query_lacks_specific_terms' and
+                not (found.get('entity_scope',{}).get('scope_anchor') or {}).get('arc_key')):
+            found={**found,'status':'ok','reason':'adjacent_turn_hints'}
         if found.get('status')=='not_retrieved':
             ranked=[];all_entity_matches=[];rows=[];entry_counts=Counter()
         else:
@@ -673,7 +766,7 @@ def run(engine, query, result, gate, decision, embedding, *, cutoff, limit, use_
             rows,entry_counts=select_candidate_pool(snapshot,found,ranked,all_entity_matches,query,
                 limit=engine.policy.direct_pool_limit,
                 body_threshold=engine.policy.body_candidate_threshold,
-                cue_threshold=engine.policy.cue_candidate_threshold)
+                cue_threshold=engine.policy.cue_candidate_threshold,topic_hints=topic_hints)
         scope=found.get('entity_scope',{})
         result['candidate_policy']={**found.get('policy',{}),'selection_strategy':'mixed'}
         result['candidate_policy'].update(lane_quotas=None,cross_lane_score_comparison=True,
@@ -682,11 +775,12 @@ def run(engine, query, result, gate, decision, embedding, *, cutoff, limit, use_
             association_enabled=association_enabled,final_order='reranker_descending',vector_floor=None if cutoff == -1 else cutoff,
             tail_body_or_passage_floor=engine.policy.body_candidate_threshold,
             cue_semantic_floor=engine.policy.cue_candidate_threshold,
-            expansion_limits={'cue':3,'keyword':3,'entity':3},cue_contributes_score=False,
+            expansion_limits={'cue':3,'keyword':3,'entity':3,'document_keyword':3},cue_contributes_score=False,
             keyword_contributes_score=False,entity_contributes_score=False)
         result['candidate_retrieval']={k:found[k] for k in ('status','reason','candidate_count','entity_scope') if k in found}
         result['candidate_retrieval'].update(vector_ranked_count=len(ranked),base_pool_count=entry_counts['base_pool'],
             tail_eligible_count=entry_counts['tail_eligible'],tail_rejected_count=entry_counts['tail_rejected'],
+            document_keywords=entry_counts['document_keywords'],keyword_replacements=entry_counts['anchor_displaced'],
             cue_expansion_count=entry_counts['cue_expansion'],keyword_expansion_count=entry_counts['keyword_expansion'],
             entity_expansion_count=entry_counts['entity_expansion'],actual_candidate_count=len(rows),
             candidate_count=len(rows),snapshot_suppressed=dict(snapshot.suppressed))
@@ -708,8 +802,34 @@ def run(engine, query, result, gate, decision, embedding, *, cutoff, limit, use_
             result['candidate_retrieval']['candidate_count']=len(rows)
             result['candidate_retrieval']['actual_candidate_count']=len(rows)
         rows=[row for row in rows if row['owner_kind']!='event' or snapshot.catalog[row['owner_id']]['recallable']]
+        if query.user_utterance:
+            before=len(rows)
+            rows=[row for row in rows if not _literal_mismatch(query.text,snapshot.catalog[row['owner_id']])]
+            result['candidate_retrieval']['analogy_rejections']=before-len(rows)
+            if re.search(r'[我你](?:写|创作|连载)的(?:那|这)?(?:本|篇|部|个)?(?:小说|故事|作品|同人文|文章)',query.text) and re.search('名字|书名|叫什|标题',query.text):
+                # Only trim obvious reader-only title references, never infer authorship.
+                def reader_only(row):
+                    body=snapshot.catalog[row['owner_id']]['body']
+                    return ('《' in body and re.search('读过|看过|喜欢|推荐|读了|讨论|探讨',body)
+                            and not re.search('写|创作|连载|笔下|执笔|作者',body))
+                rows=[row for row in rows if not reader_only(row)]
         admission_scope={**scope,'operator':'none'}
         rerank_query=resolve_person_references(query.text,upstream.identity) if query.user_utterance else query.text
+        # A pronoun is ambiguous. Confirm a shared anchor in eligible text before
+        # submitting a rerank; never send a previous utterance as the query.
+        if topic_hints:
+            catalog=snapshot.catalog
+            def names(row,term):
+                doc=catalog[row['owner_id']]
+                return term in doc['body'] or term in doc['title']
+            anchors=[t for t in topic_hints if any(names(r,t) for r in rows)
+                     and sum(names(r,t) for r in ranked)<=max(3,len(ranked)*.05)]
+            rows=[r for r in rows if any(names(r,t) for t in anchors)]
+            if not rows:
+                return {**result,'status':'skipped','reason':'no_adjacent_anchor'}
+            rerank_query='（话题：'+'、'.join(anchors)+'）'+rerank_query
+            result['candidate_retrieval']['adjacent_anchor_count']=len(anchors)
+        result['candidate_retrieval'].update(actual_candidate_count=len(rows),candidate_count=len(rows))
         admission=evaluate_typed_admission_shadow(query.text,admission_scope,rows,direct_threshold=engine.policy.direct_threshold)
         scores={}
         if admission['mode']=='direct_evidence_rerank' and rows and engine.reranker:
@@ -739,7 +859,7 @@ def run(engine, query, result, gate, decision, embedding, *, cutoff, limit, use_
             mark('rerank')
             admission=evaluate_typed_admission_shadow(query.text,admission_scope,rows,rerank_scores=scores,
                                                        direct_threshold=engine.policy.direct_threshold)
-        result['admission']={**admission,'rerank_query':rerank_query}
+        result['admission']={**admission,'rerank_query':query.text if topic_hints else rerank_query}
         result['candidates']=admission['candidates']
         result['candidate_scores']=[{'ref':upstream._typed_owner_ref(row),'title':row['title'],
             'vector_score':row['score'],'score_channels':row.get('score_components',{}),

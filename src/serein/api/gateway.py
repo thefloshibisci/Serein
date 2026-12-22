@@ -2,9 +2,63 @@
 
 import time
 import math
-from fastapi import APIRouter, HTTPException
+import json
+import re
+import sqlite3
+from contextlib import closing
+from pathlib import Path
 
+from fastapi import APIRouter, HTTPException
 from ..recall.germany.gateway import GatewayService
+
+
+# Only generated envelopes, not user discussion of payments or e-mail.
+_PAYMENT = re.compile(r'\[用户发起(?:红包|转账)\]\s*[¥￥]\s*\d+(?:\.\d{1,2})?[^\n]*\[互动单号[:：][^\]\n]+\]')
+_MAIL = re.compile(r'📭\s*信箱里多了新的信，有消息在等待你。\s*[^\n]+?\s*——\s*《[^\n]+》\s*')
+_REACTION = re.compile(r'[\u4e00-\u9fffA-Za-z]{1,10}(?:可还行|可还好|真有你的|也是绝了)[啊呀哦啦呢]*[！!。～~]*')
+_FOLLOWUP = re.compile(r'(?:那|所以|还有|然后|对了)?(?:这个|那个|那次|这次|它|那后来|后来)(?:呢|怎么样了?|是哪一个|是什么|怎么说|叫什么|怎么办|还记得吗)[吗呀啊呢嘛？?！!。～~]*')
+
+
+def _skip_envelope(text):
+    if len(text)>2000:return ''
+    if _PAYMENT.fullmatch(text) or _MAIL.fullmatch(text):
+        return 'host_envelope'
+    if _REACTION.fullmatch(text) and not re.search('记得|想起|上次|以前|之前',text):
+        return 'present_reaction'
+    return ''
+
+
+def _recent_hints(database, session, text, now):
+    """Single live window, adjacent turn, no raw prompt concatenation or caching."""
+    if not database or not isinstance(session,str) or not session or len(session)>250 or not _FOLLOWUP.fullmatch(text):
+        return ()
+    from ..compat.originals import READABLE
+    from ..recall.germany.memory_recall.fact_event_lexical_shadow import lexical_terms
+    try:
+        with closing(sqlite3.connect(Path(database).resolve().as_uri()+'?mode=ro',uri=True,timeout=.04)) as db:
+            rows=db.execute(f'''SELECT role,substr(text,1,512),conversation_id,metadata_json,
+                   (julianday(created_at)-2440587.5)*86400,({READABLE}),client
+                FROM raw_events WHERE source='orangechat' AND session_id=? ORDER BY id DESC LIMIT 3''',(session,)).fetchall()
+        if not rows:return ()
+        if rows[0][0]=='user' and rows[0][1].strip()==text:
+            current=rows.pop(0)
+        else:current=None
+        if len(rows)<2 or [r[0] for r in rows[:2]]!=['assistant','user']:return ()
+        pair=rows[:2]; chain=([current] if current else [])+pair
+        if not pair[0][2] or any(not ok or conv!=pair[0][2] or client!='orangechat' or not ts or
+                not 0<=now-ts<=600 for _,_,conv,_,ts,ok,client in chain):return ()
+        if any(a[4]<b[4] for a,b in zip(chain,chain[1:])):return ()
+        meta=[json.loads(r[3]) for r in chain]
+        if not meta[0].get('assistant_id') or any(m.get('assistant_id')!=meta[0]['assistant_id'] or
+                m.get('origin')!='live' or any(m.get(key) for key in ('memory_event_source','memory_review_only','internal')) for m in meta):return ()
+        if json.loads(pair[0][3]).get('generation_completed') is not True or _skip_envelope(pair[1][1].strip()):return ()
+        if any(re.search(r'密码|口令|密钥|验证码|https?://|@|\d{5}',r[1]) for r in pair):return ()
+        # Only shared terms can propose candidates. Reranking also requires an
+        # independent match in eligible documents; never forward the raw turn.
+        return tuple(dict.fromkeys(term for term in lexical_terms(pair[1][1][:160])
+                     if re.fullmatch('[\u4e00-\u9fff]{2,8}',term) and term in pair[0][1]))[:4]
+    except (sqlite3.Error,ValueError,TypeError,AttributeError,OSError):
+        return ()
 
 
 def routes(services,auth):
@@ -54,13 +108,16 @@ def routes(services,auth):
         trace={'last':start,'ms':{}}
         token=_hook_clock.set(None if simulation else trace)
         result={}
+        skip=_skip_envelope(query) if maximum else ''
         try:
+            hints=_recent_hints(getattr(getattr(services,'_settings',None),'database',None),
+                body.get('session_id'),query,time.time()) if maximum and not simulation and not skip else ()
             result=services.recall(query,method='semantic',mode='surface',min_cosine=.5,limit=max(1,maximum),
-                user_utterance=True,
+                user_utterance=True, **({'topic_hints':hints} if hints else {}),
                 delivered_ids=body.get('delivered_ids',[]),exclude_ids=body.get('exclude_ids',[]),
                 use_passages=body.get('use_passages'),body_char_limit=char_limit,
                 delivered_menu_keys=body.get('delivered_menu_keys',[]),recall_ablation=ablation,
-                deadline_at=deadline, **({'threshold_override':threshold} if threshold is not None else {})) if maximum else {'cards':[],'context':'','selected_refs':[]}
+                deadline_at=deadline, **({'threshold_override':threshold} if threshold is not None else {})) if maximum and not skip else {'cards':[],'context':'','selected_refs':[]}
         finally:
             mark('finish')
             _hook_clock.reset(token)
@@ -70,13 +127,16 @@ def routes(services,auth):
                     round((time.monotonic()-start)*1000),trace['ms'],len(result.get('cards',[])),
                     str(result.get('reason','')).startswith('hook_deadline'),bool(result.get('reranker_error')),not result,
                     trace.get('vector_mode','none'),trace.get('owners_read',0))
-        if not maximum:
+        if skip:
+            result.update(status='skipped', reason=skip, routing={'action':'skip','route':skip,'reason':skip})
+        if not maximum or skip=='present_reaction':
             from ..core.preferences import Preferences, surface
-            result = surface(result, Preferences(services._settings.database).match(query))
+            if not skip or getattr(services, '_settings', None):
+                result = surface(result, Preferences(services._settings.database).match(query))
         cards=result['cards']
         context=GatewayService._clip_text(result['context'],max(160,min(12000,int(body.get('max_context_chars',4200)))))
         route=result.get('routing',{})
-        semantic={'called':True,'route':route.get('route',''),'route_action':route.get('action','recall'),
+        semantic={'called':not bool(skip),'route':route.get('route',''),'route_action':route.get('action','recall'),
             'recall_ablation':{'mode':ablation,'authored_cues_enabled':ablation!='without_cues',
                 'body_embedding_enabled':ablation!='without_embedding','route_embedding_enabled':True},
             'score':route.get('score'),'margin':route.get('margin'),
