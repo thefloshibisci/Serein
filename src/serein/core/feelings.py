@@ -111,9 +111,9 @@ def source_views(store, doc):
 def surface_reasons(store, doc):
     reasons = []
     meta = doc['metadata']
-    for flag in ('dont_surface', 'digested'):
-        if meta.get(flag):
-            reasons.append(flag)
+    # Legacy digestion was bookkeeping, not a visibility decision.
+    if meta.get('dont_surface'):
+        reasons.append('dont_surface')
     views = source_views(store, doc)
     if not views or any(ref['status'] != 'available' for ref in views):
         reasons.append('feel_source_unavailable')
@@ -130,18 +130,24 @@ def backlinks(store, key):
     return [dict(row) for row in rows if access_status(store, store.read(row['id'])) == 'available']
 
 
+_DEFAULT_SURFACE = object()
+
+
 class Feelings:
     def __init__(self, database):
         self.database = database
 
     @staticmethod
     def create_in_store(store, content, sources, *, author, title='', authored_at=None,
-                        valence=None, arousal=None, can_surface=False, legacy=None,
+                        valence=None, arousal=None, can_surface=_DEFAULT_SURFACE, legacy=None,
                         document_id=None, lifecycle='active', flags=None):
         if not isinstance(content, str) or not content.strip() or len(content) > 100000:
             raise ValueError('Feel requires 1..100000 characters')
         if not isinstance(author, str) or not author.strip():
             raise ValueError('Feel requires an author')
+        # Only freshly authored feelings opt in. Imports preserve tri-state review.
+        if can_surface is _DEFAULT_SURFACE:
+            can_surface = True if legacy is None else None
         if can_surface is not None and type(can_surface) is not bool:
             raise ValueError('can_surface must be boolean or unreviewed')
         if lifecycle not in ('active', 'archived'):

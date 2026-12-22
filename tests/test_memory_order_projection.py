@@ -67,3 +67,31 @@ def test_live_projection_includes_feel_time_and_keeps_reader_permissions(live):
     assert 'clock-locked' not in scenes and 'clock-deleted' not in scenes
     client.headers.pop('Authorization')
     assert client.post('/api/serein/memory-projection', json={}).status_code == 401
+
+
+def test_new_feelings_surface_without_quoting_trigger_bodies(tmp_path):
+    from serein.core.reader import Reader
+    from serein.recall.rendering import render
+    import json
+    db = tmp_path / 'feelings.sqlite'
+    with Store(db) as store:
+        store.create('quiet', 'scene', 'Hidden trigger', 'Do not include me', manual_surface=False)
+    f = Feelings(db)
+    refs = [{'kind':'scene','id':'quiet'}]
+    obj = f.create('An impression', refs, author='tester')
+    assert obj['surface_state']['can_surface']
+    assert not f.create('Explicit off', refs, author='tester', can_surface=False)['surface_state']['can_surface']
+    assert not f.create('Review later', refs, author='tester', can_surface=None)['surface_state']['can_surface']
+    assert not f.create('Imported', refs, author='tester', legacy={})['surface_state']['can_surface']
+    assert f.create('Digested', refs, author='tester', flags={'digested':True})['surface_state']['can_surface']
+    assert not f.create('Quiet', refs, author='tester', flags={'digested': True, 'dont_surface':True})['surface_state']['can_surface']
+    with Reader(db) as reader:
+        result = render([{'id':obj['id'], 'kind':'scene', 'object':obj}], reader=reader)
+        card = result['cards'][0]
+        assert card['semantic_kind'] == 'feel' and not card['fact_evidence']
+        assert card['feel_sources'][0]['id'] == 'quiet'
+        assert 'Do not include me' not in json.dumps(result)
+        assert 'Hidden trigger' not in json.dumps(result)
+    with Store(db) as store:
+        store.set_lifecycle('quiet', 'deleted')
+    assert not f.read(obj['id'])['surface_state']['can_surface']

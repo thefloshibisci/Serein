@@ -13,7 +13,7 @@ def add_tools(server,settings):
 
     def write_scene(content:str,cues:list[str],title:str='',date:str='',domain:str='',evidence_refs:list[dict]|None=None,
                     feel_sources:list[dict]|None=None):
-        """Save a Scene; for a subjective feeling use cues=[] and feel_sources=[{kind:event/scene/source,id,...}]. Sources freeze real readable versions, are not factual evidence, and surfacing defaults off. Read before retrying a lost write."""
+        """Save a Scene; for a subjective feeling use cues=[] and feel_sources=[{kind:event/scene/source,id,...}]. Sources freeze real readable versions, are not factual evidence, and surfacing defaults on for new feelings subject to visibility checks. Read before retrying a lost write."""
         if feel_sources is not None:
             if cues or date or domain or evidence_refs is not None:
                 raise ValueError('Feel uses empty cues, content/title and feel_sources only')
