@@ -397,23 +397,414 @@ def test_draft_does_not_schedule_models_or_index_work(setup,monkeypatch):
         assert [tuple(row) for row in store.conn.execute('SELECT * FROM scene_jobs ORDER BY sequence')]==initial_jobs
 
 
-@pytest.mark.parametrize('choice',['keep','skip'])
-def test_opt_in_titles_and_decision(setup,choice):
-    settings,services,key=setup
+def autonomous(settings):
+    save_settings(settings.database, {'features': {'event_autonomy': True}})
+    return tools_for(settings)
+
+
+def decision(item, choice='keep'):
+    return {'event_id': item['event_id'], 'review': item['review'], 'decision': choice}
+
+
+@pytest.mark.parametrize('choice', ['keep', 'skip'])
+def test_opt_in_titles_and_decision(setup, choice):
+    settings, services, key = setup
     assert 'browse_event_titles' not in tools_for(settings)
-    save_settings(settings.database,{'features':{'event_autonomy':True}})
-    tools=tools_for(settings)
-    assert tools['browse_event_titles']()['items']==[{'event_id':key,'title':'Event'}]
-    assert 'decide_pending_event' not in tools_for(Settings(settings.database,writable=False))
-    assert tools['inspect_pending_event'](key)['event']['readable']
-    choose=tools['decide_pending_event']
-    with pytest.raises(Conflict):choose(key,1,1,choice)
-    first=choose(key,1,0,choice)
-    assert first==choose(key,1,0,choice)
+    tools = autonomous(settings)
+    assert tools['browse_event_titles']()['items'] == [{'event_id': key, 'title': 'Event'}]
+    assert 'decide_pending_event' not in tools_for(Settings(settings.database, writable=False))
+    item = tools['inspect_pending_event']([key])['items'][0]
+    assert item['body'] == 'Original body' and item['event_revision'] == 1 and item['queue_revision'] == 0
+    assert 'Original evidence' not in str(item) and 'metadata' not in item
+    choose = tools['decide_pending_event']
+    with pytest.raises(TypeError):
+        choose(key, 1, 0, choice)
+    with pytest.raises(Conflict):
+        choose([{**decision(item, choice), 'review': '0' * 20}])
+    first = choose([decision(item, choice)])
+    assert first == choose([decision(item, choice)])
     assert not tools['browse_event_titles']()['items']
-    with pytest.raises(Conflict):choose(key,1,1,choice)
-    with pytest.raises(Conflict):tools['inspect_pending_event'](key)
-    if choice=='keep':assert tools['promote_event_to_scene'](key,'Title','Rewritten','cue')['id']
-    else:assert services.read(key)['readable']
-    save_settings(settings.database,{'features':{'event_autonomy':False}})
-    with pytest.raises(ValueError):tools['browse_event_titles']()
+    with pytest.raises(Conflict):
+        choose([decision(item, 'skip' if choice == 'keep' else 'keep')])
+    with pytest.raises(Conflict):
+        tools['inspect_pending_event']([key])
+    if choice == 'keep':
+        detail = tools['read_event_mailbox'](key)
+        assert str(detail).count('Original body') == str(detail).count('Original evidence') == 1
+        assert tools['promote_event_to_scene'](key, 'Title', 'Rewritten', 'cue')['id']
+    else:
+        assert services.read(key)['readable']
+        with pytest.raises(Conflict):
+            tools['read_event_mailbox'](key)
+    save_settings(settings.database, {'features': {'event_autonomy': False}})
+    with pytest.raises(ValueError):
+        tools['browse_event_titles']()
+    with pytest.raises(ValueError):
+        choose([decision(item, choice)])
+
+
+def add_event(services, label, **metadata):
+    return services.write('event-' + label, 'save', {
+        'kind': 'event', 'title': label, 'body_md': 'Body ' + label, 'metadata': metadata,
+        'sources': [{'source_key': label, 'content': 'Source ' + label}]})['id']
+
+
+def test_diary_view_is_distinct_from_review_and_respects_local_time_and_access(setup):
+    settings, services, key = setup
+    tools = autonomous(settings)
+    browse, inspect = tools['browse_event_titles'], tools['inspect_pending_event']
+    day = '2021-03-03'
+    kept = add_event(services, 'kept', local_date=day)
+    before = add_event(services, 'before', source_started_at='2021-03-02T15:59:59.9999Z')
+    skipped = add_event(services, 'skipped', source_started_at='2021-03-02T16:00:00Z')
+    promoted = add_event(services, 'promoted', local_date='2021-03-02', local_end_date=day)
+    add_event(services, 'denied', local_date=day, locked=True)
+    archived = add_event(services, 'old', local_date=day)
+    services.write('archive', 'state', {'document_id': archived, 'expected_revision': 1, 'lifecycle': 'archived'})
+    services.write('chosen', 'mailbox_select', request(kept))
+    services.write('removed', 'mailbox_remove', request(skipped))
+    services.write('publish', 'mailbox_select', request(promoted))
+    tools['promote_event_to_scene'](promoted, 'Published', 'Rewritten', 'cue')
+    first = browse(date=day, limit=1)
+    assert first['has_more'] and first['next_cursor']
+    last = browse(date=day, cursor=first['next_cursor'])
+    assert {x['event_id'] for x in first['items'] + last['items']} == {kept, skipped, promoted}
+    with pytest.raises(ValueError):
+        browse(cursor=first['next_cursor'])
+    for bad in ['2021-02-29', '20210303', '2021-3-3', None]:
+        with pytest.raises(ValueError):
+            browse(date=bad)
+    notes = inspect([skipped, kept, promoted], date=day)['items']
+    assert [x['event_id'] for x in notes] == [skipped, kept, promoted]
+    assert all('review' not in x and 'queue_revision' not in x for x in notes)
+    with pytest.raises(Conflict):
+        inspect([before], date=day)
+    with pytest.raises(Conflict):
+        inspect([skipped])
+    assert {x['event_id'] for x in browse()['items']} == {key, before}
+    assert [x['event_id'] for x in tools['list_event_mailbox']()['items']] == [kept]
+
+
+@pytest.mark.parametrize('change', ['event', 'queue', 'manual'])
+def test_batch_rollback_and_human_decision_priority(setup, change):
+    settings, services, key = setup
+    tools = autonomous(settings)
+    other = add_event(services, 'other')
+    untouched = add_event(services, 'untouched')
+    read, choose = tools['inspect_pending_event'], tools['decide_pending_event']
+    one, two = read([key, other])['items']
+    batch = [decision(one), decision(two, 'skip')]
+    if change == 'event':
+        services.write('change', 'save', {'kind': 'event', 'document_id': other, 'expected_revision': 1,
+                                           'title': 'Changed', 'body_md': 'New'})
+    else:
+        services.write('manual', 'mailbox_select', request(other))
+        if change == 'queue':
+            services.write('undo', 'mailbox_restore', request(other, 1))
+    with pytest.raises(Conflict):
+        choose(batch)
+    with Store(settings.database, read_only=True) as store:
+        assert not store.conn.execute("SELECT 1 FROM personal_records WHERE scope='event_mailbox' AND key=?", (key,)).fetchone()
+        assert not store.conn.execute("SELECT 1 FROM write_receipts WHERE operation_id LIKE 'autonomy-batch:%'").fetchone()
+    if change == 'manual':
+        assert tools['read_event_mailbox'](other)['queue_revision'] == 1
+        return
+    batch[1] = decision(read([other])['items'][0], 'skip')
+    result = choose(batch)
+    assert [x['status'] for x in result['items']] == ['approved', 'removed']
+    assert choose(batch) == result
+    assert [x['event_id'] for x in tools['browse_event_titles']()['items']] == [untouched]
+
+
+def test_compact_payload_limits_and_selected_original_pages(setup):
+    settings, services, key = setup
+    tools = autonomous(settings)
+    body = 'B' * 809
+    original = 'a' * 6010 + 'tail'
+    with Store(settings.database) as store:
+        store.revise(key, expected_revision=1, title='Title', body_md=body)
+        source = store.add_source('two', original)
+        store.bind(key, source, metadata={'role': 'user', 'content': original, 'private_extra': 'do-not-emit'})
+    inspect = tools['inspect_pending_event']
+    for ids in ([], key, [key, key], ['k' + str(i) for i in range(51)]):
+        with pytest.raises(ValueError):
+            inspect(ids)
+    item = inspect([key])['items'][0]
+    assert item['truncated'] and item['body'] == body[:400] and original not in str(item)
+    choose = tools['decide_pending_event']
+    for choices in ([], [decision(item)] * 2, [decision(item)] * 51, [decision(item, 'other')],
+                    [{**decision(item), 'force': True}], [{'event_id': key, 'decision': 'skip'}]):
+        with pytest.raises(ValueError):
+            choose(choices)
+    choose([decision(item)])
+    assert body not in str(tools['list_event_mailbox']())
+    read = tools['read_event_mailbox']
+    first = page = read(key)
+    assert page['has_more']
+    pieces = []
+    while True:
+        assert sum(len(x['text']) for x in page['parts']) <= 6000
+        assert 'do-not-emit' not in str(page) and 'sha256' not in str(page)
+        pieces.extend(page['parts'])
+        if not page['has_more']:
+            break
+        page = read(key, cursor=page['next_cursor'])
+    assert ''.join(x['text'] for x in pieces if x.get('role') == 'user') == original
+    assert ''.join(x['text'] for x in pieces if x['part'] == 'body') == body
+    assert not any(x['part'].startswith('draft_') for x in pieces)
+    result = tools['save_event_mailbox_draft']('draft', key, 2, 1, 'Title', 'changed', ['cue'])
+    assert 'changed' not in str(result) and result['queue_revision'] == 2
+    with pytest.raises(ValueError):
+        read(key, cursor=first['next_cursor'])
+    assert 'changed' in str(read(key))
+    with Store(settings.database) as store:
+        store.revise(key, expected_revision=2, title='locked', body_md='never', metadata={'locked': True})
+    assert not tools['list_event_mailbox']()['items']
+    with pytest.raises(Conflict):
+        read(key)
+    with pytest.raises(Conflict):
+        tools['promote_event_to_scene'](key, 'Test', 'Rewritten', 'cue')
+
+
+def test_replacement_schema_and_single_mcp_payload(setup):
+    import asyncio
+    from serein.api.mcp import create_server
+    settings, services, key = setup
+    autonomous(settings)
+
+    async def check():
+        server = create_server(Application(settings))
+        tools = {t.name: t for t in await server.list_tools()}
+        expected = {'browse_event_titles': {'date', 'limit', 'cursor'},
+                    'inspect_pending_event': {'event_ids', 'date', 'cursor'}, 'decide_pending_event': {'decisions'}}
+        for name, fields in expected.items():
+            assert set(tools[name].inputSchema['properties']) == fields
+            assert not tools[name].inputSchema['additionalProperties']
+            assert not tools[name].outputSchema
+        with pytest.raises(ValueError, match='refresh'):
+            await server.call_tool('decide_pending_event', {**request(key), 'decision': 'skip'})
+        result = await server.call_tool('inspect_pending_event', {'event_ids': [key]})
+        assert len(result) == 1 and 'evidence' not in result[0].text
+        item = json.loads(result[0].text)['items'][0]
+        reply = await server.call_tool('decide_pending_event', {'decisions': [decision(item)]})
+        assert json.loads(reply[0].text)['items'][0]['status'] == 'approved'
+        page = await server.call_tool('read_event_mailbox', {'event_id': key})
+        assert len(page) == 1 and page[0].text.count('Original evidence') == 1
+    asyncio.run(check())
+
+
+def test_http_batch_rejects_stale_and_old_schema(setup):
+    from serein.api.http import create_app
+    settings, services, key = setup
+    autonomous(settings)
+    path = '/v1/extensions/'
+    with TestClient(create_app(settings, token='test', live=True), headers={'Authorization': 'Bearer test'}) as client:
+        assert client.post(path + 'inspect_pending_event', json={'event_id': key}).status_code == 400
+        item = client.post(path + 'inspect_pending_event', json={'event_ids': [key]}).json()['items'][0]
+        assert client.post(path + 'decide_pending_event', json={'decisions': [decision(item, 'force')]}).status_code == 400
+        select(services, key)
+        assert client.post(path + 'decide_pending_event', json={'decisions': [decision(item)]}).status_code == 409
+        assert client.get('/api/event-mailbox/' + key).json()['event']['evidence'][0]['content'] == 'Original evidence'
+
+
+def test_review_50_titles_dynamic_size_and_one_decision_batch(setup):
+    settings, services, key = setup
+    tools = autonomous(settings)
+    with Store(settings.database) as store, store.transaction(immediate=True):
+        for n in range(50):
+            store.create(f'event_{n:02}', 'event', 'Small', 'Short')
+    browse = tools['browse_event_titles']
+    first = browse()
+    assert len(first['items']) == 50 and first['has_more']
+    ids = [it['event_id'] for it in first['items']]
+    read = tools['inspect_pending_event']
+    short = read(ids)
+    assert len(short['items']) > 16
+    with Store(settings.database) as store, store.transaction(immediate=True):
+        for k in ids:
+            store.revise(k, expected_revision=1, title='Long', body_md='中\\\n"' * 350)
+    page = read(ids)
+    assert 0 < len(page['items']) < len(short['items']) and page['has_more']
+    with pytest.raises(ValueError):
+        read(ids[::-1], cursor=page['next_cursor'])
+    with pytest.raises(ValueError):
+        read(ids, date='2022-12-01', cursor=page['next_cursor'])
+    decisions = []
+    while True:
+        assert len(json.dumps(page, ensure_ascii=False, indent=2)) <= 14000
+        assert all(it['truncated'] for it in page['items'])
+        decisions.extend(decision(it, 'skip') for it in page['items'])
+        if not page['has_more']:
+            break
+        page = read(ids, cursor=page['next_cursor'])
+    assert [x['event_id'] for x in decisions] == ids
+    assert len(tools['decide_pending_event'](decisions)['items']) == 50
+    final = browse(cursor=first['next_cursor'])
+    assert not final['has_more'] and len(final['items']) == 1
+    assert final['items'][0]['event_id'] not in ids
+
+
+def test_expiry_opt_in_exact_boundary_restart_reselect_and_no_content_changes(setup, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    from serein.core import event_mailbox as box, event_expiry as expiry
+    from serein.deployment import read_settings
+    settings, services, key = setup
+    db = settings.database
+    t0 = datetime(2035, 1, 3, 12, tzinfo=timezone.utc)
+    day = timedelta(days=1)
+    old = add_event(services, 'late backfill', local_date='2010-01-01')
+    mailbox = EventMailbox(db)
+    def snapshot():
+        with Store(db, read_only=True) as store:
+            return {table: [tuple(r) for r in store.conn.execute('SELECT * FROM ' + table + ' ORDER BY rowid')]
+                    for table in ('documents', 'revisions', 'sources', 'evidence_bindings', 'index_outbox', 'scene_jobs')}
+    before = snapshot()
+    assert read_settings(db)['features']['event_auto_skip'] is False
+    assert expiry.sweep(settings, at=t0 - 4*day) == 0
+    save_settings(db, {'features': {'event_auto_skip': True}})
+    assert expiry.sweep(settings, at=t0) == 0
+    assert len(mailbox.list()['items']) == 2
+    assert expiry.sweep(Settings(db, writable=True), at=t0 + 3*day - timedelta(microseconds=1)) == 0
+    assert expiry.sweep(Settings(db, writable=False), at=t0 + 3*day) == 0
+    assert expiry.sweep(settings, at=t0 + 3*day) == 2
+    assert expiry.sweep(settings, at=t0 + 3*day) == 0
+    assert snapshot() == before
+    assert mailbox.list()['counts']['removed'] == 2
+    assert mailbox.read(old)['skip_reason'] == 'pending_72h'
+    assert mailbox.read(key)['queue_revision'] == 1
+    assert services.read(key)['evidence'][0]['content'] == 'Original evidence'
+    with Store(db, read_only=True) as store:
+        assert 'Original body' not in box.row_for(store, key)['payload_json']
+    back = t0 + 5*day
+    monkeypatch.setattr(box, 'now', lambda: back.isoformat())
+    restored = services.write('restore-after-expiry', 'mailbox_restore', request(key, 1))
+    assert restored['status'] == 'pending' and 'skip_reason' not in restored
+    assert expiry.sweep(settings, at=back + 3*day - timedelta(seconds=1)) == 0
+    assert expiry.sweep(settings, at=back + 3*day) == 1
+    assert mailbox.read(key)['queue_revision'] == 3
+    services.write('reselect-after-expiry', 'mailbox_select', request(key, 3))
+    services.write('save-after-expiry', 'mailbox_draft', request(key, 4, title='New', body_md='Edited'))
+    assert mailbox.read(key)['draft']['body_md'] == 'Edited'
+
+
+def test_expiry_respects_manual_choices_access_and_feature_reset(setup):
+    from datetime import datetime, timedelta, timezone
+    from serein.core.event_expiry import sweep
+    settings, services, key = setup
+    db = settings.database
+    tools = autonomous(settings)
+    save_settings(db, {'features': {'event_auto_skip': True}})
+    t0 = datetime.now(timezone.utc)
+    days = timedelta(days=3)
+    chosen = add_event(services, 'selected')
+    manual = add_event(services, 'manual')
+    completed = add_event(services, 'done')
+    locked = add_event(services, 'locked', locked=True)
+    archived = add_event(services, 'archive')
+    deleted = add_event(services, 'delete')
+    assert sweep(settings, at=t0) == 0
+    services.write('keep', 'mailbox_select', request(chosen))
+    services.write('save', 'mailbox_draft', request(chosen, 1, title='Draft', body_md='Keep me'))
+    services.write('skip', 'mailbox_remove', request(manual))
+    services.write('pick', 'mailbox_select', request(completed))
+    tools['promote_event_to_scene'](completed, 'Promoted', 'Done', 'cue')
+    for event, state in [(archived, 'archived'), (deleted, 'deleted')]:
+        services.write('state-' + state, 'state', {'document_id': event, 'expected_revision': 1, 'lifecycle': state})
+    save_settings(db, {'features': {'event_auto_skip': False}})
+    assert sweep(settings, at=t0 + days) == 0
+    save_settings(db, {'features': {'event_auto_skip': True}})
+    assert sweep(settings, at=t0 + days) == 0
+    save_settings(db, {'features': {'event_to_scene': False}})
+    save_settings(db, {'features': {'event_to_scene': True}})
+    assert sweep(settings, at=t0 + 2*days) == 0
+    review = tools['inspect_pending_event']([key])['items'][0]
+    assert sweep(settings, at=t0 + 3*days) == 1
+    mailbox = EventMailbox(db)
+    assert mailbox.read(chosen)['draft']['body_md'] == 'Keep me'
+    assert mailbox.read(chosen)['status'] == 'approved'
+    assert mailbox.read(completed)['status'] == 'completed'
+    assert mailbox.read(manual)['status'] == 'removed' and 'skip_reason' not in mailbox.read(manual)
+    assert all(mailbox.read(x)['queue_revision'] == 0 for x in (locked, archived, deleted))
+    with pytest.raises(Conflict):
+        tools['decide_pending_event']([decision(review)])
+    assert mailbox.read(key)['skip_reason'] == 'pending_72h'
+
+
+def test_expiry_rereads_approval_before_committing_and_preserves_returned_drafts(setup, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    from serein.core import event_expiry as expiry, event_mailbox as box
+    settings, services, key = setup
+    save_settings(settings.database, {'features': {'event_auto_skip': True}})
+    t0 = datetime.now(timezone.utc)
+    window = timedelta(hours=72)
+    assert expiry.sweep(settings, at=t0) == 0
+    once = []
+    # A human acts between the read snapshot and the locked second pass.
+    real_transaction = Store.transaction
+    from contextlib import contextmanager
+    @contextmanager
+    def race(store, **kwargs):
+        if not once and kwargs.get('immediate'):
+            once.append(1)
+            select(services, key)
+        with real_transaction(store, **kwargs):
+            yield
+    monkeypatch.setattr(Store, 'transaction', race)
+    assert expiry.sweep(settings, at=t0 + window) == 0
+    assert once and EventMailbox(settings.database).read(key)['status'] == 'approved'
+    services.write('edit-draft', 'mailbox_draft', request(key, 1, title='Draft', body_md='Keep me'))
+    monkeypatch.setattr(box, 'now', lambda: (t0 + 2*window).isoformat())
+    services.write('put-back', 'mailbox_restore', request(key, 2))
+    assert expiry.sweep(settings, at=t0 + 3*window) == 1
+    assert EventMailbox(settings.database).read(key)['draft']['body_md'] == 'Keep me'
+
+
+def test_expiry_bounded_backlog_and_rollback(setup, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    from serein.core import event_expiry as expiry
+    settings, services, key = setup
+    save_settings(settings.database, {'features': {'event_auto_skip': True}})
+    with Store(settings.database) as store, store.transaction(immediate=True):
+        for i in range(50):
+            store.create('extra_' + str(i), 'event', 'Sample', 'Sample body')
+    t0 = datetime.now(timezone.utc)
+    later = t0 + timedelta(hours=72)
+    assert expiry.sweep(settings, at=t0) == 0
+    save = expiry.save_row
+    def fail(*args):
+        save(*args)
+        raise RuntimeError('simulated interruption')
+    monkeypatch.setattr(expiry, 'save_row', fail)
+    with pytest.raises(RuntimeError):
+        expiry.sweep(settings, at=later)
+    assert EventMailbox(settings.database).list()['counts']['pending'] == 51
+    monkeypatch.setattr(expiry, 'save_row', save)
+    assert expiry.sweep(settings, at=later) == 50
+    assert expiry.sweep(settings, at=later) == 1
+    assert expiry.sweep(settings, at=later) == 0
+
+
+def test_expiry_startup_worker_survives_an_error_and_does_not_run_in_readonly(setup, monkeypatch):
+    import asyncio
+    from serein.core import event_expiry as expiry
+    from serein.lifecycle import lifespan
+    settings, services, key = setup
+    events = []
+    def fake(_settings):
+        events.append('scan')
+        if len(events) == 1:
+            raise RuntimeError('synthetic')
+        return 0
+    monkeypatch.setattr(expiry, 'sweep', fake)
+    monkeypatch.setattr(expiry, 'POLL_SECONDS', 0.01)
+    async def check():
+        async with lifespan(Application(Settings(settings.database, writable=False))):
+            await asyncio.sleep(0.05)
+            assert not events
+        async with lifespan(Application(settings)):
+            for _ in range(100):
+                if len(events) >= 2:
+                    break
+                await asyncio.sleep(0.02)
+            assert len(events) >= 2
+    asyncio.run(check())

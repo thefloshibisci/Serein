@@ -90,7 +90,7 @@ export function EventMailboxPage({onOpenSettings}){
     {!loading&&!rows.length&&!error&&<div className="mailbox-empty"><CheckSquare size={28} weight="light"/><p>{status==='pending'?'没有待选的 Event。':'这里还没有记录。'}</p></div>}
     <ol className="mailbox-candidates" aria-label="沉淀列表">{rows.map(row=><li className="mailbox-card" key={row.event_id}>
       {batch&&row.lifecycle==='active'&&!row.scene_id&&<label className="mailbox-card-selection"><input type="checkbox" aria-label={`选择 ${row.title}`} checked={selected.has(row.event_id)} disabled={busy} onChange={()=>toggle(row.event_id)}/>选择</label>}
-      <button type="button" className="mailbox-card-heading" aria-expanded={expanded===row.event_id} disabled={busy} onClick={()=>setExpanded(value=>value===row.event_id?null:row.event_id)}><strong>{row.title||'未命名 Event'}</strong><span><time>{dateText(row.created_at)}</time><small>{row.status==='completed'?'已写成 Scene':'Event'}</small></span></button>
+      <button type="button" className="mailbox-card-heading" aria-expanded={expanded===row.event_id} disabled={busy} onClick={()=>setExpanded(value=>value===row.event_id?null:row.event_id)}><strong>{row.title||'未命名 Event'}</strong><span><time>{dateText(row.created_at)}</time><small>{row.skip_reason==='pending_72h'?'满三天自动跳过':row.status==='completed'?'已写成 Scene':'Event'}</small></span></button>
     </li>)}</ol>
     {next!=null&&<button type="button" className="mailbox-more" disabled={loading||busy} onClick={()=>load(next)}>继续读取</button>}
     </section>

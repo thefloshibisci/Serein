@@ -14,7 +14,7 @@ DEFAULT_UPSTREAM = {'base_url': '', 'model': '', 'writer_model': '', 'api_key': 
                     'writer_enabled': False, 'memory_enabled': False, 'operit_enabled': True,
                     'context_trim_enabled': False, 'context_keep_turns': 20}
 DEFAULT_FEATURES = {'memos':False, 'persona':False, 'anti_retreat':False, 'window_shadows':False, 'association':False, 'write_context':False, 'relations_auto_accept':False, 'resume':False, 'originals':False, 'favorites':False, 'narrative_tools':False, 'narrative_nightly_organize':False, 'event_to_scene':False, 'event_autonomy':False, 'current_time':False, 'image_transcription_async':False, 'image_eyes':False}
-DEFAULT_FEATURES.update(dream_read=False, dream_morning=False, memory_candidates=False, pipeline_agent=False)
+DEFAULT_FEATURES.update(event_auto_skip=False, dream_read=False, dream_morning=False, memory_candidates=False, pipeline_agent=False)
 DEFAULT_CLOCK = {'timezone':'Asia/Shanghai'}
 DEFAULT_RESUME = {'mode':'command', 'command_enabled':True, 'mcp_enabled':False, 'latest_shadow':True, 'recent_events':True, 'recent_scenes':False, 'favorite_scenes':True, 'selected_memories':False, 'selected_ids':[],
                   'recent_event_limit':10, 'recent_scene_limit':10, 'recent_originals':False, 'recent_original_limit':20, 'pending_originals':True}
@@ -178,6 +178,8 @@ def save_settings(database, changes):
         resume_changes['recent_originals']=False
     with Store(database) as store, store.transaction(immediate=True):
         current = read_from_store(store)
+        from .core.event_expiry import CLOCK, enabled as expiry_enabled
+        expiry_was_on = expiry_enabled(current['features'])
         previous_auto_enabled = current['pipeline']['auto_enabled']
         stored=store.conn.execute("SELECT value_json FROM background_state WHERE name='deployment_settings'").fetchone()
         explicit_mode='execution_mode' in (json.loads(stored[0]).get('pipeline',{}) if stored else {}) or 'execution_mode' in changes.get('pipeline',{})
@@ -285,6 +287,9 @@ def save_settings(database, changes):
                     raise ValueError('API 自动摘要所选上游缺少访问密钥')
         if not previous_auto_enabled and current['pipeline']['auto_enabled']:
             _advance_pipeline_auto_boundary(store,current['settings_version']+1)
+        if expiry_was_on != expiry_enabled(current['features']):
+            # A new opt-in always starts a fresh window, even between worker ticks.
+            store.conn.execute('DELETE FROM background_state WHERE name=?', (CLOCK,))
         current['settings_version'] += 1
         if not explicit_mode:current['pipeline'].pop('execution_mode',None)
         store.conn.execute("INSERT INTO background_state(name,value_json) VALUES ('deployment_settings',?) "
