@@ -530,7 +530,7 @@ def test_compact_payload_limits_and_selected_original_pages(setup):
         with pytest.raises(ValueError):
             inspect(ids)
     item = inspect([key])['items'][0]
-    assert item['truncated'] and item['body'] == body[:400] and original not in str(item)
+    assert item['body'] == body and 'truncated' not in item and original not in str(item)
     choose = tools['decide_pending_event']
     for choices in ([], [decision(item)] * 2, [decision(item)] * 51, [decision(item, 'other')],
                     [{**decision(item), 'force': True}], [{'event_id': key, 'decision': 'skip'}]):
@@ -632,7 +632,7 @@ def test_review_50_titles_dynamic_size_and_one_decision_batch(setup):
     decisions = []
     while True:
         assert len(json.dumps(page, ensure_ascii=False, indent=2)) <= 14000
-        assert all(it['truncated'] for it in page['items'])
+        assert all(len(it['body']) == 1400 and 'truncated' not in it for it in page['items'])
         decisions.extend(decision(it, 'skip') for it in page['items'])
         if not page['has_more']:
             break
@@ -808,3 +808,103 @@ def test_expiry_startup_worker_survives_an_error_and_does_not_run_in_readonly(se
                 await asyncio.sleep(0.02)
             assert len(events) >= 2
     asyncio.run(check())
+
+
+def test_complete_bodies_defer_whole_items_and_retire_excerpt_codes(setup):
+    from serein.core.store import digest, encode
+    settings, services, key = setup
+    tools = autonomous(settings)
+    second = add_event(services, 'next')
+    third = add_event(services, 'last')
+    first_body = '前' * 400 + '结尾' * 3800
+    second_body = '后' * 7800
+    with Store(settings.database) as store:
+        original = store.revise(key, expected_revision=1, title='One', body_md=first_body)
+        store.revise(second, expected_revision=1, title='Two', body_md=second_body)
+    read = tools['inspect_pending_event']
+    keys = [key, second, third]
+    one = read(keys)
+    assert [x['body'] for x in one['items']] == [first_body]
+    two = read(keys, cursor=one['next_cursor'])
+    assert [x['body'] for x in two['items']] == [second_body, 'Body last']
+    assert not two['has_more'] and two['next_cursor'] is None
+    assert all('review' in x and 'body_offset' not in x for x in one['items'] + two['items'])
+    old = digest(encode(['review-v1', key, 2, 0, 'One', original['body_sha256']]))[:20]
+    with pytest.raises(Conflict):
+        tools['decide_pending_event']([{'event_id': key, 'review': old, 'decision': 'skip'}])
+
+
+@pytest.mark.parametrize('day', ['', '2025-01-01'])
+def test_split_bodies_on_mcp_wire_are_lossless_with_no_early_review(setup, day):
+    import asyncio
+    from serein.api.mcp import create_server
+    settings, services, key = setup
+    tools = autonomous(settings)
+    meta = {'local_date': '2025-01-01'}
+    tail = add_event(services, 'tail', **meta)
+    body = ('段落🍊\n\t\\"\x00' * 4700) + '最后一个字：完'
+    with Store(settings.database) as store:
+        store.revise(key, expected_revision=1, title='Long', body_md=body, metadata=meta)
+
+    async def run():
+        server = create_server(Application(settings))
+        args = {'event_ids': [key, tail], 'date': day}
+        text = ''
+        done = []
+        final = None
+        for n in range(25):
+            blocks = await server.call_tool('inspect_pending_event', args)
+            assert len(blocks) == 1 and len(blocks[0].text) <= 14000
+            page = json.loads(blocks[0].text)
+            assert page['items'] and 'Original evidence' not in blocks[0].text
+            for it in page['items']:
+                if day:
+                    assert 'review' not in it and 'queue_revision' not in it
+                if it['event_id'] == key:
+                    assert it['body_offset'] == len(text) and it['body']
+                    assert it['body_chars'] == len(body)
+                    text += it['body']
+                    assert body.startswith(text) and it['body_complete'] == (text == body)
+                    if not it['body_complete']:
+                        assert 'review' not in it and page['has_more']
+                        continue
+                    final = it
+                else:
+                    assert it['body'] == 'Body tail'
+                done.append(it['event_id'])
+            if not page['has_more']:
+                assert not page['next_cursor']
+                break
+            args['cursor'] = page['next_cursor']
+        assert 2 < n < 24 and done == [key, tail] and text == body
+        if not day:
+            assert tools['decide_pending_event']([decision(final)])['items'][0]['status'] == 'approved'
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('change', ['content', 'queue', 'lock', 'offset', 'diary'])
+def test_split_continuation_rejects_changes_and_rechecks_access(setup, change):
+    import base64
+    settings, services, key = setup
+    tools = autonomous(settings)
+    read = tools['inspect_pending_event']
+    day = '2025-05-03' if change == 'diary' else ''
+    with Store(settings.database) as store:
+        store.revise(key, expected_revision=1, title='Title', body_md='雪' * 27000,
+                     metadata={'local_date': '2025-05-03'})
+    first = read([key], date=day)
+    cursor = first['next_cursor']
+    assert first == read([key], date=day) and 'review' not in first['items'][0]
+    if change == 'offset':
+        fields = json.loads(base64.urlsafe_b64decode(cursor))
+        fields[2] += 1
+        cursor = base64.urlsafe_b64encode(json.dumps(fields).encode()).decode()
+    elif change == 'queue':
+        services.write('picked', 'mailbox_select', request(key, expected_revision=2))
+        services.write('back', 'mailbox_restore', request(key, 1, expected_revision=2))
+    else:
+        with Store(settings.database) as store:
+            store.revise(key, expected_revision=2, title='Title', body_md='风' * 27000,
+                         metadata={'locked': change == 'lock', 'local_date': '2025-05-03'})
+    with pytest.raises(Conflict):
+        read([key], date=day, cursor=cursor)
