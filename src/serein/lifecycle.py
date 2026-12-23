@@ -10,6 +10,8 @@ async def lifespan(application):
         tasks=[asyncio.create_task(factory(),name=name)
                for name,factory in application.contributions.jobs.items()]
         if application.settings.writable:
+            from .core.event_expiry import run as run_expiry
+            tasks.append(asyncio.create_task(run_expiry(application.settings), name='event-pending-expiry'))
             from .model_jobs import run
             tasks.append(asyncio.create_task(run(application),name='configured-model-tasks'))
             from .work_tasks import run as run_work

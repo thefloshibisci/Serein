@@ -36,6 +36,8 @@ def item_for(store, event_id, *, detail=False):
             source_started_at=meta.get('source_started_at') or meta.get('local_date') or meta.get('date') or event['created_at'],
             source_ended_at=meta.get('source_ended_at') or '',
             evidence_count=store.conn.execute('SELECT count(*) FROM evidence_bindings WHERE document_id=? AND active=1',(event_id,)).fetchone()[0])
+    if status == 'removed' and value.get('skip_reason') == 'pending_72h':
+        result['skip_reason'] = 'pending_72h'
     if detail:
         result['draft']=(value.get('draft',{'title':event['title'],'body_md':event['body_md'],'cues':[]})
                          if event['lifecycle']!='deleted' else {'title':'','body_md':'','cues':[]})
@@ -83,10 +85,19 @@ def pending(store,event_id):
 
 def mutate(store,request,action):
     event,row,revision=current(store,request,active=action!='remove')
+    if action == 'draft':
+        from .feelings import access_status
+        if access_status(store, event) != 'available':
+            raise Conflict('Event not available for drafting')
     if request.get('autonomous'):
         require_autonomy(store)
         if not pending(store,event['id']):raise Conflict('Candidate no longer pending')
     value=json.loads(row['payload_json']) if row else {'status':item_for(store,event['id'])['status'],'draft':{'title':event['title'],'body_md':event['body_md'],'cues':[]},'draft_event_revision':event['revision']}
+    value.pop('skip_reason', None)
+    if action in ('select', 'draft') and 'draft' not in value:
+        # Expiry tombstones deliberately do not carry a second copy of the Event.
+        value.update(draft={'title':event['title'], 'body_md':event['body_md'], 'cues':[]},
+                     draft_event_revision=event['revision'])
     if action=='select':
         if value.get('status')=='completed':raise Conflict('Completed entries cannot be selected again')
         value['status']='approved'
@@ -111,6 +122,9 @@ def mutate(store,request,action):
         value['draft_event_revision']=event['revision']
     else:raise ValueError('Unknown mailbox action')
     save_row(store,event['id'],value,revision)
+    if action == 'restore':
+        from .event_expiry import restart_clock
+        restart_clock(store, event['id'], revision + 1)
     return item_for(store,event['id'],detail=True)
 
 
@@ -138,14 +152,10 @@ def complete(store,row,scene_id):
 class EventMailbox:
     def __init__(self,database):self.database=database
 
-    def list(self,*,status='pending',limit=20,offset=0,processable_only=False,cursor=None,titles=False):
+    def list(self,*,status='pending',limit=20,offset=0,processable_only=False,cursor=None):
         if status not in ('pending','approved','retained','completed','removed','all'):raise ValueError('Invalid mailbox status')
         if type(limit) is not int or not 1<=limit<=100 or type(offset) is not int or offset<0:raise ValueError('Invalid pagination')
         with Store(self.database,read_only=True) as store:
-            if titles:
-                store.conn.execute('BEGIN')
-                require_autonomy(store)
-                if status!='pending':raise ValueError('Expected pending')
             store.conn.create_function('promoted_scene_id',1,promoted_scene_id)
             where="d.kind='event' AND (p.key IS NOT NULL OR (d.lifecycle='active' AND NOT EXISTS (SELECT 1 FROM documents s WHERE s.id=promoted_scene_id(d.id))))";params=[SCOPE]
             join=' FROM documents d LEFT JOIN personal_records p ON p.document_id=d.id AND p.scope=? WHERE '
@@ -166,21 +176,15 @@ class EventMailbox:
                 where+=" AND json_extract(p.payload_json,'$.status')='approved' AND d.lifecycle='active' AND NOT EXISTS (SELECT 1 FROM documents s WHERE s.id=promoted_scene_id(d.id))"
             rows=store.conn.execute('SELECT d.id AS key,d.created_at FROM documents d LEFT JOIN personal_records p ON p.document_id=d.id AND p.scope=? WHERE '+where+
                 ' ORDER BY d.created_at,d.id LIMIT ? OFFSET ?',(*params,limit+1,offset)).fetchall()
-            if titles:
-                items=[{'event_id':row['key'],'title':store.read(row['key'])['title']}
-                       for row in rows[:limit] if pending(store,row['key'])]
-            else:
-                items=[item_for(store,row['key']) for row in rows[:limit]]
+            items=[item_for(store,row['key']) for row in rows[:limit]]
             return {'items':items,'counts':counts,'has_more':len(rows)>limit,'next_offset':offset+len(rows[:limit]),
                 'next_cursor':base64.urlsafe_b64encode(encode([rows[min(limit,len(rows))-1]['created_at'],rows[min(limit,len(rows))-1]['key']]).encode()).decode() if rows else None}
 
-    def read(self,event_id,*,undecided=False):
+    def read(self,event_id):
         from .reader import Reader
         with Reader(self.database) as reader:
-            if undecided:
-                if not reader.store.conn.in_transaction:reader.store.conn.execute('BEGIN')
-                require_autonomy(reader.store)
-                if not pending(reader.store,event_id):raise Conflict('Candidate unavailable')
+            if not reader.store.conn.in_transaction:
+                reader.store.conn.execute('BEGIN')
             result=item_for(reader.store,event_id,detail=True)
             result['event']=reader.read(event_id,with_evidence=True)
             return result

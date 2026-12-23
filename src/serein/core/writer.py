@@ -44,15 +44,20 @@ class Writer:
         with self.store.transaction():
             # Obtain the write lock before checking receipt/revision state.
             self.store.conn.execute("UPDATE write_receipts SET operation_id=operation_id WHERE 0")
-            if action in {"promote_event", "mailbox_select", "mailbox_restore", "mailbox_draft", "mailbox_remove"} and (self.promotion_policy is None or not self.promotion_policy(self.store)):
+            if action in {"promote_event", "mailbox_select", "mailbox_restore", "mailbox_draft", "mailbox_remove", "mailbox_decide"} and (self.promotion_policy is None or not self.promotion_policy(self.store)):
                 raise ValueError("Event to Scene promotion is disabled")
+            if action == 'mailbox_decide':
+                from .event_mailbox import require_autonomy
+                require_autonomy(self.store)  # even a replay must obey live policy
             old = self.store.conn.execute("SELECT * FROM write_receipts WHERE operation_id=?", (operation_id,)).fetchone()
             if old:
                 if old["request_sha256"] != stamp:
                     raise Conflict("operation_id was already used with different arguments")
                 return json.loads(old["result_json"])
             from .event_mailbox import mutate
-            methods = {"mailbox_select": lambda r: mutate(self.store,r,"select"),
+            from .event_review import decide_batch
+            methods = {"mailbox_decide": lambda r: decide_batch(self.store, r),
+                       "mailbox_select": lambda r: mutate(self.store,r,"select"),
                        "mailbox_restore": lambda r: mutate(self.store,r,"restore"),
                        "mailbox_draft": lambda r: mutate(self.store,r,"draft"),
                        "mailbox_remove": lambda r: mutate(self.store,r,"remove"),
@@ -152,7 +157,9 @@ class Writer:
         saved_cues = json.loads(mailbox_row["payload_json"]).get("draft", {}).get("cues", []) if mailbox_row else []
         cues = Scenes._cues(request["cues"]) if "cues" in request else (Scenes._cues(saved_cues) if saved_cues else [])
         event = self._current(request["event_id"], request["expected_revision"])
-        if event["kind"] != "event" or event["lifecycle"] != "active":
+        from .feelings import access_status
+        if (event["kind"] != "event" or event["lifecycle"] != "active"
+                or access_status(self.store, event) != 'available'):
             raise Conflict("Only an active Event can become a Scene")
         title, body = request["title"].strip(), request["body_md"].strip()
         if not title or not body:

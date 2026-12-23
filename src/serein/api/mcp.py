@@ -274,6 +274,10 @@ def create_server(app: Application, *, private=False, http=False):
             registered.add(name)
         authored_names = set(authored)
 
+    # Only one representation on the wire, including after hot refresh. Reject
+    # extra fields so cached singular calls cannot fall through to new defaults.
+    compact_events = {'browse_event_titles', 'inspect_pending_event', 'decide_pending_event',
+                      'list_event_mailbox', 'read_event_mailbox', 'save_event_mailbox_draft'}
     # Optional features are supplied only by enabled factories; never scan modules.
     app.refresh_optional()
     # Keep internal/UI implementations available without exposing retired MCP tools.
@@ -291,7 +295,7 @@ def create_server(app: Application, *, private=False, http=False):
                 raise ValueError(f"Extension tool collides with MCP tool: {name}")
             exposed = favorite_text_tool(function) if name == 'read_favorites' else function
             server.add_tool(exposed, name=name, annotations=read_only if name in {'source_message_search','source_message_read','read_favorites','dream_read','window_shadow_read','list_event_mailbox','read_event_mailbox','browse_event_titles','inspect_pending_event'} else None,
-                            structured_output=False if name in {'read_favorites','dream_read','window_shadow_read'} else None)
+                            structured_output=False if name in compact_events or name in {'read_favorites','dream_read','window_shadow_read'} else None)
     if private:
         if not app.settings.writable:raise ValueError('Private live MCP requires writable storage')
         from .private_mcp import add_tools
@@ -336,8 +340,8 @@ def create_server(app: Application, *, private=False, http=False):
             if name in candidate_tools:
                 annotation = read_only if name=='list_candidates' else write
             server.add_tool(exposed, name=name, annotations=annotation,
-                            structured_output=False if name in {'read_favorites','resume','dream_read','window_shadow_read','pipeline_next'} else None)
-            if name in {'resume','dream_read','window_shadow_read'}:server._tool_manager.get_tool(name).parameters['additionalProperties']=False
+                            structured_output=False if name in compact_events or name in {'read_favorites','resume','dream_read','window_shadow_read','pipeline_next'} else None)
+            if name in compact_events or name in {'resume','dream_read','window_shadow_read'}:server._tool_manager.get_tool(name).parameters['additionalProperties']=False
 
     async def list_tools():
         refresh_optional()
@@ -345,7 +349,7 @@ def create_server(app: Application, *, private=False, http=False):
 
     async def call_tool(name, arguments):
         refresh_optional()
-        if name=='resume' or (not private and name in {'dream_read','window_shadow_read'}):
+        if name in compact_events or name=='resume' or (not private and name in {'dream_read','window_shadow_read'}):
             tool=server._tool_manager.get_tool(name)
             if tool and set(arguments or {})-tool.parameters['properties'].keys():
                 raise ValueError('Unexpected '+name+' arguments; refresh the tool schema')
