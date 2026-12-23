@@ -11,7 +11,6 @@ from ..recall.dates import _source_time
 
 MAX_BATCH = 50
 REVIEW_CHARS = 14000
-BODY_CHARS = 400
 PAGE_CHARS = 6000
 
 
@@ -135,8 +134,46 @@ def _candidate(store, key):
     queue = row['revision'] if row else 0
     # A stateless cross-step consistency check, not authorization or proof
     # of comprehension. Only the bounded inspection view returns this value.
-    review = digest(encode(['review-v1', key, doc['revision'], queue, doc['title'], doc['body_sha256']]))[:20]
+    review = digest(encode(['review-v2', key, doc['revision'], queue, doc['title'], doc['body_sha256']]))[:20]
     return doc, queue, review
+
+
+def _review_page(items, cursor):
+    return {'items': items, 'has_more': cursor is not None, 'next_cursor': cursor}
+
+
+def _fits(items, cursor):
+    # Budget the actual single MCP JSON representation, including the cursor,
+    # escaping, indentation and any final review code, not raw body length.
+    return len(json.dumps(_review_page(items, cursor), ensure_ascii=False, indent=2)) <= REVIEW_CHARS
+
+
+def _segment_stamp(scope, position, offset, doc, queue):
+    # Consistency marker only. Do not put a pending decision code into a cursor.
+    return digest(encode(['part-v1', scope, position, offset, doc['revision'],
+                          doc['body_sha256'], doc['title'], queue]))[:24]
+
+
+def _split_page(item, body, offset, scope, position, doc, queue):
+    # Only called on an empty page when even the final form doesn't fit.
+    # A partial page must leave at least one character for the final segment.
+    lo, hi = 1, min(REVIEW_CHARS, len(body) - offset - 1)
+    best = None
+    while lo <= hi:
+        count = (lo + hi) // 2
+        end = offset + count
+        stamp = _segment_stamp(scope, position, end, doc, queue)
+        cursor = _page_token(scope, position, end, stamp)
+        part = {**item, 'body': body[offset:end], 'body_offset': offset,
+                'body_chars': len(body), 'body_complete': False}
+        if _fits([part], cursor):
+            best = _review_page([part], cursor)
+            lo = count + 1
+        else:
+            hi = count - 1
+    if best is None:
+        raise ValueError('Event metadata exceeds the response budget')
+    return best
 
 
 def inspect_batch(database, event_ids, *, day='', cursor=None):
@@ -146,47 +183,52 @@ def inspect_batch(database, event_ids, *, day='', cursor=None):
             or not all(isinstance(key, str) and key.strip() and len(key) <= 512 for key in event_ids)
             or len(set(event_ids)) != len(event_ids)):
         raise ValueError('Pass 1..50 distinct Event IDs')
-    scope = digest(encode(['inspect-v2', day, event_ids]))[:24]
-    start_at = 0 if cursor is None else _position(cursor, scope, (int,))[0]
-    if not 0 <= start_at < len(event_ids):
+    scope = digest(encode(['inspect-v3', day, event_ids]))[:24]
+    first, offset, stamp = (0, 0, '') if cursor is None else _position(cursor, scope, (int, int, str))
+    if not 0 <= first < len(event_ids) or offset < 0 or bool(offset) != bool(stamp):
         raise ValueError('Invalid review cursor')
-    # Include keys, escaped strings, indentation and a bounded cursor envelope,
-    # not just the body text. Render once per item rather than once per prefix.
-    remaining = REVIEW_CHARS - 200
-    next_cursor = None
     with Store(database, read_only=True) as store:
         store.conn.execute('BEGIN')
         require_autonomy(store)
         items = []
-        for position in range(start_at, len(event_ids)):
+        for position in range(first, len(event_ids)):
             key = event_ids[position]
             if day:
                 doc = store.read(key)
                 if not _active(store, doc):
                     raise Conflict('Event unavailable for this date')
+                queue = None
             else:
                 doc, queue, review = _candidate(store, key)
             start, end = _bounds(doc['metadata'], doc['created_at'])
             if day and not start <= day <= end:
                 raise Conflict('Event unavailable for this date')
             body = doc['body_md']
-            item = {'event_id': key, 'date': start, 'title': _title(doc), 'body': body[:BODY_CHARS]}
+            if offset and (offset >= len(body) or stamp != _segment_stamp(scope, position, offset, doc, queue)):
+                raise Conflict('Event changed during reading; restart inspection')
+            item = {'event_id': key, 'date': start, 'title': _title(doc)}
             if not day:
-                item.update(event_revision=doc['revision'], queue_revision=queue, review=review)
+                item.update(event_revision=doc['revision'], queue_revision=queue)
             if end != start:
                 item['end_date'] = end
-            if len(body) > BODY_CHARS:
-                item['truncated'] = True
-            rendered = json.dumps(item, ensure_ascii=False, indent=2)
-            cost = len(rendered) + 4 * (rendered.count('\n') + 1) + 2
-            if cost > remaining:
-                if not items:
-                    raise ValueError('Item exceeds the response budget')
-                next_cursor = _page_token(scope, position)
-                break
-            items.append(item)
-            remaining -= cost
-        return {'items': items, 'has_more': next_cursor is not None, 'next_cursor': next_cursor}
+            # Prefer an intact Event on the next page over chopping it into
+            # the space left by earlier Events. Do not serialize a giant tail.
+            if len(body) - offset <= REVIEW_CHARS:
+                final = {**item, 'body': body[offset:]}
+                if offset:
+                    final.update(body_offset=offset, body_chars=len(body), body_complete=True)
+                if not day:
+                    final['review'] = review
+                following = (_page_token(scope, position + 1, 0, '')
+                             if position + 1 < len(event_ids) else None)
+                if _fits([*items, final], following):
+                    items.append(final)
+                    offset = 0
+                    continue
+            if items:
+                return _review_page(items, _page_token(scope, position, 0, ''))
+            return _split_page(item, body, offset, scope, position, doc, queue)
+        return _review_page(items, None)
 
 
 def decide_batch(store, request):
