@@ -30,10 +30,7 @@ def select(services,event_id):return services.write('select','mailbox_select',re
 
 
 def reviewed_promote(tools, event_id, title, body, cues):
-    page=tools['read_event_mailbox'](event_id)
-    while page['has_more']:
-        page=tools['read_event_mailbox'](event_id, cursor=page['next_cursor'])
-    return tools['promote_event_to_scene'](event_id,title,body,cues,page['review'])
+    return tools['promote_event_to_scene'](event_id,title,body,cues)
 
 
 def test_automatic_candidate_draft_remove_and_single_call_scene(setup):
@@ -47,14 +44,13 @@ def test_automatic_candidate_draft_remove_and_single_call_scene(setup):
         assert not store.conn.execute("SELECT 1 FROM personal_records WHERE scope='event_mailbox'").fetchone()
     select(services,event_id)
     assert tools['list_event_mailbox']()['items'][0]['candidate_id']==event_id
-    checked=tools['read_event_mailbox'](event_id)['review']
-    scene=tools['promote_event_to_scene'](event_id,'New title','Rewritten body','rain | tickets',checked)
+    scene=tools['promote_event_to_scene'](event_id,'New title','Rewritten body','rain | tickets')
     assert scene['queue_status']=='completed' and scene['queue_revision']==2
     document=services.read(scene['id'])
     assert document['document']['body_md']=='Rewritten body'
     assert document['document']['metadata']['scene_cues']==['rain','tickets']
     assert document['evidence'][0]['content']=='Original evidence'
-    assert tools['promote_event_to_scene'](event_id,'New title','Rewritten body','rain | tickets',checked)['id']==scene['id']
+    assert tools['promote_event_to_scene'](event_id,'New title','Rewritten body','rain | tickets')['id']==scene['id']
     assert EventMailbox(settings.database).list()['items']==[]
     save_settings(settings.database,{'features':{'event_to_scene':False}})
     with pytest.raises(ValueError,match='disabled'):reviewed_promote(tools, event_id,'New title','Rewritten body','rain | tickets')
@@ -78,7 +74,7 @@ def test_automatic_scene_tool_has_four_arguments_and_is_opt_in(setup):
     async def check():
         tools={tool.name:tool for tool in await create_server(Application(settings)).list_tools()}
         for name in ('promote_event_to_scene',):
-            assert set(tools[name].inputSchema['properties'])=={'candidate_id','title','body','cues','review'}
+            assert set(tools[name].inputSchema['properties'])=={'candidate_id','title','body','cues'}
         assert 'list_event_mailbox' in tools
     asyncio.run(check())
     assert 'promote_event_to_scene' not in tools_for(Settings(settings.database,writable=False))
@@ -131,10 +127,9 @@ def test_single_call_scene_http_and_unstored_removal(setup):
     services.write('remove-unstored','mailbox_remove',request(event_id))
     assert EventMailbox(settings.database).list()['items']==[]
     with TestClient(create_app(settings,token='test',live=True),headers={'Authorization':'Bearer test'}) as client:
-        body={'candidate_id':event_id,'title':'Title','body':'Body','cues':'cue','review':'0'*32}
+        body={'candidate_id':event_id,'title':'Title','body':'Body','cues':'cue'}
         assert client.post('/v1/extensions/promote_event_to_scene',json=body).status_code==409
         services.write('restore-unstored','mailbox_select',request(event_id,1))
-        body['review']=tools_for(settings)['read_event_mailbox'](event_id)['review']
         result=client.post('/v1/extensions/promote_event_to_scene',json=body)
         assert result.status_code==200 and result.json()['scene_id']==promoted_scene_id(event_id)
 
@@ -260,8 +255,7 @@ def test_http_contract_and_mcp_read_annotations(setup):
         body={'operation_id':'http-select','action':'select','expected_revision':1,'expected_queue_revision':0}
         assert client.post('/api/event-mailbox/'+event_id,headers=headers,json=body).json()['queue_revision']==1
         assert client.post('/api/event-mailbox/'+event_id,headers=headers,json={**body,'operation_id':'http-stale'}).status_code==409
-        promotion={'candidate_id':event_id,'title':'Scene','body':'Body','cues':'one',
-                   'review':tools_for(settings)['read_event_mailbox'](event_id)['review']}
+        promotion={'candidate_id':event_id,'title':'Scene','body':'Body','cues':'one'}
         result=client.post('/v1/extensions/promote_event_to_scene',headers=headers,json=promotion)
         assert result.status_code==200 and result.json()['queue_status']=='completed'
         assert client.post('/v1/extensions/promote_event_to_scene',headers=headers,json={**promotion,'body':'Different body'}).status_code==409
@@ -413,7 +407,7 @@ def autonomous(settings):
 
 
 def decision(item, choice='keep'):
-    return {'event_id': item['event_id'], 'review': item['review'], 'decision': choice}
+    return {'event_id': item['event_id'], 'decision': choice}
 
 
 @pytest.mark.parametrize('choice', ['keep', 'skip'])
@@ -429,15 +423,14 @@ def test_opt_in_titles_and_decision(setup, choice):
     choose = tools['decide_pending_event']
     with pytest.raises(TypeError):
         choose(key, 1, 0, choice)
-    with pytest.raises(Conflict):
+    with pytest.raises(ValueError):
         choose([{**decision(item, choice), 'review': '0' * 20}])
     first = choose([decision(item, choice)])
     assert first == choose([decision(item, choice)])
     assert not tools['browse_event_titles']()['items']
-    with pytest.raises(Conflict):
-        choose([decision(item, 'skip' if choice == 'keep' else 'keep')])
-    with pytest.raises(Conflict):
-        tools['inspect_pending_event']([key])
+    opposite = choose([decision(item, 'skip' if choice == 'keep' else 'keep')])
+    assert opposite['items'][0]['status'] == 'failed'
+    assert tools['inspect_pending_event']([key])['items'] == [{'event_id': key, 'status': 'unavailable'}]
     if choice == 'keep':
         detail = tools['read_event_mailbox'](key)
         assert str(detail).count('Original body') == str(detail).count('Original evidence') == 1
@@ -487,16 +480,14 @@ def test_diary_view_is_distinct_from_review_and_respects_local_time_and_access(s
     notes = inspect([skipped, kept, promoted], date=day)['items']
     assert [x['event_id'] for x in notes] == [skipped, kept, promoted]
     assert all('review' not in x and 'queue_revision' not in x for x in notes)
-    with pytest.raises(Conflict):
-        inspect([before], date=day)
-    with pytest.raises(Conflict):
-        inspect([skipped])
+    assert inspect([before], date=day)['items'] == [{'event_id': before, 'status': 'unavailable'}]
+    assert inspect([skipped])['items'][0]['status'] == 'unavailable'
     assert {x['event_id'] for x in browse()['items']} == {key, before}
     assert [x['event_id'] for x in tools['list_event_mailbox']()['items']] == [kept]
 
 
 @pytest.mark.parametrize('change', ['event', 'queue', 'manual'])
-def test_batch_rollback_and_human_decision_priority(setup, change):
+def test_batch_independence_and_human_decision_priority(setup, change):
     settings, services, key = setup
     tools = autonomous(settings)
     other = add_event(services, 'other')
@@ -511,18 +502,20 @@ def test_batch_rollback_and_human_decision_priority(setup, change):
         services.write('manual', 'mailbox_select', request(other))
         if change == 'queue':
             services.write('undo', 'mailbox_restore', request(other, 1))
-    with pytest.raises(Conflict):
-        choose(batch)
-    with Store(settings.database, read_only=True) as store:
-        assert not store.conn.execute("SELECT 1 FROM personal_records WHERE scope='event_mailbox' AND key=?", (key,)).fetchone()
-        assert not store.conn.execute("SELECT 1 FROM write_receipts WHERE operation_id LIKE 'autonomy-batch:%'").fetchone()
+    result = choose(batch)
     if change == 'manual':
+        assert [x['status'] for x in result['items']] == ['approved', 'failed']
+    else:
+        assert [x['status'] for x in result['items']] == ['approved', 'removed']
+    with Store(settings.database, read_only=True) as store:
+        assert store.conn.execute("SELECT 1 FROM personal_records WHERE scope='event_mailbox' AND key=?", (key,)).fetchone()
+    if change == 'manual':
+        assert result['items'][1]['status'] == 'failed'
         assert tools['read_event_mailbox'](other)['queue_revision'] == 1
         return
-    batch[1] = decision(read([other])['items'][0], 'skip')
-    result = choose(batch)
-    assert [x['status'] for x in result['items']] == ['approved', 'removed']
-    assert choose(batch) == result
+    # The changed candidate is handled independently; no second full-batch
+    # review is needed and the unaffected choice remains committed.
+    assert result['items'][1]['status'] == 'removed'
     assert [x['event_id'] for x in tools['browse_event_titles']()['items']] == [untouched]
 
 
@@ -543,7 +536,7 @@ def test_compact_payload_limits_and_selected_original_pages(setup):
     assert item['body'] == body and 'truncated' not in item and original not in str(item)
     choose = tools['decide_pending_event']
     for choices in ([], [decision(item)] * 2, [decision(item)] * 51, [decision(item, 'other')],
-                    [{**decision(item), 'force': True}], [{'event_id': key, 'decision': 'skip'}]):
+                    [{**decision(item), 'force': True}]):
         with pytest.raises(ValueError):
             choose(choices)
     choose([decision(item)])
@@ -564,8 +557,8 @@ def test_compact_payload_limits_and_selected_original_pages(setup):
     assert not any(x['part'].startswith('draft_') for x in pieces)
     result = tools['save_event_mailbox_draft']('draft', key, 2, 1, 'Title', 'changed', ['cue'])
     assert 'changed' not in str(result) and result['queue_revision'] == 2
-    with pytest.raises(ValueError):
-        read(key, cursor=first['next_cursor'])
+    continued = read(key, cursor=first['next_cursor'])
+    assert continued['parts'][0] == pieces[len(first['parts'])] and continued['queue_revision'] == 2
     assert 'changed' in str(read(key))
     with Store(settings.database) as store:
         store.revise(key, expected_revision=2, title='locked', body_md='never', metadata={'locked': True})
@@ -603,7 +596,7 @@ def test_replacement_schema_and_single_mcp_payload(setup):
     asyncio.run(check())
 
 
-def test_http_batch_rejects_stale_and_old_schema(setup):
+def test_http_batch_is_idempotent_and_rejects_old_schema(setup):
     from serein.api.http import create_app
     settings, services, key = setup
     autonomous(settings)
@@ -613,7 +606,7 @@ def test_http_batch_rejects_stale_and_old_schema(setup):
         item = client.post(path + 'inspect_pending_event', json={'event_ids': [key]}).json()['items'][0]
         assert client.post(path + 'decide_pending_event', json={'decisions': [decision(item, 'force')]}).status_code == 400
         select(services, key)
-        assert client.post(path + 'decide_pending_event', json={'decisions': [decision(item)]}).status_code == 409
+        assert client.post(path + 'decide_pending_event', json={'decisions': [decision(item)]}).status_code == 200
         assert client.get('/api/event-mailbox/' + key).json()['event']['evidence'][0]['content'] == 'Original evidence'
 
 
@@ -735,8 +728,7 @@ def test_expiry_respects_manual_choices_access_and_feature_reset(setup):
     assert mailbox.read(completed)['status'] == 'completed'
     assert mailbox.read(manual)['status'] == 'removed' and 'skip_reason' not in mailbox.read(manual)
     assert all(mailbox.read(x)['queue_revision'] == 0 for x in (locked, archived, deleted))
-    with pytest.raises(Conflict):
-        tools['decide_pending_event']([decision(review)])
+    assert tools['decide_pending_event']([decision(review)])['items'][0]['status'] == 'failed'
     assert mailbox.read(key)['skip_reason'] == 'pending_72h'
 
 
@@ -838,10 +830,8 @@ def test_complete_bodies_defer_whole_items_and_retire_excerpt_codes(setup):
     two = read(keys, cursor=one['next_cursor'])
     assert [x['body'] for x in two['items']] == [second_body, 'Body last']
     assert not two['has_more'] and two['next_cursor'] is None
-    assert all('review' in x and 'body_offset' not in x for x in one['items'] + two['items'])
-    old = digest(encode(['review-v1', key, 2, 0, 'One', original['body_sha256']]))[:20]
-    with pytest.raises(Conflict):
-        tools['decide_pending_event']([{'event_id': key, 'review': old, 'decision': 'skip'}])
+    assert all('review' not in x and 'body_offset' not in x for x in one['items'] + two['items'])
+    assert tools['decide_pending_event']([{'event_id': key, 'decision': 'skip'}])['items'][0]['status'] == 'removed'
 
 
 @pytest.mark.parametrize('day', ['', '2025-01-01'])
@@ -916,62 +906,28 @@ def test_split_continuation_rejects_changes_and_rechecks_access(setup, change):
         with Store(settings.database) as store:
             store.revise(key, expected_revision=2, title='Title', body_md='风' * 27000,
                          metadata={'locked': change == 'lock', 'local_date': '2025-05-03'})
-    with pytest.raises(Conflict):
-        read([key], date=day, cursor=cursor)
+    part = read([key], date=day, cursor=cursor)['items'][0]
+    if change == 'lock':
+        assert part == {'event_id': key, 'status': 'unavailable'}
+    else:
+        assert part['restarted'] and part['body_offset'] == 0
+        assert part['body'][0] == ('雪' if change in ('queue', 'offset') else '风')
 
 
-@pytest.mark.parametrize('change', ['body', 'draft', 'selection', 'evidence', 'source_role'])
-def test_audit_rejects_publication_from_stale_selected_snapshot(setup, change):
+def test_publication_does_not_require_readback_or_review_codes(setup):
     settings, services, key = setup
     select(services, key)
     tools = tools_for(settings)
-    checked = tools['read_event_mailbox'](key)['review']
-    if change == 'body':
-        services.write('changed-body', 'save', {'document_id':key, 'kind':'event', 'expected_revision':1,
-                                               'title':'Revised', 'body_md':'New version'})
-    elif change == 'draft':
-        services.write('changed-draft', 'mailbox_draft', request(key, 1, title='A different draft'))
-    elif change == 'selection':
-        services.write('take-back', 'mailbox_restore', request(key, 1))
-        services.write('choose-again', 'mailbox_select', request(key, 2))
-    else:
-        with Store(settings.database) as store:
-            if change == 'evidence':
-                sid=store.add_source('later', 'New evidence')
-                store.bind(key, sid)
-            else:
-                row=store.conn.execute('SELECT s.id,s.metadata_json FROM sources s JOIN evidence_bindings b ON s.id=b.source_id WHERE b.document_id=?',(key,)).fetchone()
-                meta=json.loads(row['metadata_json']);meta['role']='user'
-                store.conn.execute('UPDATE sources SET metadata_json=? WHERE id=?',(json.dumps(meta),row['id']))
-    with pytest.raises(Conflict, match='changed'):
-        tools['promote_event_to_scene'](key, 'Old reading', 'Old interpretation', 'cue', checked)
-    with Store(settings.database, read_only=True) as store:
-        assert store.read(promoted_scene_id(key)) is None
-        assert not store.conn.execute("SELECT 1 FROM write_receipts WHERE operation_id LIKE 'memory-inbox-scene-v2:%'").fetchone()
-    checked=tools['read_event_mailbox'](key)['review']
-    result=tools['promote_event_to_scene'](key, 'New reading', 'New interpretation', 'cue', checked)
-    assert result['id']==promoted_scene_id(key)
-    assert tools['promote_event_to_scene'](key, 'New reading', 'New interpretation', 'cue', checked)['id']==result['id']
+    result = tools['promote_event_to_scene'](key, 'Written now', 'Current body', 'cue')
+    assert result['id'] == promoted_scene_id(key)
 
-
-def test_audit_publication_rechecks_under_transaction(setup, monkeypatch):
-    settings, services, key=setup
-    select(services,key)
-    tools=tools_for(settings)
-    checked=tools['read_event_mailbox'](key)['review']
-    write=type(services).write
-    def intervening(self, operation_id, action, data, **kwargs):
-        if action=='promote_event':
-            with Store(settings.database) as store:
-                store.bind(key,store.add_source('arrived','Evidence added after the read check'))
-        return write(self, operation_id, action, data, **kwargs)
-    monkeypatch.setattr(type(services),'write',intervening)
-    with pytest.raises(Conflict, match='changed'):
-        tools['promote_event_to_scene'](key,'Scene','Interpreted old evidence','cue',checked)
-    with Store(settings.database,read_only=True) as store:
-        assert store.read(promoted_scene_id(key)) is None
-        assert EventMailbox(settings.database).read(key)['status']=='approved'
-
+def test_publication_keeps_transactional_current_choice(setup):
+    settings, services, key = setup
+    select(services, key)
+    tools = tools_for(settings)
+    services.write('draft-before-publish', 'mailbox_draft', request(key, 1, title='Draft', body_md='Draft'))
+    result = tools['promote_event_to_scene'](key, 'Published', 'Published body', 'cue')
+    assert result['id'] == promoted_scene_id(key)
 
 def test_audit_selected_pages_preserve_attribution_and_encoded_budget(setup):
     settings,services,key=setup
@@ -994,7 +950,7 @@ def test_audit_selected_pages_preserve_attribution_and_encoded_budget(setup):
             assert 'review' not in page and page['parts']
             page=tools['read_event_mailbox'](key,cursor=page['next_cursor'])
         else:
-            assert len(page['review'])==32
+            assert 'review' not in page
             break
     assert pages>2
     tagged=[p for p in parts if p['part']=='evidence' and p['role']=='user']
@@ -1004,14 +960,137 @@ def test_audit_selected_pages_preserve_attribution_and_encoded_budget(setup):
     assert first['text']=='before' and first['role']=='assistant' and first['time']=='2026-01-01T00:00:00Z'
 
 
-def test_audit_initial_pages_cannot_be_passed_as_read_confirmation(setup):
-    settings,services,key=setup
-    select(services,key)
+def test_initial_pages_are_read_only_context_not_confirmation(setup):
+    settings, services, key = setup
+    select(services, key)
+    tools = tools_for(settings)
+    page = tools['read_event_mailbox'](key)
+    assert 'review' not in page
+    assert tools['promote_event_to_scene'](key, 'Scene', 'Body', 'cue')['id'] == promoted_scene_id(key)
+
+
+def test_partial_read_and_decide_after_return_to_pending(setup):
+    settings, services, key = setup
+    tools = autonomous(settings)
+    other = add_event(services, 'other')
+    choose = tools['decide_pending_event']
+    args = [{'event_id': key, 'decision': 'keep'}]
+    assert choose(args)['items'][0]['queue_revision'] == 1
+    first, second = tools['inspect_pending_event']([key, other])['items']
+    assert first == {'event_id': key, 'status': 'unavailable'} and second['body'] == 'Body other'
+    services.write('undo', 'mailbox_restore', request(key, 1))
+    assert choose(args)['items'][0]['queue_revision'] == 3
+    assert EventMailbox(settings.database).read(key)['status'] == 'approved'
+
+
+@pytest.mark.parametrize('change', ['draft', 'removed', 'revoked'])
+def test_publish_race_rechecks_current_choice_and_bindings(setup, monkeypatch, change):
+    from serein.application import Services
+    settings, services, key = setup
+    select(services, key)
+    original = Services.write
+    def racing(self, operation_id, action, payload, **kwargs):
+        if action == 'promote_selected':
+            if change == 'revoked':
+                with Store(settings.database) as store:
+                    store.conn.execute('UPDATE evidence_bindings SET active=0 WHERE document_id=?', (key,))
+            elif change == 'removed':
+                original(services, 'removed', 'mailbox_remove', request(key, 1))
+            else:
+                original(services, 'draft', 'mailbox_draft', request(key, 1, body_md='My new draft'))
+        return original(self, operation_id, action, payload, **kwargs)
+    monkeypatch.setattr(Services, 'write', racing)
+    publish = tools_for(settings)['promote_event_to_scene']
+    if change == 'draft':
+        assert publish(key, 'Title', 'Body', 'cue')['id'] == promoted_scene_id(key)
+    else:
+        with pytest.raises((Conflict, ValueError)):
+            publish(key, 'Title', 'Body', 'cue')
+        with Store(settings.database, read_only=True) as store:
+            assert store.read(promoted_scene_id(key)) is None
+
+
+@pytest.mark.parametrize('change', ['body', 'title', 'evidence', 'role', 'time', 'legacy_cursor'])
+@pytest.mark.parametrize('location', ['body', 'evidence'])
+def test_selected_pages_restart_after_view_changes(setup, change, location):
+    import base64
+    settings, services, key = setup
     with Store(settings.database) as store:
-        store.bind(key,store.add_source('long','x'*14000))
-    tools=tools_for(settings);page=tools['read_event_mailbox'](key)
-    assert page['has_more'] and 'review' not in page
-    with pytest.raises(ValueError):
-        tools['promote_event_to_scene'](key,'Scene','Body','cue',page['next_cursor'])
-    with pytest.raises(TypeError):
-        tools['promote_event_to_scene'](key,'Scene','Body','cue')
+        store.revise(key, expected_revision=1, title='Old title', body_md='B' * (13000 if location == 'body' else 20))
+        source = store.add_source('long-original', 'E' * 15000)
+        store.bind(key, source, metadata={'role': 'user', 'created_at': '2026-01-01T00:00:00Z'})
+    box = EventMailbox(settings.database).read(key)
+    services.write('select-restart', 'mailbox_select', {**request(key), 'expected_revision': box['event_revision']})
+    read = tools_for(settings)['read_event_mailbox']
+    first = read(key)
+    assert first['has_more'] and first['parts'][-1]['part'] == location
+    cursor = first['next_cursor']
+    if change == 'legacy_cursor':
+        data = json.loads(base64.urlsafe_b64decode(cursor))
+        cursor = base64.urlsafe_b64encode(json.dumps(data[:3]).encode()).decode()
+    else:
+        with Store(settings.database) as store:
+            doc = store.read(key)
+            if change in ('body', 'title'):
+                store.revise(key, expected_revision=doc['revision'],
+                    title='New title' if change == 'title' else doc['title'],
+                    body_md='New body. ' * 1400 if change == 'body' else doc['body_md'])
+            elif change == 'evidence':
+                extra = store.add_source('another-original', 'New original')
+                store.bind(key, extra)
+            else:
+                binding = store.conn.execute('SELECT id,metadata_json FROM evidence_bindings WHERE document_id=? AND source_id=?', (key, source)).fetchone()
+                metadata = json.loads(binding['metadata_json'])
+                metadata['role' if change == 'role' else 'created_at'] = 'assistant' if change == 'role' else '2026-01-02T00:00:00Z'
+                store.conn.execute('UPDATE evidence_bindings SET metadata_json=? WHERE id=?', (json.dumps(metadata), binding['id']))
+    page = read(key, cursor=cursor)
+    assert page['restarted'] is True
+    assert page['parts'][0] == {'part': 'title', 'text': 'New title' if change == 'title' else 'Old title'}
+    assert all(part.get('offset', 0) == 0 for part in page['parts'])
+    parts = []
+    while True:
+        assert len(json.dumps(page, ensure_ascii=False, indent=2)) <= 14000
+        assert sum(len(part['text']) for part in page['parts']) <= 6000
+        parts.extend(page['parts'])
+        if not page['has_more']:
+            break
+        page = read(key, cursor=page['next_cursor'])
+        assert not page.get('restarted')
+    expected_body = 'New body. ' * 1400 if change == 'body' else 'B' * (13000 if location == 'body' else 20)
+    assert ''.join(part['text'] for part in parts if part['part'] == 'body') == expected_body
+    originals = {}
+    for part in parts:
+        if part['part'] == 'evidence':
+            originals[part['number']] = originals.get(part['number'], '') + part['text']
+    expected_originals = ['Original evidence', 'E' * 15000]
+    if change == 'evidence':
+        expected_originals.append('New original')
+    assert sorted(originals.values()) == sorted(expected_originals)
+
+
+def test_selected_pages_keep_position_after_draft_and_metadata_only_changes(setup):
+    settings, services, key = setup
+    with Store(settings.database) as store:
+        source = store.add_source('long-original', 'E' * 15000)
+        store.bind(key, source)
+    select(services, key)
+    read = tools_for(settings)['read_event_mailbox']
+    first = read(key)
+    before = read(key, cursor=first['next_cursor'])
+    services.write('own-draft', 'mailbox_draft', request(key, 1, title='My draft', body_md='My words', cues=['rain']))
+    with Store(settings.database) as store:
+        doc = store.read(key)
+        store.revise(key, expected_revision=doc['revision'], title=doc['title'], body_md=doc['body_md'], metadata={**doc['metadata'], 'unrelated': True})
+    after = read(key, cursor=first['next_cursor'])
+    assert not after.get('restarted')
+    assert after['parts'] == before['parts']
+    assert after['queue_revision'] == 2
+    assert after['event_revision'] > before['event_revision']
+
+
+@pytest.mark.parametrize('cursor', ['invalid', 'e30=', 'W10='])
+def test_selected_pages_reject_malformed_cursor(setup, cursor):
+    settings, services, key = setup
+    select(services, key)
+    with pytest.raises(ValueError, match='cursor'):
+        tools_for(settings)['read_event_mailbox'](key, cursor=cursor)

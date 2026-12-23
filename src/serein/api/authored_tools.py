@@ -122,7 +122,7 @@ def tools_for(services, settings):
 
     def edit_event(event_id: str, expected_updated_at: str, title: str | None = None,
                    content: str | None = None):
-        """Correct an active Event after read_memory: pass its ID and updated_at, with changed title/content. Omitted fields and original evidence are preserved. Returns a new event_id and retains the old version. Stale edits conflict."""
+        """Correct an active Event after read_memory: pass its ID and updated_at, with changed title/content. Omitted fields and original evidence are preserved. Returns the current event_id (spelling-only revisions may keep it) and retains the old version. Stale edits conflict."""
         return Events(settings.database).edit(event_id, expected_updated_at, title=title, content=content)
 
     def write_diary(content: str, date: str = '', title: str = '', unlock_at: str = ''):

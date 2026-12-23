@@ -27,4 +27,3 @@
 .original-archive__reading-body article:last-child { margin-bottom:0; }
 .original-archive__reading-body [role="alert"] { color:#9b504c; }
 /* The field itself already provides a visible keyboard focus ring. */
-#serein-settings .original-archive__filters label:has(input:focus-visible) { outline:none; }

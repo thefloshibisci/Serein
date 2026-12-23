@@ -824,10 +824,11 @@ def run(engine, query, result, gate, decision, embedding, *, cutoff, limit, use_
                 return term in doc['body'] or term in doc['title']
             anchors=[t for t in topic_hints if any(names(r,t) for r in rows)
                      and sum(names(r,t) for r in ranked)<=max(3,len(ranked)*.05)]
-            rows=[r for r in rows if any(names(r,t) for t in anchors)]
-            if not rows:
-                return {**result,'status':'skipped','reason':'no_adjacent_anchor'}
-            rerank_query='（话题：'+'、'.join(anchors)+'）'+rerank_query
+            if anchors:
+                rows=[r for r in rows if any(names(r,t) for t in anchors)]
+                rerank_query='（话题：'+'、'.join(anchors)+'）'+rerank_query
+            # Hints only narrow a valid pool when they independently match. If
+            # they do not, keep the original candidate pool and query intact.
             result['candidate_retrieval']['adjacent_anchor_count']=len(anchors)
         result['candidate_retrieval'].update(actual_candidate_count=len(rows),candidate_count=len(rows))
         admission=evaluate_typed_admission_shadow(query.text,admission_scope,rows,direct_threshold=engine.policy.direct_threshold)

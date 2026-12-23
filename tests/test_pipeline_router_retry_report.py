@@ -184,3 +184,210 @@ def test_old_2274_attempt_records_do_not_grant_unlimited_new_retries(settings, m
         assert store.conn.execute('SELECT count(*) FROM pipeline_attempts').fetchone()[0] == 2275
         assert {row[0] for row in store.conn.execute('SELECT DISTINCT job_id FROM pipeline_attempts')} == {key}
         assert store.conn.execute('SELECT max(attempt) FROM pipeline_attempts').fetchone()[0] == 2275
+
+
+@pytest.mark.parametrize('stage', ['track_router','event_curator','event_writer'])
+def test_temporary_http_limit_waits_then_reuses_all_completed_jobs(settings, monkeypatch, stage):
+    from datetime import datetime, timezone
+    configure(settings)
+    calls = []
+    def reply(request, frozen):
+        role = frozen['role']
+        calls.append(role)
+        if role == stage and calls.count(role) <= 4:
+            return httpx.Response(429, headers={'Retry-After':'1500'}, request=request)
+        content = json.dumps(short_output(role, frozen))
+        return httpx.Response(200, json={'choices':[{'message':{'content':content}}]}, request=request)
+    transport(settings, monkeypatch, reply)
+    ids = set()
+    for attempt in range(4):
+        before = datetime.now(timezone.utc)
+        wait = asyncio.run(p.advance(settings.database, include_recent=True))
+        assert wait['status'] == 'retry_wait', wait
+        ids.add((wait['batch_id'], wait['job_id']))
+        assert (datetime.fromisoformat(wait['next_retry_at']) - before).total_seconds() >= 1500
+        previous = list(calls)
+        asyncio.run(p.advance(settings.database, include_recent=True))
+        assert calls == previous
+        with Store(settings.database) as store:
+            assert store.conn.execute('SELECT count(*) FROM pipeline_pending_materials').fetchone()[0] == 0
+            store.conn.execute("UPDATE pipeline_batches SET result_json=json_set(result_json,'$.next_retry_at',"
+                               "'2000-01-01T00:00:00+00:00') WHERE status='retry_wait'")
+    result = asyncio.run(p.advance(settings.database, include_recent=True))
+    assert result['events'] == 1 and len(ids) == 1
+    assert calls.count(stage) == 5
+    assert all(calls.count(role) == 1 for role in set(calls) - {stage})
+    with Store(settings.database, read_only=True) as store:
+        assert store.conn.execute('SELECT count(*) FROM fact_events').fetchone()[0] == 1
+        assert store.conn.execute('SELECT count(*) FROM raw_processing').fetchone()[0] == 2
+
+
+@pytest.mark.parametrize('stage', ['track_router','event_curator','event_writer'])
+def test_scheduled_retry_wait_uses_the_deadline_and_resumes_without_manual_recovery(settings, monkeypatch, stage):
+    from datetime import datetime, timedelta, timezone
+    class Clock(datetime):
+        value = datetime(2026, 10, 10, 4, 5, tzinfo=p.TZ)
+        @classmethod
+        def now(cls, tz=None):
+            return cls.value.astimezone(tz or timezone.utc)
+    configure(settings)
+    save_settings(settings.database, {'pipeline': {'auto_enabled': True}})
+    monkeypatch.setattr(p, 'datetime', Clock)
+    calls = []
+    def reply(request, frozen):
+        role = frozen['role']
+        calls.append(role)
+        if role == stage and calls.count(role) == 1:
+            return httpx.Response(429, headers={'Retry-After': '1500'}, request=request)
+        return httpx.Response(200, json={'choices': [{'message': {
+            'content': json.dumps(short_output(role, frozen))}}]}, request=request)
+    transport(settings, monkeypatch, reply)
+    waiting = asyncio.run(p.scheduled_advance(settings.database))
+    assert waiting['status'] == 'retry_wait', waiting
+    failed_job = waiting['job_id']
+    assert datetime.fromisoformat(waiting['next_retry_at']) == Clock.value + timedelta(seconds=1500)
+    first_calls = list(calls)
+    Clock.value += timedelta(seconds=1499)
+    asyncio.run(p.scheduled_advance(settings.database))
+    assert calls == first_calls
+    Clock.value += timedelta(seconds=1)
+    completed = asyncio.run(p.scheduled_advance(settings.database))
+    assert completed['events'] == 1, completed
+    assert calls.count(stage) == 2
+    assert all(calls.count(role) == 1 for role in set(calls) - {stage})
+    with Store(settings.database, read_only=True) as store:
+        assert store.conn.execute('SELECT count(*) FROM fact_events').fetchone()[0] == 1
+        assert store.conn.execute('SELECT count(*) FROM raw_processing').fetchone()[0] == 2
+        job_ids = [item[0] for item in store.conn.execute(
+            'SELECT id FROM pipeline_jobs WHERE batch_id=? AND json_extract(request_json,\'$.role\')=?',
+            (waiting['batch_id'], stage))]
+        assert job_ids == [failed_job]
+
+
+def test_route_only_recovers_from_429_on_later_flush(settings, monkeypatch):
+    configure(settings, daytime=True)
+    calls = []
+    def reply(request, frozen):
+        calls.append(frozen['role'])
+        if len(calls) == 1:
+            return httpx.Response(429, request=request)
+        content = json.dumps(short_output(frozen['role'], frozen))
+        return httpx.Response(200, json={'choices':[{'message':{'content':content}}]}, request=request)
+    transport(settings, monkeypatch, reply)
+    for _ in range(2):
+        asyncio.run(p.flush_routes(settings.database))
+    assert calls == ['track_router']
+    with Store(settings.database) as store:
+        result = store.conn.execute("UPDATE pipeline_batches SET result_json=json_set(result_json,'$.next_retry_at',"
+                                    "'2000-01-01T00:00:00+00:00') WHERE status='retry_wait' AND id LIKE 'route:%'")
+        assert result.rowcount == 1
+    asyncio.run(p.flush_routes(settings.database))
+    with Store(settings.database, read_only=True) as store:
+        assert store.conn.execute("SELECT count(*) FROM pipeline_batches WHERE status='routed'").fetchone()[0] == 1
+        assert store.conn.execute('SELECT count(*) FROM raw_processing').fetchone()[0] == 0
+        assert store.conn.execute('SELECT count(*) FROM pipeline_pending_materials').fetchone()[0] == 0
+
+
+def test_rate_limit_in_one_isolated_group_keeps_settled_sibling(settings):
+    from test_pipeline_pending import isolation_inputs, isolation_output
+    from serein.model_runtime import UpstreamError
+    isolation_inputs(settings)
+    calls = []
+    async def run(role, request):
+        calls.append(role)
+        if role == 'event_writer' and calls.count(role) == 2:
+            raise UpstreamError(httpx.Response(429))
+        return isolation_output(role, request)
+    def advance():
+        return asyncio.run(p.advance(settings.database, include_recent=True, runner=run))
+    waiting = advance()
+    assert waiting['status'] == 'retry_wait' and waiting['waiting_child']
+    before = list(calls)
+    advance()
+    assert calls == before
+    with Store(settings.database) as store:
+        assert store.conn.execute('SELECT count(*) FROM fact_events').fetchone()[0] == 1
+        store.conn.execute("UPDATE pipeline_batches SET result_json=json_set(result_json,'$.next_retry_at',"
+                           "'2000-01-01T00:00:00+00:00') WHERE status='retry_wait'")
+    assert advance()['events'] == 2
+    assert calls[len(before):] == ['event_writer']
+
+
+@pytest.mark.parametrize('header,expected_seconds', [
+    ('120', 300),
+    ('1500', 1500),
+    ('Thu, 01 Jan 2026 01:00:00 GMT', 3600),
+    ('Thu, 01 Jan 2026 09:00:00 +0800', 3600),
+    ('Wed, 31 Dec 2025 23:59:59 GMT', 300),
+    ('not-a-date', 300),
+    ('-1', 300),
+    ('', 300),
+])
+def test_retry_after_seconds_dates_and_invalid_hints(settings, monkeypatch, header, expected_seconds):
+    from datetime import datetime, timezone
+    from serein.model_runtime import UpstreamError
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 1, 1, tzinfo=timezone.utc).astimezone(tz or timezone.utc)
+    monkeypatch.setattr(p, 'datetime', Clock)
+    p.initialize(settings.database)
+    batch = {'id': 'synthetic-retry-date', 'input_json': json.dumps({'scope': 'synthetic'})}
+    with Store(settings.database) as store:
+        store.conn.execute('INSERT INTO pipeline_batches(id,scope,input_json) VALUES (?,?,?)',
+                           (batch['id'], 'synthetic', batch['input_json']))
+    with pytest.raises(p.PausedBatch):
+        p.fail_stage(settings.database, batch, 'synthetic-job',
+            UpstreamError(httpx.Response(429, headers={'Retry-After': header})))
+    with Store(settings.database, read_only=True) as store:
+        row = store.conn.execute('SELECT status,result_json FROM pipeline_batches WHERE id=?', (batch['id'],)).fetchone()
+        assert row['status'] == 'retry_wait'
+        due = datetime.fromisoformat(json.loads(row['result_json'])['next_retry_at'])
+        assert (due - Clock.now(timezone.utc)).total_seconds() == expected_seconds
+
+
+@pytest.mark.parametrize('boundary', ['parent_earlier', 'child_earlier', 'crash_before_parent_update'])
+def test_isolated_retry_parent_and_child_deadlines(settings, monkeypatch, boundary):
+    from datetime import datetime, timedelta, timezone
+    from test_pipeline_pending import isolation_inputs, isolation_output
+    from serein.model_runtime import UpstreamError
+    from serein.extensions import pipeline_groups
+    class Clock(datetime):
+        value = datetime(2026, 10, 10, 4, 5, tzinfo=p.TZ)
+        @classmethod
+        def now(cls, tz=None):
+            return cls.value.astimezone(tz or timezone.utc)
+    monkeypatch.setattr(p, 'datetime', Clock)
+    monkeypatch.setattr(pipeline_groups, 'now', lambda: Clock.now(timezone.utc).isoformat())
+    isolation_inputs(settings)
+    calls = []
+    async def run(role, request):
+        calls.append(role)
+        if role == 'event_writer' and calls.count(role) == 2:
+            raise UpstreamError(httpx.Response(429))
+        return isolation_output(role, request)
+    def advance():
+        return asyncio.run(p.advance(settings.database, include_recent=True, runner=run))
+    waiting = advance()
+    assert waiting['status'] == 'retry_wait'
+    parent, child = waiting['batch_id'], waiting['waiting_child']
+    first_calls = list(calls)
+    early, late = Clock.value + timedelta(minutes=5), Clock.value + timedelta(minutes=10)
+    with Store(settings.database) as store:
+        deadlines = {parent: late, child: early} if boundary == 'child_earlier' else {parent: early, child: late}
+        for key, due in deadlines.items():
+            store.conn.execute("UPDATE pipeline_batches SET result_json=json_set(result_json,'$.next_retry_at',?) WHERE id=?",
+                               (due.isoformat(), key))
+        if boundary == 'crash_before_parent_update':
+            store.conn.execute("UPDATE pipeline_batches SET status='pending',result_json=NULL WHERE id=?", (parent,))
+    advance()
+    assert calls == first_calls
+    Clock.value = early
+    advance()
+    assert calls == first_calls, 'Neither an early parent nor child may run work before both scheduling conditions pass'
+    Clock.value = late
+    assert advance()['events'] == 2
+    assert calls[len(first_calls):] == ['event_writer'], 'Settled sibling and successful stages remain reused'
+    with Store(settings.database, read_only=True) as store:
+        assert store.conn.execute('SELECT count(*) FROM fact_events').fetchone()[0] == 2
+        assert store.conn.execute('SELECT count(*) FROM raw_processing').fetchone()[0] == 4

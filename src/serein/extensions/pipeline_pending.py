@@ -274,7 +274,7 @@ def resume_requires_replan(conn,row,data,ids):
 
 def entries(conn, *, limit=100):
     from . import pipeline as p
-    compatible_revisions={p.runtime_revision(), p.PREVIOUS_UI_RUNTIME}
+    compatible_revisions={p.runtime_revision(), p.PREVIOUS_UI_RUNTIME, p.PRE_RETRY_RUNTIME}
     rows=conn.execute('''SELECT pm.*,b.input_json,b.result_json,b.status AS batch_status FROM pipeline_pending_materials pm
         JOIN pipeline_batches b ON b.id=pm.batch_id WHERE b.status!='superseded_source_deleted' ORDER BY CASE WHEN pm.status IN ('open','running') THEN 0 ELSE 1 END,pm.id DESC LIMIT ?''',(limit,)).fetchall()
     result=[]

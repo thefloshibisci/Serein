@@ -33,7 +33,7 @@ def add_tools(server,settings):
         return scenes.edit(scene_id,expected_updated_at,status=status)
 
     def edit_event(event_id:str,expected_updated_at:str,title:str|None=None,content:str|None=None):
-        """Correct an active Event using its ID and updated_at from read_memory. Returns a new event_id, retaining the old version and original evidence. Omitted title/content stay unchanged; stale edits conflict."""
+        """Correct an active Event using its ID and updated_at from read_memory. Returns the current event_id (spelling-only revisions may keep it), retaining the old version and original evidence. Omitted title/content stay unchanged; stale edits conflict."""
         return Events(settings.database).edit(event_id,expected_updated_at,title=title,content=content)
 
     def read_diary(diary_id:int|None=None,date:str='',limit:int=20):

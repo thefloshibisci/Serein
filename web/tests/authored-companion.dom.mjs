@@ -21,7 +21,7 @@ const memos=[{id:'memo_fixture',title:'Original reminder',content:'Keep existing
 const reply=(value,status=200)=>({ok:status>=200&&status<300,status,json:async()=>structuredClone(value)});
 globalThis.fetch=window.fetch=async(url,options={})=>{
   const body=options.body?JSON.parse(options.body):{};calls.push({url,body,method:options.method});
-  if(url==='/__serein/live/memory-scenes')return reply({status:'ok',scenes:[feel],edges:[]});
+  if(url==='/__serein/live/memory-page')return reply({status:'ok',scenes:[feel],edges:[],page:1,limit:50,count:1,counts:{all:1}});
   if(url.startsWith('/__serein/personal'))return reply({items:[],has_more:false});
   if(url==='/__serein/settings')return reply({identity:{user_name:'User',ai_name:'Fixture'},features:{favorites:false}});
   if(url.startsWith('/__serein/live/fact-events'))return reply({items:[],count:0});
@@ -31,13 +31,16 @@ globalThis.fetch=window.fetch=async(url,options={})=>{
     const args=body.arguments;
     if(body.tool==='read_feel')return reply({readable:true,feel_sources:[locked?{status:'restricted',kind:'event',id:'event_source'}:
       {status:'available',kind:'event',id:'event_source',title:'Verified source',summary:'Exact frozen body.',revision:1}]});
-    if(body.tool==='edit_feel')return reply({document:{body_md:args.content,updated_at:'version-2',revision:2},feel_sources:[]});
+    if(body.tool==='edit_feel'){
+      Object.assign(feel,{content:args.content,updated_at:'version-2',revision:2});
+      return reply({document:{body_md:args.content,updated_at:'version-2',revision:2},feel_sources:[]});
+    }
   }
   throw new Error(`Unexpected synthetic request: ${url} ${body.tool||''}`);
 };
 const directory=await mkdtemp(join(tmpdir(),'serein-authored-ui-'));let root;
 try {
-  const output=await build({stdin:{contents:`import React,{act} from 'react';import {createRoot} from 'react-dom/client';import {MemoryPage} from './src/pages/MemoryPage.jsx';import {MemosPage} from './src/pages/CompanionPages.jsx';export {act};export function mount(name){const root=createRoot(document.getElementById('root'));root.render(name==='memory'?<MemoryPage initialMode="cached"/>:<MemosPage/>);return root;}`,resolveDir:process.cwd(),loader:'jsx'},jsx:'automatic',bundle:true,platform:'node',format:'esm',write:false,loader:{'.css':'empty'},define:{'process.env.NODE_ENV':'"development"','import.meta.env.BASE_URL':'"/"'}});
+  const output=await build({stdin:{contents:`import React,{act} from 'react';import {createRoot} from 'react-dom/client';import {MemoryPage} from './src/pages/MemoryPage.jsx';import {MemosPage} from './src/pages/CompanionPages.jsx';export {act};export function mount(name){const root=createRoot(document.getElementById('root'));root.render(name==='memory'?<MemoryPage/>:<MemosPage/>);return root;}`,resolveDir:process.cwd(),loader:'jsx'},jsx:'automatic',bundle:true,platform:'node',format:'esm',write:false,loader:{'.css':'empty'},define:{'process.env.NODE_ENV':'"development"','import.meta.env.BASE_URL':'"/"'}});
   const path=join(directory,'bundle.mjs');await writeFile(path,output.outputFiles[0].text);
   const {act,mount}=await import(pathToFileURL(path));
   const wait=()=>new Promise(resolve=>setTimeout(resolve,40));
@@ -47,7 +50,8 @@ try {
   async function value(node,text){await settle(()=>{Object.getOwnPropertyDescriptor(Object.getPrototypeOf(node),'value').set.call(node,text);node.dispatchEvent(new Event(node.tagName==='SELECT'?'change':'input',{bubbles:true}));});}
   await settle(()=>{root=mount('memory');});
   assert.equal(document.querySelector('.scene-feel-label').textContent,'感受');
-  assert.equal(JSON.parse(window.localStorage.getItem('serein.memory.scene-records.v1'))[0].memory_role,'feel');
+  assert(calls.some(row=>row.url==='/__serein/live/memory-page'), 'Feel semantics come from the current paged API');
+  assert(!calls.some(row=>row.url==='/__serein/live/memory-scenes'));
   await click(document.querySelector('.scene-entry__button'));
   assert(document.body.textContent.includes('感受 · 非事实证据'));
   assert(document.querySelector('.feel-sources').textContent.includes('Exact frozen body.'));

@@ -71,7 +71,7 @@ def test_event_scene_switch_persists_and_refreshes_http_mcp(tmp_path, writable):
     services = Application(settings).services
     event = services.write('seed', 'save', {'kind':'event', 'title':'Trip', 'body_md':'A trip',
         'sources':[{'source_key':'synthetic:trip', 'content':'Keep the ticket.'}]})
-    request = {'candidate_id':event['id'],'title':'The ticket','body':'I kept our ticket.','cues':'ticket','review':'0'*32}
+    request = {'candidate_id':event['id'],'title':'The ticket','body':'I kept our ticket.','cues':'ticket'}
     from dataclasses import replace
     settings = replace(settings, writable=writable)
     headers = {'Authorization':'Bearer test', 'Accept':'application/json, text/event-stream'}
@@ -103,7 +103,6 @@ def test_event_scene_switch_persists_and_refreshes_http_mcp(tmp_path, writable):
         from serein.deployment import read_settings
         assert read_settings(settings.database)['features']['event_to_scene'] is True
         services.write('choose','mailbox_select',{'event_id':event['id'],'expected_revision':1,'expected_queue_revision':0})
-        request['review']=client.post('/v1/extensions/read_event_mailbox',json={'event_id':event['id']}).json()['review']
         promoted = call()
         assert not promoted.get('isError')
         scene_id = promoted['structuredContent']['id']

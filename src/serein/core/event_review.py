@@ -17,12 +17,22 @@ def _page_token(scope, *position):
     return base64.urlsafe_b64encode(encode([scope, *position]).encode()).decode()
 
 
-def _position(cursor, scope, types):
+def _cursor_fields(cursor):
     try:
         if not isinstance(cursor, str) or len(cursor) > 2048:
             raise ValueError
         data = json.loads(base64.b64decode(cursor, altchars=b'-_', validate=True))
-        if (not isinstance(data, list) or len(data) != 1 + len(types) or data[0] != scope
+        if not isinstance(data, list):
+            raise ValueError
+        return data
+    except (ValueError, TypeError, RecursionError):
+        raise ValueError('Invalid or stale cursor; restart this view') from None
+
+
+def _position(cursor, scope, types):
+    try:
+        data = _cursor_fields(cursor)
+        if (len(data) != 1 + len(types) or data[0] != scope
                 or any(type(x) is not t for x, t in zip(data[1:], types))):
             raise ValueError
         return data[1:]
@@ -131,10 +141,9 @@ def _candidate(store, key):
     doc = store.read(key)
     row = row_for(store, key)
     queue = row['revision'] if row else 0
-    # A stateless cross-step consistency check, not authorization or proof
-    # of comprehension. Only the bounded inspection view returns this value.
-    review = digest(encode(['review-v2', key, doc['revision'], queue, doc['title'], doc['body_sha256']]))[:20]
-    return doc, queue, review
+    # The Event is authored by this system. The current revision is used by
+    # the write transaction itself; it is not a code the model has to copy.
+    return doc, queue
 
 
 def _review_page(items, cursor):
@@ -143,7 +152,7 @@ def _review_page(items, cursor):
 
 def _fits(items, cursor):
     # Budget the actual single MCP JSON representation, including the cursor,
-    # escaping, indentation and any final review code, not raw body length.
+    # escaping and indentation, not raw body length.
     return len(json.dumps(_review_page(items, cursor), ensure_ascii=False, indent=2)) <= REVIEW_CHARS
 
 
@@ -192,20 +201,31 @@ def inspect_batch(database, event_ids, *, day='', cursor=None):
         items = []
         for position in range(first, len(event_ids)):
             key = event_ids[position]
-            if day:
-                doc = store.read(key)
-                if not _active(store, doc):
-                    raise Conflict('Event unavailable for this date')
-                queue = None
-            else:
-                doc, queue, review = _candidate(store, key)
-            start, end = _bounds(doc['metadata'], doc['created_at'])
-            if day and not start <= day <= end:
-                raise Conflict('Event unavailable for this date')
+            following = (_page_token(scope, position + 1, 0, '')
+                         if position + 1 < len(event_ids) else None)
+            doc = store.read(key)
+            eligible = _active(store, doc) if day else pending(store, key)
+            if eligible:
+                start, end = _bounds(doc['metadata'], doc['created_at'])
+                eligible = not day or start <= day <= end
+            if not eligible:
+                missing = {'event_id': key, 'status': 'unavailable'}
+                if not _fits([*items, missing], following):
+                    return _review_page(items, _page_token(scope, position, 0, ''))
+                items.append(missing)
+                offset = 0
+                continue
+            row = None if day else row_for(store, key)
+            queue = None if day else row['revision'] if row else 0
             body = doc['body_md']
             if offset and (offset >= len(body) or stamp != _segment_stamp(scope, position, offset, doc, queue)):
-                raise Conflict('Event changed during reading; restart inspection')
+                offset = 0
+                restarted = True
+            else:
+                restarted = False
             item = {'event_id': key, 'date': start, 'title': _title(doc)}
+            if restarted:
+                item['restarted'] = True
             if not day:
                 item.update(event_revision=doc['revision'], queue_revision=queue)
             if end != start:
@@ -216,10 +236,6 @@ def inspect_batch(database, event_ids, *, day='', cursor=None):
                 final = {**item, 'body': body[offset:]}
                 if offset:
                     final.update(body_offset=offset, body_chars=len(body), body_complete=True)
-                if not day:
-                    final['review'] = review
-                following = (_page_token(scope, position + 1, 0, '')
-                             if position + 1 < len(event_ids) else None)
                 if _fits([*items, final], following):
                     items.append(final)
                     offset = 0
@@ -231,7 +247,7 @@ def inspect_batch(database, event_ids, *, day='', cursor=None):
 
 
 def decide_batch(store, request):
-    """One Writer transaction and one receipt. Never turn omissions into skips."""
+    """Apply independent choices. One bad candidate must not roll back the rest."""
     require_autonomy(store)
     choices = request.get('decisions')
     if not isinstance(choices, list) or not 1 <= len(choices) <= MAX_BATCH:
@@ -239,27 +255,44 @@ def decide_batch(store, request):
     seen = set()
     items = []
     for choice in choices:
-        if (not isinstance(choice, dict) or set(choice) != {'event_id', 'review', 'decision'}
+        if (not isinstance(choice, dict) or set(choice) != {'event_id', 'decision'}
                 or choice['decision'] not in ('keep', 'skip')):
             raise ValueError('Malformed decision')
         key = choice['event_id']
-        if not isinstance(key, str):
+        if not isinstance(key, str) or not key.strip() or len(key) > 512:
             raise ValueError('Invalid Event ID')
         if key in seen:
             raise ValueError('Duplicate Event ID')
         seen.add(key)
-        doc, queue, review = _candidate(store, key)
-        if choice['review'] != review:
-            raise Conflict('Review changed; inspect the pending Event again')
-        data = {'event_id': key, 'expected_revision': doc['revision'],
-                'expected_queue_revision': queue, 'autonomous': True}
-        out = mutate(store, data, 'select' if choice['decision'] == 'keep' else 'remove')
-        items.append({'event_id': key, 'status': out['status'], 'queue_revision': out['queue_revision']})
+        savepoint = 'event_choice_' + str(len(items))
+        store.conn.execute('SAVEPOINT ' + savepoint)
+        try:
+            existing = row_for(store, key)
+            if existing is not None and _active(store, store.read(key)):
+                current_value = json.loads(existing['payload_json'])
+                current_status = current_value.get('status')
+                if ((choice['decision'] == 'keep' and current_status == 'approved') or
+                        (choice['decision'] == 'skip' and current_status == 'removed')):
+                    items.append({'event_id': key, 'status': current_status,
+                                  'queue_revision': existing['revision']})
+                    continue
+            doc, queue = _candidate(store, key)
+            data = {'event_id': key, 'expected_revision': doc['revision'],
+                    'expected_queue_revision': queue, 'autonomous': True}
+            out = mutate(store, data, 'select' if choice['decision'] == 'keep' else 'remove')
+            items.append({'event_id': key, 'status': out['status'],
+                          'queue_revision': out['queue_revision']})
+        except Conflict as error:
+            store.conn.execute('ROLLBACK TO ' + savepoint)
+            items.append({'event_id': key, 'status': 'failed',
+                          'error': str(error)[:300]})
+        finally:
+            store.conn.execute('RELEASE ' + savepoint)
     return {'items': items}
 
 
 def _selected_state(store, key):
-    """Resolve one selected snapshot for reading or transactional publication."""
+    """Load originals only for an explicit detail read."""
     _enabled(store)
     doc = store.read(key)
     row = row_for(store, key)
@@ -284,11 +317,7 @@ def _selected_state(store, key):
                          'metadata': meta,
                          **{k:meta.get(k) for k in ('created_at','source_system','session_id','message_id')}})
     evidence = ordered_sources(store.conn, evidence)
-    review = digest(encode(['selected-v1', key, doc['revision'], doc['body_sha256'], doc['title'],
-                            row['revision'], saved,
-                            [[x['binding_id'], x['source_id'], x['content_sha256'], x['metadata']]
-                             for x in evidence]]))[:32]
-    return doc, row, saved, evidence, review
+    return doc, row, saved, evidence
 
 
 def _parts(doc, saved, evidence):
@@ -311,15 +340,43 @@ def _parts(doc, saved, evidence):
 def read_selected(database, key, cursor=None):
     with Store(database, read_only=True) as store:
         store.conn.execute('BEGIN')
-        doc, row, saved, evidence, review = _selected_state(store, key)
-        page_scope = digest(encode(['selected-pages-v2', review]))[:24]
-        start, offset = (0, 0) if cursor is None else _position(cursor, page_scope, (int, int))
+        doc, row, saved, evidence = _selected_state(store, key)
+        page_scope = digest(encode(['selected-pages-v4', key]))[:24]
+        # Prose and original attribution define a detail view. Draft-only and
+        # queue changes leave that view stable so saving never forces a reread.
         parts = list(_parts(doc, saved, evidence))
-        if not 0 <= start < len(parts) or not 0 <= offset < max(1, len(parts[start]['text'])):
-            raise ValueError('Invalid detail cursor')
+        source_parts = (part for part in parts if part['part'] == 'evidence')
+        view_stamp = digest(encode([doc['title'], doc['body_sha256'], [
+            [source['binding_id'], source['content_sha256'], part['role'], part['time']]
+            for source, part in zip(evidence, source_parts)]]))[:32]
+        # Locate a specific part, not an array index. Saving a draft inserts
+        # fields before the originals and must not shift a later page.
+        def anchor(part):
+            if part['part'] == 'evidence':
+                source = evidence[part['number'] - 1]
+                return digest(encode(['source', source['binding_id'], source['content_sha256']]))[:32]
+            return digest(encode([part['part'], part['text']]))[:32]
+
+        start = offset = 0
+        restarted = False
+        if cursor is not None:
+            # Older cursors have no view version. Accept their shape and start
+            # from current text instead of joining an unverifiable old page.
+            types = (str, int) if len(_cursor_fields(cursor)) == 3 else (str, int, str)
+            fields = _position(cursor, page_scope, types)
+            target, offset = fields[:2]
+            if offset < 0:
+                raise ValueError('Invalid review cursor')
+            same_view = len(fields) == 3 and fields[2] == view_stamp
+            start = next((i for i, part in enumerate(parts) if anchor(part) == target), -1) if same_view else -1
+            if start < 0 or offset >= max(1, len(parts[start]['text'])):
+                start = offset = 0
+                restarted = True
         header = {'event_id': key, 'event_revision': doc['revision'], 'queue_revision': row['revision'],
                   'draft_stale': saved.get('draft_event_revision', doc['revision']) != doc['revision'],
                   'evidence_count': len(evidence)}
+        if restarted:
+            header['restarted'] = True
         page, total = [], 0
         i = start
         result = None
@@ -335,8 +392,7 @@ def read_selected(database, key, cursor=None):
                 more = next_i < len(parts)
                 part = {**parts[i], 'text': text[offset:end], **({'offset': offset} if offset else {})}
                 return {**header, 'parts': [*page, part], 'has_more': more,
-                        'next_cursor': _page_token(page_scope, next_i, next_offset) if more else None,
-                        **({} if more else {'review': review})}
+                        'next_cursor': _page_token(page_scope, anchor(parts[next_i]), next_offset, view_stamp) if more else None}
 
             candidate = payload(count)
             if len(json.dumps(candidate, ensure_ascii=False, indent=2)) > REVIEW_CHARS:

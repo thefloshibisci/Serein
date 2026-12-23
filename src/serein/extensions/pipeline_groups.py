@@ -90,6 +90,15 @@ async def advance(database, batch, data, runner):
                     or len(frozen.get('components',[]))!=1
                     or group_id(batch['id'],frozen['components'][0])!=entry['group_id']):
                 raise p.RoutingRecoveryError('Isolated frozen ownership changed')
+        if child['status'] == 'retry_wait':
+            # The parent owns the scheduling slot. Only wake this child when
+            # due, including after a crash between child and parent updates.
+            with Store(database) as store, store.transaction(immediate=True):
+                woke = store.conn.execute("UPDATE pipeline_batches SET status='pending',result_json=NULL "
+                    "WHERE id=? AND status='retry_wait' AND julianday(json_extract(result_json,'$.next_retry_at'))"
+                    "<=julianday(?)", (child['id'], now())).rowcount
+            if woke:
+                child.update(status='pending', result_json=None)
         if child['status'] == 'pending':
             try:
                 result = await p._advance_frozen(database, runner=runner, _isolated_batch=child)
@@ -98,6 +107,12 @@ async def advance(database, batch, data, runner):
         else:
             result = json.loads(child['result_json'] or '{}')
         results.append({'batch_id': child['id'], **result})
+        if result.get('status') == 'retry_wait':
+            waiting = {**result, 'batch_id': batch['id'], 'waiting_child': child['id']}
+            with Store(database) as store, store.transaction(immediate=True):
+                store.conn.execute("UPDATE pipeline_batches SET status='retry_wait',result_json=? "
+                                   "WHERE id=? AND status='pending'", (encode(waiting), batch['id']))
+            return waiting
         if result.get('status') == 'awaiting_agent':
             return result
         if child['status'] != 'done' and result.get('status') not in ('processed', 'current') and not result.get('group_local_failure'):
@@ -235,10 +250,10 @@ def retry_parent(database,parent_id):
         plan=recovery_plan(store,parent_id)
         if not plan or plan[0]['status']!='paused_failure':raise Conflict('Isolation retry state changed; refresh')
         parent,data,active,_=plan
-        if data.get('runtime_revision')!=p.runtime_revision():raise Conflict('Runtime changed; explicitly rebuild the retained groups')
+        if not p.runtime_compatible(data):raise Conflict('Runtime changed; explicitly rebuild the retained groups')
         for child in active:
             frozen=json.loads(child['input_json'])
-            if child['status'] not in ('pending','paused_failure','waiting_materials') or frozen.get('runtime_revision')!=p.runtime_revision():
+            if child['status'] not in ('pending','paused_failure','waiting_materials') or not p.runtime_compatible(frozen):
                 raise Conflict('Retained group requires explicit repair rather than retry')
         for child in active:
             jobs=store.conn.execute("SELECT id FROM pipeline_jobs WHERE batch_id=? AND (output_json IS NULL OR json_extract(output_json,'$._host_curator_omission') IS NOT NULL)",(child['id'],)).fetchall()

@@ -1001,6 +1001,7 @@ function sereinMemoryBridge() {
             method: "POST",
             body: {
               item_id: String(body.itemId || "").trim(),
+              ...(Object.prototype.hasOwnProperty.call(body, "expectedUpdatedAt") ? { expected_updated_at: body.expectedUpdatedAt } : {}),
               title: body.title,
               body: body.body,
               ...(Object.prototype.hasOwnProperty.call(body, "recallable") ? { recallable: body.recallable } : {}),

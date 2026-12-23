@@ -1453,91 +1453,64 @@ class FactEventStore:
         body: Any = None,
         importance: Any = None,
         recallable: Any = _UNSET,
+        expected_updated_at: Any = _UNSET,
     ) -> dict[str, Any]:
-        """Revise prose by superseding the item; update Event recallability as metadata."""
+        """Revise prose and optionally compare the caller's version under the write lock."""
+        if expected_updated_at is not _UNSET and (
+            not isinstance(expected_updated_at, str) or not expected_updated_at.strip()
+        ):
+            raise ValueError("expected_updated_at must be nonempty text")
+        with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT * FROM fact_events WHERE item_id=?", (item_id,)).fetchone()
+            if row is None:
+                raise ValueError("item not found")
+            if expected_updated_at is not _UNSET and (
+                row["status"] == "superseded" or row["updated_at"] != expected_updated_at
+            ):
+                return {"ok": False, "status": "conflict", "item_id": item_id,
+                        "updated_at": row["updated_at"],
+                        "message": "这条记录已在别处修改，本次未保存。当前输入已保留，请复制后重新打开最新版本。"}
+            if row["status"] not in {"active", "archived"}:
+                raise ValueError("only active or archived items may be revised")
+            return self._revise_locked(conn, row, title=title, body=body,
+                                       importance=importance, recallable=recallable)
 
-        current = self.read(item_id, include_sources=True)
-        if current is None:
-            raise ValueError("item not found")
-        if str(current["status"]) not in {"active", "archived"}:
-            raise ValueError("only active or archived items may be revised")
-
-        item_type = str(current["item_type"])
-        next_title = str(current["title"] if title is None else title).strip()
-        next_body = str(current["body"] if body is None else body).strip()
-        next_importance = current["importance"] if importance is None else importance
-        if item_type == "event":
-            next_importance = current["importance"]
-        prose_changed = (
-            next_title != str(current.get("title") or "")
-            or next_body != str(current.get("body") or "")
-        )
-        next_recallable = recallable
-        if recallable is _UNSET:
-            next_recallable = (
-                None if item_type == "event" and prose_changed else current.get("recallable")
-            )
-        candidate = _normalize_item(
-            {
-                "type": item_type,
-                "title": next_title,
-                "body": next_body,
-                "importance": next_importance,
-                "recallable": next_recallable,
-                "fact_type": current.get("fact_type", ""),
-                "atomic_question": current.get("atomic_question", ""),
-                "supersedes_item_id": str(current["item_id"]),
-                "source_refs": current["source_refs"],
-            }
-        )
-
-        if candidate["fingerprint"] == str(current["fingerprint"]):
-            now = _now()
-            with closing(self._connect()) as conn:
-                conn.execute(
-                    """
-                    UPDATE fact_events
-                    SET importance=?, recallable=?, updated_at=?
-                    WHERE item_id=?
-                    """,
-                    (
-                        candidate["importance"],
-                        candidate["recallable"],
-                        now,
-                        str(current["item_id"]),
-                    ),
-                )
-                conn.commit()
-            return {
-                "ok": True,
-                "status": "updated",
-                "item": self.read(str(current["item_id"]), include_sources=True),
-            }
-
-        result = self.write_many(
-            [
-                {
-                    "type": item_type,
-                    "title": next_title,
-                    "body": next_body,
-                    "importance": candidate["importance"],
-                    "recallable": candidate["recallable"],
-                    "fact_type": current.get("fact_type", ""),
-                    "atomic_question": current.get("atomic_question", ""),
-                    "supersedes_item_id": str(current["item_id"]),
-                    "source_refs": current["source_refs"],
-                }
-            ]
-        )
-        written = result["items"][0]
-        if written["status"] != "inserted":
-            raise ValueError(written.get("error") or "revision did not create a new item")
-        return {
-            "ok": True,
-            "status": "superseded",
-            "previous_item_id": str(current["item_id"]),
-            "item": self.read(str(written["item_id"]), include_sources=True),
-        }
+    def _revise_locked(self, conn, row, *, title, body, importance=None, recallable=_UNSET):
+        current = self._row_payload(conn, row, include_sources=True)
+        key = current["item_id"]
+        item_type = current["item_type"]
+        candidate = _normalize_item({
+            "type": item_type,
+            "title": current["title"] if title is None else title,
+            "body": current["body"] if body is None else body,
+            "importance": current["importance"] if item_type == "event" or importance is None else importance,
+            "recallable": current["recallable"] if recallable is _UNSET else recallable,
+            "fact_type": current.get("fact_type", ""),
+            "atomic_question": current.get("atomic_question", ""),
+            "supersedes_item_id": key,
+            "source_refs": current["source_refs"],
+        })
+        stamp = datetime.now(timezone.utc).isoformat()
+        if candidate["fingerprint"] == current["fingerprint"]:
+            # Normalization ignores case and trailing punctuation, but the
+            # spelling the author saved still belongs in the revision history.
+            fields = ("title", "body", "importance", "recallable")
+            if any(candidate[k] != current[k] for k in fields):
+                conn.execute("UPDATE fact_events SET title=?,body=?,importance=?,recallable=?,updated_at=? "
+                             "WHERE item_id=?", (*[candidate[k] for k in fields], stamp, key))
+            result = {"ok": True, "status": "updated"}
+        else:
+            written = self._write_one(conn, candidate, now=stamp)
+            if written["status"] != "inserted":
+                raise ValueError(written.get("error") or "revision did not create a new item")
+            result = {"ok": True, "status": "superseded", "previous_item_id": key}
+            # The settlement / multi-replacement paths insert their own edges.
+            conn.execute("INSERT INTO fact_event_replacement_edges(predecessor_id,successor_id,created_at) "
+                         "VALUES (?,?,?)", (key, written["item_id"], stamp))
+            key = written["item_id"]
+        updated = conn.execute("SELECT * FROM fact_events WHERE item_id=?", (key,)).fetchone()
+        return {**result, "item": self._row_payload(conn, updated, include_sources=True)}
 
     def review_event_recallable(
         self,

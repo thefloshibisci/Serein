@@ -44,13 +44,14 @@ def runtime_revision():
     return digest(encode({'contract':CONTRACT,'code':code,'rules':role_rules}))
 
 
-# Source revocation checks preserve the previous frozen request format.
+# Retry scheduling does not change frozen prompts or accepted output formats.
 PREVIOUS_UI_RUNTIME = 'c6b90fb9b53e2c17bb321a4aebcef5ba0b93c4f2e12068e0eed04b42cc35fcf6'
+PRE_RETRY_RUNTIME = '1d674c072c9e2e5434099f36add801db12f3dcbf7e4f4e9222a76a917cf667d8'
 
 
 def runtime_compatible(data):
     return data.get('contract') == CONTRACT and data.get('runtime_revision') in (
-        runtime_revision(), PREVIOUS_UI_RUNTIME)
+        runtime_revision(), PREVIOUS_UI_RUNTIME, PRE_RETRY_RUNTIME)
 
 
 class PausedBatch(ValueError):
@@ -114,7 +115,7 @@ def initialize(database):
         # of per-message raw_processing rows. Retire only unfinished frozen plans
         # that crossed one of those explicit boundaries.
         store.conn.execute("""UPDATE pipeline_batches SET status='superseded_import_boundary'
-            WHERE status IN ('pending','needs_repair','routing_only','routed','paused_failure') AND EXISTS (
+            WHERE status IN ('pending','needs_repair','routing_only','routed','paused_failure','retry_wait') AND EXISTS (
                 SELECT 1 FROM json_each(input_json,'$.routing_messages') m
                 JOIN pipeline_import_boundaries b
                   ON b.upload_id=json_extract(m.value,'$.metadata.import_upload_id') AND b.released=0)""")
@@ -214,6 +215,12 @@ def new_batch(database,include_recent,clock=None,*,retry_repair=False):
         if retry_repair:
             old=store.conn.execute("SELECT b.* FROM pipeline_batches b WHERE b.status='needs_repair' AND "+SCOPE_HEAD+" ORDER BY "+QUEUE_ORDER+" LIMIT 1").fetchone()
             if old:return dict(old)
+        due = store.conn.execute("SELECT b.* FROM pipeline_batches b WHERE b.status='retry_wait' AND b.id NOT LIKE 'route:%' "
+            "AND julianday(json_extract(b.result_json,'$.next_retry_at'))<=julianday(?) AND "+SCOPE_HEAD+" ORDER BY "+QUEUE_ORDER+" LIMIT 1",
+            (current.isoformat(),)).fetchone()
+        if due:
+            store.conn.execute("UPDATE pipeline_batches SET status='pending',result_json=NULL WHERE id=?",(due['id'],))
+            return {**dict(due), 'status': 'pending', 'result_json': None}
         if include_recent:
             resumed=store.conn.execute("SELECT b.* FROM pipeline_batches b WHERE b.status='routing_only' AND "+SCOPE_HEAD+" ORDER BY "+QUEUE_ORDER+" LIMIT 1").fetchone()
             if resumed:return dict(resumed)
@@ -1389,20 +1396,33 @@ def stage_failures(database,job_id):
 def fail_stage(database,batch,job_id,error,*,pause_reason=None):
     from ..work_tasks import failure_reason
     reason=pause_reason or failure_reason(error)
+    from ..model_runtime import UpstreamError
+    transient = isinstance(error, UpstreamError) and error.response.status_code in (408, 429, 500, 502, 503, 504)
     with Store(database) as store,store.transaction(immediate=True):
         store.conn.execute("INSERT INTO pipeline_job_failures VALUES (?,1,?) ON CONFLICT(job_id) DO UPDATE SET failures=failures+1,error=excluded.error",(job_id,reason))
         count=store.conn.execute('SELECT failures FROM pipeline_job_failures WHERE job_id=?',(job_id,)).fetchone()[0]
-        pause=pause_reason is not None or count>=3
+        pause=pause_reason is not None or (count>=3 and not transient)
         if pause:
             result={'status':'paused','batch_id':batch['id'],'scope':json.loads(batch['input_json'])['scope'],'job_id':job_id,'reason':reason,'failures':count}
             store.conn.execute("UPDATE pipeline_batches SET status='paused_failure',result_json=? WHERE id=?",(encode(result),batch['id']))
-        elif batch['id'].startswith('route:'):
-            retry_at=(datetime.now(timezone.utc)+timedelta(minutes=5*count)).isoformat()
+        elif transient or batch['id'].startswith('route:'):
+            current = datetime.now(timezone.utc)
+            retry = current + timedelta(minutes=min(60, 5 * count))
+            header = error.response.headers.get('Retry-After', '') if transient else ''
+            if header:
+                from email.utils import parsedate_to_datetime
+                try:
+                    after = (current + timedelta(seconds=int(header)) if header.isdigit()
+                             else parsedate_to_datetime(header).astimezone(timezone.utc))
+                    retry = max(retry, after)
+                except (ValueError, TypeError, OverflowError, OSError):
+                    pass  # Invalid server hints must not cancel local backoff.
+            retry_at = retry.isoformat()
             result={'status':'retry_wait','batch_id':batch['id'],'scope':json.loads(batch['input_json'])['scope'],
                     'job_id':job_id,'reason':reason,'failures':count,'next_retry_at':retry_at}
             store.conn.execute("UPDATE pipeline_batches SET status='retry_wait',result_json=? WHERE id=?",
                                (encode(result),batch['id']))
-    if pause:raise PausedBatch(reason) from error
+    if pause or transient:raise PausedBatch(reason) from error
 
 
 def retry_batch(database,batch_id):
@@ -2182,7 +2202,10 @@ async def _advance_frozen(database,*,include_recent=False,runner=None,retry_repa
         return settle(database,batch,data,routed,plans)
     except PausedBatch as error:
         with Store(database,read_only=True) as store:
-            reason=json.loads(store.conn.execute('SELECT result_json FROM pipeline_batches WHERE id=?',(batch['id'],)).fetchone()[0]).get('reason','模型重试耗尽')
+            row=store.conn.execute('SELECT status,result_json FROM pipeline_batches WHERE id=?',(batch['id'],)).fetchone()
+        if row and row['status']=='retry_wait':
+            return json.loads(row['result_json'] or '{}')
+        reason=json.loads(row['result_json'] or '{}').get('reason','模型重试耗尽') if row else str(error)
         return pending_materials.park(database,batch,reason,group_local_failure=isinstance(error.__cause__,StageOutputError))
     except AwaitAgent as wait:return wait.task
     except RoutingRecoveryError as error:return mark_needs_repair(database,batch,error)
@@ -2275,7 +2298,10 @@ async def _flush_routes_frozen(database):
         if batch['status']=='retry_wait' and current<datetime.fromisoformat(detail['next_retry_at']):continue
         try:await _publish_routes(database,batch,json.loads(batch['input_json']))
         except RoutingRecoveryError as error:mark_needs_repair(database,batch,error)
-        except PausedBatch as error:pending_materials.park(database,batch,error)
+        except PausedBatch as error:
+            with Store(database,read_only=True) as check:
+                state=check.conn.execute('SELECT status FROM pipeline_batches WHERE id=?',(batch['id'],)).fetchone()[0]
+            if state!='retry_wait': pending_materials.park(database,batch,error)
         except AwaitAgent:pass
         except Exception as error:
             with Store(database,read_only=True) as store:
@@ -2316,7 +2342,10 @@ async def _flush_routes_frozen(database):
             continue
         try:await _publish_routes(database,batch,data)
         except RoutingRecoveryError as error:mark_needs_repair(database,batch,error)
-        except PausedBatch as error:pending_materials.park(database,batch,error)
+        except PausedBatch as error:
+            with Store(database,read_only=True) as check:
+                state=check.conn.execute('SELECT status FROM pipeline_batches WHERE id=?',(batch['id'],)).fetchone()[0]
+            if state!='retry_wait': pending_materials.park(database,batch,error)
         except AwaitAgent:pass
         except Exception as error:
             with Store(database,read_only=True) as store:

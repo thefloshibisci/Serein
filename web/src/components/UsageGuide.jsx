@@ -120,7 +120,7 @@ export function UsageGuide({ onOpenSettingsTab, initialPage }) {
       <p><code>edit_scene</code> 修改已有 Scene：先用 <code>read_memory</code> 读取，传 <code>scene_id</code>、读回的 <code>expected_updated_at</code> 和要改的 title、content 或 cues。未传字段和已有证据保留。状态使用 <code>set_scene_status</code>，批注使用 <code>annotate</code>。日记用独立的 read_diary、write_diary、revise_diary、comment_diary、delete_diary；升级后刷新工具列表。</p>
       <p>需要审核时仍可用 <code>propose_memory</code>，在 draft 中填写 title、body_md、cues、date，接受候选后才正式保存。Event 由原话整理流程生成；叙事卷正文走 <code>narrative_volume</code>，开启“主模型读写叙事卷”后，由主模型读取材料、自己写正文、预览并保存，不额外调用 Writer 模型。</p>
       <h4>把 Event 写成自己的 Scene</h4>
-      <p>Event 生成后直接来到沉淀，你只需“选入”或“跳过”，也可以批量选择。选入后，主窗口用 <code>list_event_mailbox</code> 看候选列表、<code>read_event_mailbox</code> 读完整正文与原话，再调用现有 <code>promote_event_to_scene</code>，读到末页取得 review 核对码，再传入 <code>candidate_id、title、body、cues、review</code>，把 AI 重写正文和召回入口一起保存成 Scene。原话绑定自动保留，无需手动编辑或补绑定。关闭功能会停用写操作，已有选择保留。</p>
+      <p>Event 生成后直接来到沉淀，你只需“选入”或“跳过”，也可以批量选择。选入后，主窗口用 <code>list_event_mailbox</code> 看候选列表，需要时用 <code>read_event_mailbox</code> 查看正文与原话。也可以直接调用 <code>promote_event_to_scene</code>，传入 <code>candidate_id、title、body、cues</code>，把 AI 重写正文和召回入口一起保存成 Scene。原话绑定自动保留，无需手动编辑或补绑定。关闭功能会停用写操作，已有选择保留。</p>
       <h4>Arc 的修订提醒</h4>
       <p>修订箱每天凌晨四点后由程序检查已有 Arc 的关联材料是否比卷的发布时间更新，不用为修订箱选模型。旧版模型生成的待处理成卷候选会在下次扫描时退出队列，历史内容保留。要开启新主题，在叙事卷页输入主题手动找材料；这一步才使用<SettingsLink tab="configuration" onOpen={onOpenSettingsTab}>配置页</SettingsLink>里的“叙事卷找材料”模型。</p>
     </section>
@@ -229,7 +229,7 @@ export function UsageGuide({ onOpenSettingsTab, initialPage }) {
         <li><strong>切分（Curator）</strong>：上海时间凌晨三点后，判断 Track 材料中哪些经历构成 Event、哪些跳过或暂缓。图片先通过独立任务逐张转录；未选图片模型时用切分模型转录，仍需视觉能力。</li>
         <li><strong>Event Writer</strong>：每条拟写的 Event 分别调用写作模型，结合原话、必要前情和已有 Event 生成正文；跳过或暂缓的材料不写。<strong>建议给 Event Writer 选理解上下文和写作能力较强的模型</strong>，它要处理人物归属、因果、修订与细节取舍，不只是压缩摘要。</li>
       </ol>
-      <p>调用次数随批次、审阅范围、Event 和图片变化。Curator 与 Writer 各可补读一次。文字步骤的实际模型／校验失败跨执行累计三次后暂停该批，成功结果保留；其他聊天继续，同一聊天的后续材料等待恢复。检查原因后，在原话整理页点“重试此批次”，从失败步骤继续，不从头重跑。Agent 等待、日间只归线和调用前参数错误不适用这项预算。</p>
+      <p>调用次数随批次、审阅范围、Event 和图片变化。Curator 与 Writer 各可补读一次。HTTP 408、429、500、502、503、504 会保留当前任务，按累计失败次数每次增加五分钟等待，单次本地等待最多六十分钟，并遵守更长的 Retry-After。到期自动续跑，复用成功步骤，这类错误没有三次暂停上限。其他文字模型或校验失败仍累计三次后暂停，HTTP 400 首次暂停。成功结果保留。其他聊天继续，同一聊天的后续材料等待恢复。检查原因后，在原话整理页点“重试此批次”，从失败步骤继续，不从头重跑。Agent 等待、日间只归线和调用前参数错误不适用这项预算。</p>
       <p>图片下载或转录失败时，自动摘要继续整理文字，保留其他图片的有效转录。缺少可用转录的图片只记录张数。需要补转录时，可在“原话整理”展开“图片转录记录”，点“重试”重新开放调用机会。</p>
       <p>归线材料“待修复”与模型失败暂停不同：先重新校验，无法恢复时明确确认作废本批计划并重新归线；不会自动跳过。</p>
       <p>在<SettingsLink tab="summary" onOpen={onOpenSettingsTab}>自动摘要管理</SettingsLink>可调整默认三天的 Track 回看、Writer 首轮并发数及四个默认关闭的开关：跨线联合审阅、逐条材料取舍、普通交流轮次门槛、受保护 Event 后续追加。联合审阅核对同一聊天中由明确跨线消息连接的最多三条话题线；轮次门槛要求至少两轮完整交流；受保护追加原样保留旧正文，只添加新段。保存后用于新批次，不改已有记忆或已冻结任务。</p>
