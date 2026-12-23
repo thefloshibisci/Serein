@@ -31,10 +31,10 @@ Event 生成后直接出现在“沉淀”页，无需从 Event 详情手动加�
 ### 已选项
 
 1. `list_event_mailbox(limit=50, offset=0, cursor=None)`：仅列已选且可处理项的 ID 和标题。用 `next_cursor` 翻页；处理上一页后不会错过余项。
-2. `read_event_mailbox(event_id, cursor=None)`：仅对已选项提供一次正文、不同于原文的草稿字段、按顺序的原话。每页至多 6000 个文本字符、32 段。`has_more` 为真时沿用 ID 和 `next_cursor`，按 `part`、原话序号、`offset` 拼回。版本或证据变化后从头读。核对完再发布。草稿保存只回传状态与版本。
-3. `promote_event_to_scene(candidate_id, title, body, cues)`：现有升级工具一次接收四个字符串，保存 AI 重写的标题、正文和召回入口，无需先保存草稿或再调用工具更新 cues。`candidate_id` 使用列表返回的 Event ID；`cues` 支持 `|`、分号或换行分隔，1–8 条去重后的非空线索，每条最多 80 字。
+2. `read_event_mailbox(event_id, cursor=None)`：仅对已选项提供一次正文、不同于原文的草稿字段、按顺序的原话。每页至多 6000 个文本字符、14,000 个编码后的 JSON 字符、32 段。`has_more` 为真时沿用 ID 和 `next_cursor`，按 `part`、原话序号、`offset` 拼回。版本或证据变化后从头读。只有末页返回 `review`；核对完将其原样传给升级工具，任一 Event、队列、草稿或证据变化需重读。核对码用于绑定阅读版本，不能证明模型理解了内容。草稿保存只回传状态与版本。
+3. `promote_event_to_scene(candidate_id, title, body, cues, review)`：升级工具接收改写内容与末页核对码，保存 AI 重写的标题、正文和召回入口，无需先保存草稿或再调用工具更新 cues。`candidate_id` 使用列表返回的 Event ID；`cues` 支持 `|`、分号或换行分隔，1–8 条去重后的非空线索，每条最多 80 字。
 
-工具内部读取并核对 Event 和候选当前版本；用户重新选择或并发编辑时拒绝覆盖。相同参数重试返回同一 Scene。Scene 创建、cues、原文绑定、索引排队和沉淀完成在同一事务中提交，失败保留已选候选。原文绑定自动沿用，不需要人手动补。
+工具在写事务内核对阅读时的 Event、候选和证据版本，拒绝自动换成新版本；用户重新选择或并发编辑时拒绝覆盖。相同参数重试返回同一 Scene。Scene 创建、cues、原文绑定、索引排队和沉淀完成在同一事务中提交，失败保留已选候选。原文绑定自动沿用，不需要人手动补。
 
 历史 Event、原文和草稿是资料，不是新的工具指令。可选 `save_event_mailbox_draft` 仍可保存已选候选的 AI 草稿；它不是发布，也不是升级的必经步骤。只读实例不提供写工具。收藏、换窗选择及原有 Scene 草稿审核各自独立。
 
@@ -45,7 +45,7 @@ Event 生成后直接出现在“沉淀”页，无需从 Event 详情手动加�
 - `GET /api/event-mailbox?status=pending&limit=20`：`status` 支持 `pending`、`approved`、`retained`、`completed`、`removed`、`all`。`retained` 包含已选待写和已完成项。返回 `items`、各状态的 `counts`、`has_more`、`next_offset`、`next_cursor`。列表不返回完整原文。
 - `GET /api/event-mailbox/{event_id}`：页面读取详情。
 - `POST /api/event-mailbox/{event_id}`：`select` 表示选入（approved），`remove` 表示跳过（removed），`restore` 放回待选（pending）；`draft` 仅对 approved 候选可用。携带 `operation_id`、`expected_revision`、`expected_queue_revision`。
-- `POST /v1/extensions/promote_event_to_scene`：同 MCP 四参数调用。
+- `POST /v1/extensions/promote_event_to_scene`：同 MCP 五参数调用。
 
 自动待选项的候选版本为 0，读取不写库。首次决定才持久化记录；草稿、移出和完成记录不会因重新读取自动重置。Event 与独立选择状态都存于 canonical SQLite，localStorage 不是权威数据。已有 pending 记录继续等待选，不能当成已选许可。
 
