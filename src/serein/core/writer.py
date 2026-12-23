@@ -154,6 +154,11 @@ class Writer:
         from .event_mailbox import check_promotion, complete
         from ..compat.scenes import Scenes
         mailbox_row = check_promotion(self.store, request)
+        if 'selected_review' in request:
+            from .event_review import _selected_state
+            current_review = _selected_state(self.store, request['event_id'])[-1]
+            if request['selected_review'] != current_review:
+                raise Conflict('Selected Event changed; read all pages again before publishing')
         saved_cues = json.loads(mailbox_row["payload_json"]).get("draft", {}).get("cues", []) if mailbox_row else []
         cues = Scenes._cues(request["cues"]) if "cues" in request else (Scenes._cues(saved_cues) if saved_cues else [])
         event = self._current(request["event_id"], request["expected_revision"])

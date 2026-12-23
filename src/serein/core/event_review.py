@@ -5,8 +5,7 @@ import json
 
 from .event_mailbox import SCOPE, mutate, pending, require_autonomy, row_for
 from .feelings import access_status
-from .reader import Reader
-from .store import Conflict, Store, digest, encode, promoted_scene_id
+from .store import Conflict, Store, digest, encode, promoted_scene_id, ordered_sources
 from ..recall.dates import _source_time
 
 MAX_BATCH = 50
@@ -259,9 +258,41 @@ def decide_batch(store, request):
     return {'items': items}
 
 
+def _selected_state(store, key):
+    """Resolve one selected snapshot for reading or transactional publication."""
+    _enabled(store)
+    doc = store.read(key)
+    row = row_for(store, key)
+    saved = json.loads(row['payload_json']) if row else {}
+    if (not _active(store, doc) or saved.get('status') != 'approved'
+            or store.read(promoted_scene_id(key))):
+        raise Conflict('Only an available selected Event can be read')
+    evidence = []
+    for source in store.conn.execute('''
+        SELECT b.id AS binding_id,b.source_id,b.metadata_json AS binding_metadata,
+               s.content,s.content_sha256,s.metadata_json AS source_metadata
+        FROM evidence_bindings b JOIN sources s ON s.id=b.source_id
+        WHERE b.document_id=? AND b.active=1 ORDER BY b.rowid
+    ''', (key,)):
+        # Source metadata exists even when a new binding has no copied metadata.
+        # Match Reader ordering, treating empty binding fields as absent.
+        meta = json.loads(source['source_metadata'])
+        meta.update({k:v for k,v in json.loads(source['binding_metadata']).items()
+                     if v is not None and v != ''})
+        evidence.append({'binding_id': source['binding_id'], 'source_id': source['source_id'],
+                         'content': source['content'], 'content_sha256': source['content_sha256'],
+                         'metadata': meta,
+                         **{k:meta.get(k) for k in ('created_at','source_system','session_id','message_id')}})
+    evidence = ordered_sources(store.conn, evidence)
+    review = digest(encode(['selected-v1', key, doc['revision'], doc['body_sha256'], doc['title'],
+                            row['revision'], saved,
+                            [[x['binding_id'], x['source_id'], x['content_sha256'], x['metadata']]
+                             for x in evidence]]))[:32]
+    return doc, row, saved, evidence, review
+
+
 def _parts(doc, saved, evidence):
-    # Keep original evidence in chat order; remove duplicate *fields*, never
-    # collapse identical utterances by different speakers or at different times.
+    # Collapse duplicate fields, never identical utterances from different turns.
     yield {'part': 'title', 'text': doc['title']}
     yield {'part': 'body', 'text': doc['body_md']}
     draft = saved.get('draft') or {}
@@ -273,47 +304,63 @@ def _parts(doc, saved, evidence):
     for i, source in enumerate(evidence, 1):
         meta = source['metadata']
         yield {'part': 'evidence', 'number': i, 'role': str(meta.get('role') or 'unknown')[:32],
-               'time': str(meta.get('created_at') or '')[:48], 'text': source['content']}
+               'time': str(meta.get('created_at') or meta.get('timestamp') or meta.get('occurred_at') or '')[:48],
+               'text': source['content']}
 
 
 def read_selected(database, key, cursor=None):
-    with Reader(database) as reader:
-        store = reader.store
+    with Store(database, read_only=True) as store:
         store.conn.execute('BEGIN')
-        _enabled(store)
-        doc = store.read(key)
-        row = row_for(store, key)
-        saved = json.loads(row['payload_json']) if row else {}
-        if (not _active(store, doc) or saved.get('status') != 'approved'
-                or store.read(promoted_scene_id(key))):
-            raise Conflict('Only an available selected Event can be read')
-        data = reader.read(key, kind='event', with_related=False, with_evidence=True)
-        if not data['readable'] or data['id'] != key:
-            raise Conflict('Event unavailable')
-        evidence = data['evidence']
-        scope = digest(encode([key, doc['revision'], row['revision'],
-                               [[s['binding_id'], s['content_sha256'], s['metadata'].get('role'),
-                                 s['metadata'].get('created_at')] for s in evidence]]))[:24]
-        start, offset = (0, 0) if cursor is None else _position(cursor, scope, (int, int))
+        doc, row, saved, evidence, review = _selected_state(store, key)
+        page_scope = digest(encode(['selected-pages-v2', review]))[:24]
+        start, offset = (0, 0) if cursor is None else _position(cursor, page_scope, (int, int))
         parts = list(_parts(doc, saved, evidence))
         if not 0 <= start < len(parts) or not 0 <= offset < max(1, len(parts[start]['text'])):
             raise ValueError('Invalid detail cursor')
-        remaining = PAGE_CHARS
-        page = []
-        next_cursor = None
-        for i in range(start, len(parts)):
-            if remaining == 0 or len(page) >= 32:
-                next_cursor = _page_token(scope, i, 0)
-                break
+        header = {'event_id': key, 'event_revision': doc['revision'], 'queue_revision': row['revision'],
+                  'draft_stale': saved.get('draft_event_revision', doc['revision']) != doc['revision'],
+                  'evidence_count': len(evidence)}
+        page, total = [], 0
+        i = start
+        result = None
+        while i < len(parts) and len(page) < 32:
             text = parts[i]['text']
-            chunk = text[offset:offset + remaining]
-            page.append({**parts[i], 'text': chunk, **({'offset': offset} if offset else {})})
-            remaining -= len(chunk)
-            if offset + len(chunk) < len(text):
-                next_cursor = _page_token(scope, i, offset + len(chunk))
+            count = min(len(text) - offset, PAGE_CHARS - total)
+            if count == 0 and len(text) > offset:
                 break
+
+            def payload(take):
+                end = offset + take
+                next_i, next_offset = (i, end) if end < len(text) else (i + 1, 0)
+                more = next_i < len(parts)
+                part = {**parts[i], 'text': text[offset:end], **({'offset': offset} if offset else {})}
+                return {**header, 'parts': [*page, part], 'has_more': more,
+                        'next_cursor': _page_token(page_scope, next_i, next_offset) if more else None,
+                        **({} if more else {'review': review})}
+
+            candidate = payload(count)
+            if len(json.dumps(candidate, ensure_ascii=False, indent=2)) > REVIEW_CHARS:
+                lo, hi = 1, count - 1
+                candidate = None
+                while lo <= hi:
+                    take = (lo + hi) // 2
+                    attempted = payload(take)
+                    if len(json.dumps(attempted, ensure_ascii=False, indent=2)) <= REVIEW_CHARS:
+                        candidate, count = attempted, take
+                        lo = take + 1
+                    else:
+                        hi = take - 1
+                if candidate is None:
+                    break
+            result = candidate
+            consumed = len(result['parts'][-1]['text'])
+            page = result['parts']
+            total += consumed
+            offset += consumed
+            if offset < len(text):
+                break
+            i += 1
             offset = 0
-        return {'event_id': key, 'event_revision': doc['revision'], 'queue_revision': row['revision'],
-                'draft_stale': saved.get('draft_event_revision', doc['revision']) != doc['revision'],
-                'evidence_count': len(evidence), 'parts': page,
-                'has_more': next_cursor is not None, 'next_cursor': next_cursor}
+        if result is None:
+            raise ValueError('Selected Event metadata exceeds the response budget')
+        return result

@@ -117,6 +117,7 @@ def test_promotion_disabled_blocks_direct_and_cached_calls_and_keeps_receipts(wr
     save_settings(writable._settings.database, {'features':{'event_to_scene':True}})
     writable.write('choose-source','mailbox_select',{'event_id':event_id,'expected_revision':1,'expected_queue_revision':0})
     request={'candidate_id':event_id,'title':'Scene','body':'Edited body','cues':'cue'}
+    request['review']=tools_for(writable._settings)['read_event_mailbox'](event_id)['review']
     cached = tools_for(writable._settings)['promote_event_to_scene']
     scene_id = cached(**request)['id']
     save_settings(writable._settings.database, {'features':{'event_to_scene':False}})

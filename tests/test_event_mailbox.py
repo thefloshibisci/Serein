@@ -29,6 +29,13 @@ def request(event_id,q=0,**extra):
 def select(services,event_id):return services.write('select','mailbox_select',request(event_id))
 
 
+def reviewed_promote(tools, event_id, title, body, cues):
+    page=tools['read_event_mailbox'](event_id)
+    while page['has_more']:
+        page=tools['read_event_mailbox'](event_id, cursor=page['next_cursor'])
+    return tools['promote_event_to_scene'](event_id,title,body,cues,page['review'])
+
+
 def test_automatic_candidate_draft_remove_and_single_call_scene(setup):
     settings,services,event_id=setup
     tools=tools_for(settings)
@@ -40,27 +47,28 @@ def test_automatic_candidate_draft_remove_and_single_call_scene(setup):
         assert not store.conn.execute("SELECT 1 FROM personal_records WHERE scope='event_mailbox'").fetchone()
     select(services,event_id)
     assert tools['list_event_mailbox']()['items'][0]['candidate_id']==event_id
-    scene=tools['promote_event_to_scene'](event_id,'New title','Rewritten body','rain | tickets')
+    checked=tools['read_event_mailbox'](event_id)['review']
+    scene=tools['promote_event_to_scene'](event_id,'New title','Rewritten body','rain | tickets',checked)
     assert scene['queue_status']=='completed' and scene['queue_revision']==2
     document=services.read(scene['id'])
     assert document['document']['body_md']=='Rewritten body'
     assert document['document']['metadata']['scene_cues']==['rain','tickets']
     assert document['evidence'][0]['content']=='Original evidence'
-    assert tools['promote_event_to_scene'](event_id,'New title','Rewritten body','rain | tickets')['id']==scene['id']
+    assert tools['promote_event_to_scene'](event_id,'New title','Rewritten body','rain | tickets',checked)['id']==scene['id']
     assert EventMailbox(settings.database).list()['items']==[]
     save_settings(settings.database,{'features':{'event_to_scene':False}})
-    with pytest.raises(ValueError,match='disabled'):tools['promote_event_to_scene'](event_id,'New title','Rewritten body','rain | tickets')
+    with pytest.raises(ValueError,match='disabled'):reviewed_promote(tools, event_id,'New title','Rewritten body','rain | tickets')
 
 
 def test_undecided_candidate_can_be_removed_but_not_authored_or_promoted(setup):
     settings,services,event_id=setup
     with pytest.raises(Conflict):services.write('draft-auto','mailbox_draft',request(event_id,title='Draft',body_md='Draft body',cues=['cue']))
-    with pytest.raises(Conflict):tools_for(settings)['promote_event_to_scene'](event_id,'Scene','Body','cue')
+    with pytest.raises(Conflict):reviewed_promote(tools_for(settings), event_id,'Scene','Body','cue')
     with pytest.raises(Conflict):services.write('bypass','promote_event',request(event_id,title='Scene',body_md='Body'))
     services.write('remove-auto','mailbox_remove',request(event_id))
     services.write('edit-auto','save',{'document_id':event_id,'expected_revision':1,'kind':'event','title':'Changed','body_md':'Changed'})
     assert EventMailbox(settings.database).list()['items']==[]
-    with pytest.raises(Conflict):tools_for(settings)['promote_event_to_scene'](event_id,'Scene','Body','cue')
+    with pytest.raises(Conflict):reviewed_promote(tools_for(settings), event_id,'Scene','Body','cue')
 
 
 def test_automatic_scene_tool_has_four_arguments_and_is_opt_in(setup):
@@ -70,7 +78,7 @@ def test_automatic_scene_tool_has_four_arguments_and_is_opt_in(setup):
     async def check():
         tools={tool.name:tool for tool in await create_server(Application(settings)).list_tools()}
         for name in ('promote_event_to_scene',):
-            assert set(tools[name].inputSchema['properties'])=={'candidate_id','title','body','cues'}
+            assert set(tools[name].inputSchema['properties'])=={'candidate_id','title','body','cues','review'}
         assert 'list_event_mailbox' in tools
     asyncio.run(check())
     assert 'promote_event_to_scene' not in tools_for(Settings(settings.database,writable=False))
@@ -91,7 +99,7 @@ def test_decisions_counts_restore_and_ai_visibility(setup):
     restored=services.write('restore','mailbox_restore',request(event_id,1))
     assert restored['status']=='pending' and not restored['processable']
     assert tools_for(settings)['list_event_mailbox']()['items']==[]
-    with pytest.raises(Conflict):tools_for(settings)['promote_event_to_scene'](event_id,'Title','Body','cue')
+    with pytest.raises(Conflict):reviewed_promote(tools_for(settings), event_id,'Title','Body','cue')
     with pytest.raises(Conflict):services.write('stale-choice','mailbox_remove',request(event_id,1))
     removed=services.write('no','mailbox_remove',request(event_id,2))
     assert removed['status']=='removed'
@@ -106,11 +114,11 @@ def test_single_call_scene_failure_is_atomic_and_retryable(setup,monkeypatch):
     def fail(*args):raise RuntimeError('Queue failure')
     monkeypatch.setattr(mailbox_module,'complete',fail)
     select(services,event_id)
-    tool=tools_for(settings)['promote_event_to_scene']
+    tool=lambda *args: reviewed_promote(tools_for(settings), *args)
     with pytest.raises(RuntimeError,match='Queue failure'):tool(event_id,'Title','Body','cue')
     with Store(settings.database,read_only=True) as store:
         assert store.read(promoted_scene_id(event_id)) is None
-        assert not store.conn.execute("SELECT 1 FROM write_receipts WHERE operation_id LIKE 'memory-inbox-scene:%'").fetchone()
+        assert not store.conn.execute("SELECT 1 FROM write_receipts WHERE operation_id LIKE 'memory-inbox-scene-v2:%'").fetchone()
     assert EventMailbox(settings.database).read(event_id)['queue_revision']==1
     monkeypatch.setattr(mailbox_module,'complete',original)
     result=tool(event_id,'Title','Body','cue')
@@ -123,9 +131,10 @@ def test_single_call_scene_http_and_unstored_removal(setup):
     services.write('remove-unstored','mailbox_remove',request(event_id))
     assert EventMailbox(settings.database).list()['items']==[]
     with TestClient(create_app(settings,token='test',live=True),headers={'Authorization':'Bearer test'}) as client:
-        body={'candidate_id':event_id,'title':'Title','body':'Body','cues':'cue'}
+        body={'candidate_id':event_id,'title':'Title','body':'Body','cues':'cue','review':'0'*32}
         assert client.post('/v1/extensions/promote_event_to_scene',json=body).status_code==409
         services.write('restore-unstored','mailbox_select',request(event_id,1))
+        body['review']=tools_for(settings)['read_event_mailbox'](event_id)['review']
         result=client.post('/v1/extensions/promote_event_to_scene',json=body)
         assert result.status_code==200 and result.json()['scene_id']==promoted_scene_id(event_id)
 
@@ -251,7 +260,8 @@ def test_http_contract_and_mcp_read_annotations(setup):
         body={'operation_id':'http-select','action':'select','expected_revision':1,'expected_queue_revision':0}
         assert client.post('/api/event-mailbox/'+event_id,headers=headers,json=body).json()['queue_revision']==1
         assert client.post('/api/event-mailbox/'+event_id,headers=headers,json={**body,'operation_id':'http-stale'}).status_code==409
-        promotion={'candidate_id':event_id,'title':'Scene','body':'Body','cues':'one'}
+        promotion={'candidate_id':event_id,'title':'Scene','body':'Body','cues':'one',
+                   'review':tools_for(settings)['read_event_mailbox'](event_id)['review']}
         result=client.post('/v1/extensions/promote_event_to_scene',headers=headers,json=promotion)
         assert result.status_code==200 and result.json()['queue_status']=='completed'
         assert client.post('/v1/extensions/promote_event_to_scene',headers=headers,json={**promotion,'body':'Different body'}).status_code==409
@@ -431,7 +441,7 @@ def test_opt_in_titles_and_decision(setup, choice):
     if choice == 'keep':
         detail = tools['read_event_mailbox'](key)
         assert str(detail).count('Original body') == str(detail).count('Original evidence') == 1
-        assert tools['promote_event_to_scene'](key, 'Title', 'Rewritten', 'cue')['id']
+        assert reviewed_promote(tools, key, 'Title', 'Rewritten', 'cue')['id']
     else:
         assert services.read(key)['readable']
         with pytest.raises(Conflict):
@@ -464,7 +474,7 @@ def test_diary_view_is_distinct_from_review_and_respects_local_time_and_access(s
     services.write('chosen', 'mailbox_select', request(kept))
     services.write('removed', 'mailbox_remove', request(skipped))
     services.write('publish', 'mailbox_select', request(promoted))
-    tools['promote_event_to_scene'](promoted, 'Published', 'Rewritten', 'cue')
+    reviewed_promote(tools, promoted, 'Published', 'Rewritten', 'cue')
     first = browse(date=day, limit=1)
     assert first['has_more'] and first['next_cursor']
     last = browse(date=day, cursor=first['next_cursor'])
@@ -563,7 +573,7 @@ def test_compact_payload_limits_and_selected_original_pages(setup):
     with pytest.raises(Conflict):
         read(key)
     with pytest.raises(Conflict):
-        tools['promote_event_to_scene'](key, 'Test', 'Rewritten', 'cue')
+        reviewed_promote(tools, key, 'Test', 'Rewritten', 'cue')
 
 
 def test_replacement_schema_and_single_mcp_payload(setup):
@@ -707,7 +717,7 @@ def test_expiry_respects_manual_choices_access_and_feature_reset(setup):
     services.write('save', 'mailbox_draft', request(chosen, 1, title='Draft', body_md='Keep me'))
     services.write('skip', 'mailbox_remove', request(manual))
     services.write('pick', 'mailbox_select', request(completed))
-    tools['promote_event_to_scene'](completed, 'Promoted', 'Done', 'cue')
+    reviewed_promote(tools, completed, 'Promoted', 'Done', 'cue')
     for event, state in [(archived, 'archived'), (deleted, 'deleted')]:
         services.write('state-' + state, 'state', {'document_id': event, 'expected_revision': 1, 'lifecycle': state})
     save_settings(db, {'features': {'event_auto_skip': False}})
@@ -908,3 +918,100 @@ def test_split_continuation_rejects_changes_and_rechecks_access(setup, change):
                          metadata={'locked': change == 'lock', 'local_date': '2025-05-03'})
     with pytest.raises(Conflict):
         read([key], date=day, cursor=cursor)
+
+
+@pytest.mark.parametrize('change', ['body', 'draft', 'selection', 'evidence', 'source_role'])
+def test_audit_rejects_publication_from_stale_selected_snapshot(setup, change):
+    settings, services, key = setup
+    select(services, key)
+    tools = tools_for(settings)
+    checked = tools['read_event_mailbox'](key)['review']
+    if change == 'body':
+        services.write('changed-body', 'save', {'document_id':key, 'kind':'event', 'expected_revision':1,
+                                               'title':'Revised', 'body_md':'New version'})
+    elif change == 'draft':
+        services.write('changed-draft', 'mailbox_draft', request(key, 1, title='A different draft'))
+    elif change == 'selection':
+        services.write('take-back', 'mailbox_restore', request(key, 1))
+        services.write('choose-again', 'mailbox_select', request(key, 2))
+    else:
+        with Store(settings.database) as store:
+            if change == 'evidence':
+                sid=store.add_source('later', 'New evidence')
+                store.bind(key, sid)
+            else:
+                row=store.conn.execute('SELECT s.id,s.metadata_json FROM sources s JOIN evidence_bindings b ON s.id=b.source_id WHERE b.document_id=?',(key,)).fetchone()
+                meta=json.loads(row['metadata_json']);meta['role']='user'
+                store.conn.execute('UPDATE sources SET metadata_json=? WHERE id=?',(json.dumps(meta),row['id']))
+    with pytest.raises(Conflict, match='changed'):
+        tools['promote_event_to_scene'](key, 'Old reading', 'Old interpretation', 'cue', checked)
+    with Store(settings.database, read_only=True) as store:
+        assert store.read(promoted_scene_id(key)) is None
+        assert not store.conn.execute("SELECT 1 FROM write_receipts WHERE operation_id LIKE 'memory-inbox-scene-v2:%'").fetchone()
+    checked=tools['read_event_mailbox'](key)['review']
+    result=tools['promote_event_to_scene'](key, 'New reading', 'New interpretation', 'cue', checked)
+    assert result['id']==promoted_scene_id(key)
+    assert tools['promote_event_to_scene'](key, 'New reading', 'New interpretation', 'cue', checked)['id']==result['id']
+
+
+def test_audit_publication_rechecks_under_transaction(setup, monkeypatch):
+    settings, services, key=setup
+    select(services,key)
+    tools=tools_for(settings)
+    checked=tools['read_event_mailbox'](key)['review']
+    write=type(services).write
+    def intervening(self, operation_id, action, data, **kwargs):
+        if action=='promote_event':
+            with Store(settings.database) as store:
+                store.bind(key,store.add_source('arrived','Evidence added after the read check'))
+        return write(self, operation_id, action, data, **kwargs)
+    monkeypatch.setattr(type(services),'write',intervening)
+    with pytest.raises(Conflict, match='changed'):
+        tools['promote_event_to_scene'](key,'Scene','Interpreted old evidence','cue',checked)
+    with Store(settings.database,read_only=True) as store:
+        assert store.read(promoted_scene_id(key)) is None
+        assert EventMailbox(settings.database).read(key)['status']=='approved'
+
+
+def test_audit_selected_pages_preserve_attribution_and_encoded_budget(setup):
+    settings,services,key=setup
+    select(services,key)
+    text='\x00\n"\\🍊'*2900
+    with Store(settings.database) as store:
+        later=store.add_source('late',text,metadata={'role':'user','created_at':'2026-01-02T00:00:00Z'})
+        store.bind(key,later)
+        early=store.add_source('early','before',metadata={'role':'user','created_at':'2026-01-01T00:00:00Z'})
+        store.bind(key,early,metadata={'role':'assistant','created_at':''})
+    tools=tools_for(settings)
+    page=tools['read_event_mailbox'](key)
+    reconstructed='';parts=[];pages=0
+    while True:
+        pages+=1
+        assert len(json.dumps(page,ensure_ascii=False,indent=2))<=14000
+        assert sum(len(p['text']) for p in page['parts'])<=6000
+        parts.extend(page['parts'])
+        if page['has_more']:
+            assert 'review' not in page and page['parts']
+            page=tools['read_event_mailbox'](key,cursor=page['next_cursor'])
+        else:
+            assert len(page['review'])==32
+            break
+    assert pages>2
+    tagged=[p for p in parts if p['part']=='evidence' and p['role']=='user']
+    assert ''.join(p['text'] for p in tagged)==text
+    assert all(p['time']=='2026-01-02T00:00:00Z' for p in tagged)
+    first=[p for p in parts if p['part']=='evidence'][0]
+    assert first['text']=='before' and first['role']=='assistant' and first['time']=='2026-01-01T00:00:00Z'
+
+
+def test_audit_initial_pages_cannot_be_passed_as_read_confirmation(setup):
+    settings,services,key=setup
+    select(services,key)
+    with Store(settings.database) as store:
+        store.bind(key,store.add_source('long','x'*14000))
+    tools=tools_for(settings);page=tools['read_event_mailbox'](key)
+    assert page['has_more'] and 'review' not in page
+    with pytest.raises(ValueError):
+        tools['promote_event_to_scene'](key,'Scene','Body','cue',page['next_cursor'])
+    with pytest.raises(TypeError):
+        tools['promote_event_to_scene'](key,'Scene','Body','cue')
