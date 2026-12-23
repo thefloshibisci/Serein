@@ -51,6 +51,18 @@ def restart_clock(store, key, revision):
         _save(store, clocks)
 
 
+def transfer_clock(store, predecessor_id, successor_id, revision):
+    clocks = _load(store)
+    if predecessor_id not in clocks:
+        return
+    value = clocks.pop(predecessor_id)
+    if isinstance(value, list) and len(value) >= 2 and value[0] == revision:
+        # A never-selected Event still has queue revision zero. Drop the cached
+        # document revision so the next sweep checks access at the new ID.
+        clocks[successor_id] = [revision + 1 if revision else 0, value[1]]
+    _save(store, clocks)
+
+
 def _candidates(store):
     # Only project keys + queue state. Re-check current access before removal.
     db = store.conn

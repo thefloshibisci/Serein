@@ -16,14 +16,14 @@ from ..recall.germany.gateway import GatewayService
 _PAYMENT = re.compile(r'\[用户发起(?:红包|转账)\]\s*[¥￥]\s*\d+(?:\.\d{1,2})?[^\n]*\[互动单号[:：][^\]\n]+\]')
 _MAIL = re.compile(r'📭\s*信箱里多了新的信，有消息在等待你。\s*[^\n]+?\s*——\s*《[^\n]+》\s*')
 _REACTION = re.compile(r'[\u4e00-\u9fffA-Za-z]{1,10}(?:可还行|可还好|真有你的|也是绝了)[啊呀哦啦呢]*[！!。～~]*')
-_FOLLOWUP = re.compile(r'(?:那|所以|还有|然后|对了)?(?:这个|那个|那次|这次|它|那后来|后来)(?:呢|怎么样了?|是哪一个|是什么|怎么说|叫什么|怎么办|还记得吗)[吗呀啊呢嘛？?！!。～~]*')
+_FOLLOWUP = re.compile(r'(?:那|所以|还有|然后|对了)?(?:这个|那个|那次|这次|它|我|你|那后来|后来)(?:呢|怎么样了?|是哪一个|是什么|怎么说|叫什么|怎么办|还记得吗|有多大|是什么颜色的?|是什么样的?)[吗呀啊呢嘛？?！!。～~]*')
 
 
 def _skip_envelope(text):
     if len(text)>2000:return ''
     if _PAYMENT.fullmatch(text) or _MAIL.fullmatch(text):
         return 'host_envelope'
-    if _REACTION.fullmatch(text) and not re.search('记得|想起|上次|以前|之前',text):
+    if _REACTION.fullmatch(text) and not re.search('记得|想起|上次|以前|之前|那次|我们的|咱们的',text):
         return 'present_reaction'
     return ''
 

@@ -26,7 +26,7 @@ def item_for(store, event_id, *, detail=False):
     result={'candidate_id':event_id,'event_id':event_id,'queue_revision':row['revision'] if row else 0,
         'status':status,'title':event['title'] if event['lifecycle']!='deleted' else 'Deleted Event','event_revision':event['revision'],
         'lifecycle':event['lifecycle'],'processable':status=='approved' and event['lifecycle']=='active' and scene is None,
-        'scene_id':scene['id'] if scene else None,'created_at':event['created_at'],
+        'scene_id':scene['id'] if scene else value.get('scene_id'),'created_at':event['created_at'],
         'updated_at':row['updated_at'] if row else event['updated_at'],
         'draft_event_revision':value.get('draft_event_revision',event['revision']),
         'draft_stale':value.get('draft_event_revision',event['revision'])!=event['revision']}
@@ -50,6 +50,28 @@ def save_row(store,event_id,value,revision):
         'ON CONFLICT(scope,key) DO UPDATE SET payload_json=excluded.payload_json,revision=excluded.revision,'
         'deleted=excluded.deleted,updated_at=excluded.updated_at',
         (SCOPE,event_id,event_id,encode(value),revision+1,int(value['status']=='removed'),stamp,stamp))
+
+
+def follow_correction(store, previous, key):
+    """Move the queue entry, not the historical Event, with a manual edit."""
+    before = previous['item_id']
+    row = row_for(store, before)
+    from .event_expiry import transfer_clock
+    transfer_clock(store, before, key, row['revision'] if row else 0)
+    if not row:
+        return
+    value = json.loads(row['payload_json'])
+    event = store.read(key)
+    draft = value.get('draft')
+    if draft:
+        # The initial prefill mirrors the Event; preserve authored edits and cues.
+        for field, column in [('title', 'title'), ('body_md', 'body')]:
+            if draft.get(field) == previous[column]:
+                draft[field] = event[field]
+        value['draft_event_revision'] = event['revision']
+    store.conn.execute('UPDATE personal_records SET key=?,document_id=?,revision=revision+1,'
+                       'payload_json=?,updated_at=? WHERE scope=? AND key=?',
+                       (key, key, encode(value), now(), SCOPE, before))
 
 
 def current(store,request,*,active=True):

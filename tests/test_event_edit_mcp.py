@@ -14,6 +14,9 @@ from serein.compat.events import Events
 from serein.compat.scenes import initialize_scene_ids
 from serein.config import Settings
 from serein.core.store import Store
+from serein.deployment import save_settings
+from serein.core.event_mailbox import EventMailbox
+from serein.extensions.optional import tools_for
 from serein.recall.index import build_index
 
 
@@ -169,3 +172,71 @@ def test_read_only_surface_does_not_expose_event_edit(runtime):
     settings, _, _ = runtime
     server = create_server(Application(replace(settings, writable=False)))
     assert 'edit_event' not in {t.name for t in asyncio.run(server.list_tools())}
+
+
+@pytest.mark.parametrize('flag', [True, False, None])
+@pytest.mark.parametrize('choice', ['approved', 'removed', 'completed'])
+def test_correction_preserves_one_choice_and_manual_surface(runtime, flag, choice):
+    settings, events, old = runtime
+    save_settings(settings.database, {'features': {'event_to_scene': True}})
+    services = Application(settings).services
+    box = EventMailbox(settings.database)
+    tools = tools_for(settings)
+    key = old['item_id']
+    events.revise(key, recallable=flag)
+    def write(action, **fields):
+        status = box.read(key)
+        services.write(action, action, {'event_id': key, 'expected_revision': status['event_revision'],
+            'expected_queue_revision': status['queue_revision'], **fields})
+    if choice == 'removed':
+        write('mailbox_remove')
+    else:
+        write('mailbox_select')
+        write('mailbox_draft', title='My own title', body_md='My own words', cues=['rain'])
+    if choice == 'completed':
+        scene = tools['promote_event_to_scene'](key, 'Published', 'A scene', 'rain')
+    # Web revision: same normalized fingerprint, literal punctuation still saved.
+    punct = events.revise(key, title=old['title'] + '！')['item']
+    assert punct['item_id'] == key and punct['title'].endswith('！') and punct['recallable'] is flag
+    # MCP prose correction then another web correction, both changing IDs.
+    intermediate = events.edit(key, punct['updated_at'], content='We met on Wednesday.')['event_id']
+    current = events.revise(intermediate, title='New wording')['item']
+    new = current['item_id']
+    assert len({key, intermediate, new}) == 3 and current['recallable'] is flag
+    assert events.read(key)['status'] == events.read(intermediate)['status'] == 'superseded'
+    listing = box.list(status='all')
+    assert listing['counts'][choice] == 1 and listing['counts']['pending'] == 0
+    assert [x['event_id'] for x in listing['items']] == [new]
+    detail = box.read(new)
+    if choice != 'removed':
+        assert detail['draft'] == {'title': 'My own title', 'body_md': 'My own words', 'cues': ['rain']}
+    if choice == 'completed':
+        assert detail['scene_id'] == scene['id'] and not detail['processable']
+    elif choice == 'approved':
+        assert tools['promote_event_to_scene'](new, 'Scene', 'A scene', 'rain')['candidate_id'] == new
+    with Store(settings.database, read_only=True) as store:
+        assert store.conn.execute('SELECT count(*) FROM fact_event_replacement_edges').fetchone()[0] == 2
+
+
+@pytest.mark.parametrize('restored', [False, True])
+def test_edit_does_not_move_the_72_hour_boundary(runtime, restored):
+    from datetime import datetime, timedelta, timezone
+    from serein.core import event_expiry as expiry
+    settings, events, old = runtime
+    save_settings(settings.database, {'features': {'event_to_scene': True, 'event_auto_skip': True}})
+    box = EventMailbox(settings.database)
+    key = old['item_id']
+    if restored:
+        service = Application(settings).services
+        for n, action in enumerate(['mailbox_select', 'mailbox_restore']):
+            service.write(action, action, {'event_id': key, 'expected_revision': 1, 'expected_queue_revision': n})
+        start = datetime.fromisoformat(box.read(key)['updated_at'])
+    else:
+        start = datetime(2035, 1, 1, tzinfo=timezone.utc)
+    assert expiry.sweep(settings, at=start) == 0
+    events.revise(key, title='Appointment！')
+    new = events.revise(key, title='Edited appointment')['item']['item_id']
+    assert expiry.sweep(settings, at=start + timedelta(hours=71, minutes=59)) == 0
+    assert expiry.sweep(settings, at=start + timedelta(hours=72)) == 1
+    assert box.read(new)['skip_reason'] == 'pending_72h'
+    assert box.list(status='all')['counts']['removed'] == 1

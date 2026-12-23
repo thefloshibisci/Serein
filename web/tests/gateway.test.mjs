@@ -50,9 +50,15 @@ test('gateway separates web auth from API auth, saves settings and streams respo
       if(req.url==='/diaries/999999'){res.statusCode=404;res.end('{"message":"Synthetic diary missing"}');return;}
       res.end('{"status":"deleted","recoverable":true}');return;
     }
-    if(['/api/fact-events/status','/api/fact-events/delete','/api/buckets/delete','/v1/tools/call','/v1/pipeline/rebuild','/v1/pipeline/retry-image','/v1/pipeline/retry-batch','/v1/pipeline/recovery-preview','/v1/pipeline/skip-batch','/v1/pipeline/rebatch','/v1/pipeline/resume-pending','/v1/pipeline/resolve-pending'].includes(req.url)){
+    if(['/api/fact-events/revise','/api/fact-events/status','/api/fact-events/delete','/api/buckets/delete','/v1/tools/call','/v1/pipeline/rebuild','/v1/pipeline/retry-image','/v1/pipeline/retry-batch','/v1/pipeline/recovery-preview','/v1/pipeline/skip-batch','/v1/pipeline/rebatch','/v1/pipeline/resume-pending','/v1/pipeline/resolve-pending'].includes(req.url)){
       let raw='';req.on('data',chunk=>raw+=chunk);req.on('end',()=>{
         const body=JSON.parse(raw);requests.push({path:req.url,body});
+        if(req.url==='/api/fact-events/revise'){
+          const conflict=body.expected_updated_at==='stale-version';
+          res.writeHead(conflict?409:200,{'Content-Type':'application/json'});
+          res.end(JSON.stringify(conflict?{ok:false,status:'conflict',message:'Synthetic conflict'}
+            :{item:{item_id:body.item_id,item_type:'event',title:body.title,body:body.body}}));return;
+        }
         const payload=req.url==='/api/fact-events/status'
           ? {item:{item_id:body.item_id,item_type:'event',status:body.status}}
           : req.url==='/api/fact-events/delete' ? {deleted:1,item_type:'event',item_ids:[body.item_id]}
@@ -172,6 +178,14 @@ test('gateway separates web auth from API auth, saves settings and streams respo
     assert.equal((await fetch(base+'/__serein/live/diaries/42',{method:'DELETE',headers:auth})).status,403);
     assert.equal((await fetch(base+'/__serein/live/diaries/42',{method:'DELETE',headers:{...postHeaders,Origin:'https://foreign.invalid'}})).status,403);
     const browserRequest=(path,options)=>fetch(base+path,{...options,headers:{...auth,Origin:base,...options.headers}});
+    for(const version of ['synthetic-version','stale-version']){
+      const response=await browserRequest('/__serein/memory/revise-fact-event',{
+        method:'POST',headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({itemId:'event_synthetic',expectedUpdatedAt:version,title:'Saved title',body:'Saved body'})});
+      assert.equal(response.status,version==='stale-version'?409:200);
+      assert.deepEqual(requests.at(-1).body,{item_id:'event_synthetic',expected_updated_at:version,title:'Saved title',body:'Saved body'});
+      if(version==='stale-version')assert.equal((await response.json()).status,'conflict');
+    }
     for(const action of ['archive','restore','delete']){
       const result=await runEventBatch(['event_synthetic'],action,{request:browserRequest});
       assert.equal(result.failures.length,0);

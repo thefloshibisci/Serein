@@ -67,7 +67,11 @@ def routes(settings, services, auth):
 
     @router.post('/api/fact-events/revise')
     def revise(body: dict):
-        return written(events.revise(body.get('item_id',''),**{k:v for k,v in body.items() if k in ('title','body','importance','recallable')}))
+        result = events.revise(body.get('item_id',''), **{k:v for k,v in body.items()
+            if k in ('title','body','importance','recallable','expected_updated_at')})
+        if result.get('status') == 'conflict':
+            return JSONResponse(status_code=409, content=result)
+        return written(result)
 
     @router.post('/api/fact-events/status')
     def status(body: dict):

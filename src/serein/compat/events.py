@@ -11,8 +11,8 @@ from contextlib import closing
 from contextvars import ContextVar
 from pathlib import Path
 
-from ..core.store import Store, digest, encode, now
-from .germany.fact_events import FactEventStore, FactEventSettlementBlockedError, _normalized_search_text, _normalize_item
+from ..core.store import Store, digest, encode
+from .germany.fact_events import FactEventStore, FactEventSettlementBlockedError, _normalized_search_text
 
 
 _settling = ContextVar('event_settlement', default=False)
@@ -85,6 +85,7 @@ class Events(FactEventStore):
                                timeout=10, factory=EventConnection)
         conn.row_factory = sqlite3.Row
         conn.create_function('normalized_search_text', 1, _normalized_search_text, deterministic=True)
+        conn.correction = None
         conn.execute('PRAGMA foreign_keys=ON')
         conn.project = self._initialized
         return conn
@@ -115,24 +116,22 @@ class Events(FactEventStore):
             document = store.read(key)
             if document and document['metadata'].get('source_record_immutable'):
                 raise ValueError('Immutable source record')
-            current = self._row_payload(conn, row, include_sources=True)
-            candidate = _normalize_item({'type': 'event',
-                'title': current['title'] if title is None else title,
-                'body': current['body'] if content is None else content,
-                'importance': current['importance'], 'recallable': current['recallable'],
-                'fact_type': current.get('fact_type', ''),
-                'atomic_question': current.get('atomic_question', ''),
-                'supersedes_item_id': key, 'source_refs': current['source_refs']})
-            if candidate['fingerprint'] == current['fingerprint']:
-                return {'status': 'unchanged', 'event_id': key,
-                        'updated_at': current['updated_at']}
-            written = self._write_one(conn, candidate, now=now())
-            if written['status'] != 'inserted':
-                raise ValueError(written.get('error') or 'Revision did not create a new Event')
-            updated = conn.execute('SELECT item_id,updated_at FROM fact_events WHERE item_id=?',
-                                   (written['item_id'],)).fetchone()
-            return {'status': 'superseded', 'previous_event_id': key,
-                    'event_id': updated['item_id'], 'updated_at': updated['updated_at']}
+            before_title, before_body = row['title'], row['body']
+            result = self._revise_locked(conn, row, title=title, body=content)
+            updated = result['item']
+            status = result['status'] if (updated['title'], updated['body']) != (before_title, before_body) else 'unchanged'
+            return {'status': status, 'event_id': updated['item_id'], 'updated_at': updated['updated_at'],
+                    **({'previous_event_id': key} if result['status'] == 'superseded' else {})}
+
+    def _revise_locked(self, conn, row, **changes):
+        before = (row['title'], row['body'])
+        result = super()._revise_locked(conn, row, **changes)
+        current = result['item']
+        if row['item_type'] == 'event' and (current['title'], current['body']) != before:
+            # Only this explicit prose-correction path follows the old mailbox
+            # choice. Pipeline settlements and multi-predecessor merges do not.
+            conn.correction = (row, current['item_id'])
+        return result
 
     def settle(self, operation_id, raw_items, *, before_commit=None):
         check_marker = _settlement_check.set(before_commit)
@@ -258,6 +257,10 @@ def project_events(conn):
             store.record_deletion(key, row['updated_at'], meta)
         if changed:
             conn.execute('INSERT INTO index_outbox(document_id) VALUES (?)', (key,))
+    if getattr(conn, 'correction', None):
+        from ..core.event_mailbox import follow_correction
+        follow_correction(store, *conn.correction)
+        conn.correction = None
     conn.execute('DELETE FROM event_projection_pending')
 
 

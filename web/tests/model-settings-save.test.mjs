@@ -175,6 +175,8 @@ test('configuration autosaves only the edited value, retaining drafts on failure
     await type('向量请求并发数','5');await blur('向量请求并发数');
     assert.equal(saves.length,1);
     await blur('冷却轮数');
+    assert.equal(document.querySelector('.configuration-save-toast'),null);
+    assert.match(document.querySelector('.configuration-save-status').textContent,/未保存/);
     assert.deepEqual(saves.at(-1),{expected_version:4,recall:{cooldown_rounds:9}});
     assert.equal(state.recall.cooldown_rounds,9);
     assert.equal(field('向量请求并发数').value,'5');
@@ -278,4 +280,23 @@ test('per-model effort conversion saves through the model form and retains the r
     assert.equal(field(label).value,'off');
   },{upstreams:[{id:'u',name:'Synthetic',base_url:'https://synthetic.invalid/v1',protocol:'anthropic',
     models:[{id:'a',upstream_model:'opaque-a'},{id:'b',upstream_model:'opaque-b'}]}]});
+});
+
+
+test('successful save is a transient toast and leaves failed status visible',async()=>{
+  await withModelSettings(async({app,state,saves,field,type,rejectNextSave})=>{
+    await app.act(async()=>{app.setPage('configuration');});
+    await type('冷却轮数','9');
+    await app.act(async()=>{field('冷却轮数').dispatchEvent(new window.FocusEvent('focusout',{bubbles:true}));});
+    assert.equal(document.querySelector('.configuration-save-status'),null);
+    assert.equal(document.querySelector('.configuration-save-toast')?.textContent,'已保存');
+    await app.act(async()=>{await new Promise(resolve=>setTimeout(resolve,1900));});
+    assert.equal(document.querySelector('.configuration-save-toast'),null);
+    assert.equal(document.querySelector('.configuration-save-status'),null);
+    rejectNextSave();await type('冷却轮数','10');
+    await app.act(async()=>{field('冷却轮数').dispatchEvent(new window.FocusEvent('focusout',{bubbles:true}));});
+    assert.match(document.querySelector('.configuration-save-status').textContent,/未保存/);
+    assert.equal(document.querySelector('.configuration-save-toast'),null);
+    assert.equal(saves.length,2);
+  });
 });

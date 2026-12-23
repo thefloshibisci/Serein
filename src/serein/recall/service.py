@@ -83,6 +83,11 @@ class Recall:
             if domains is not None:
                 self.policy=replace(self.policy,domains={**self.policy.domains,**domains})
             decision = route_query(self.policy.routing_file, options["query_embedding"],data=published)
+            # A route is an optimization hint, not a veto. Direct requests to
+            # remember a past event must still enter ordinary retrieval.
+            if decision.get("action") == "skip" and any(marker in text for marker in
+                    ("还记得", "记不记得", "是否记得", "那次", "上次", "当时为什么", "还记不记得", "原话", "帮我回忆", "回忆一下", "翻一下记录")):
+                decision = {**decision, "action": "recall", "reason": "explicit_recall_request"}
             from ..deployment import identity
             names = identity(self.settings.database)
             gate = load_gate(self.policy.germany_policy_file, names['user_name'], names['ai_name'])

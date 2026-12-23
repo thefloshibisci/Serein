@@ -1,3 +1,4 @@
+import { createPortal } from "react-dom";
 import { Copy } from "@phosphor-icons/react";
 import { useEffect, useRef, useState } from "react";
 import { instanceSettings } from "../storage/instanceStore.js";
@@ -147,6 +148,14 @@ export function ModelSettings({page,onOpenEventGuide,onOpenPipeline,onOpenCatalo
   const [savingCount,setSavingCount]=useState(0);
   const [autoStatus,setAutoStatus]=useState("");
   const [saveErrors,setSaveErrors]=useState({});
+  const saveError=Object.values(saveErrors).at(-1);
+  const showSaved=autoStatus==="已保存" && !saveError && !savingCount && page==="configuration";
+  useEffect(()=>{
+    if(autoStatus!=="已保存" || savingCount)return;
+    if(!showSaved){setAutoStatus("");return;}
+    const timer=window.setTimeout(()=>setAutoStatus(""),1800);
+    return ()=>window.clearTimeout(timer);
+  },[autoStatus,savingCount,showSaved]);
   const [dreamDraft,setDreamDraft]=useState({});
   const saveQueue=useRef({tail:Promise.resolve(),version:0});
   const savedModelIds=useRef(new Set());
@@ -202,7 +211,7 @@ export function ModelSettings({page,onOpenEventGuide,onOpenPipeline,onOpenCatalo
         onSaved?.();
         setSaveErrors(current=>{const next={...current};delete next[key];return next;});
         setAutoStatus("已保存");
-      } catch(error){setSaveErrors(current=>({...current,[key]:error.message}));}
+      } catch(error){setAutoStatus("");setSaveErrors(current=>({...current,[key]:error.message}));}
       finally{setSavingCount(count=>count-1);}
     });
   }
@@ -351,7 +360,10 @@ export function ModelSettings({page,onOpenEventGuide,onOpenPipeline,onOpenCatalo
         }}>
       <div className="settings-group__heading"><h3>基础配置</h3><p>先选择检索模型并准备索引，再开启聊天记忆。</p></div>
       <p className="model-connection-help">这页设置改完后自动保存，数字和文字在离开输入框时保存。上下文裁剪需单独确认。</p>
-      <p className="configuration-save-status" role="status">{savingCount>0?"保存中…":Object.keys(saveErrors).length?`有设置未保存：${Object.values(saveErrors).at(-1)}`:autoStatus}</p>
+      {saveError ? <p className="configuration-save-status" role="alert">有设置未保存：{saveError}</p>
+        : savingCount>0 ? <span className="sr-only" role="status">保存中…</span>
+        : autoStatus && autoStatus!=="已保存" ? <p className="configuration-save-status" role="status">{autoStatus}</p> : null}
+      {showSaved && createPortal(<div className="configuration-save-toast" role="status">已保存</div>,document.body)}
       <div className="model-assignments">{['embedding','reranker'].map(key=><div className="settings-field model-assignment" key={key}>
         <span><label htmlFor={`task-model-${key}`}>{tasks[key]}</label> · <a className="settings-link model-assignment__link" href={taskLinks[key].href} target="_blank" rel="noreferrer">{taskLinks[key].label}</a></span>
         <select id={`task-model-${key}`} aria-label={tasks[key]} value={config.assignments[key] || ''} onChange={event=>chooseModel(key,event.target.value)}>

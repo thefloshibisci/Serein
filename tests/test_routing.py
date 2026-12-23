@@ -85,7 +85,7 @@ def test_published_skip_stops_before_candidate_retrieval(routed_recall, monkeypa
         pytest.fail('A final skip must stop before opening candidate retrieval')
 
     monkeypatch.setattr('serein.recall.typed_surface.run', unexpected_candidates)
-    query = '还记得雨天相逢吗？'
+    query = '日常问候'
     result = engine.run(query, method='semantic', min_cosine=.5)
     assert embedded == [query] and not scored
     assert result['routing']['action'] == result['pre_candidate_gate']['route_action'] == 'skip'
@@ -131,3 +131,18 @@ def test_final_recall_reaches_body_scoring_without_a_second_intent_gate(routed_r
     assert result['candidate_retrieval']['candidate_count'] == 1
     assert len(scored) == 1 and scored[0][0] == query
     assert result['selected_refs'] == (['scene:scene_a'] if score >= .65 else [])
+
+
+def test_explicit_recall_survives_skip_and_unmatched_neighbour(routed_recall):
+    engine, path, data, embedded, scored = routed_recall
+    query = '还记得雨天相逢吗？'
+    result = engine.run(query, method='semantic', min_cosine=.5, topic_hints=('不相干的候选',))
+    assert result['routing']['action'] == 'recall'
+    assert result['candidate_retrieval']['adjacent_anchor_count'] == 0
+    assert result['selected_refs'] == ['scene:scene_a'] and scored[0][0] == query
+
+
+def test_short_followups_are_eligible_for_adjacent_hints():
+    from serein.api.gateway import _FOLLOWUP, _skip_envelope
+    assert all(_FOLLOWUP.fullmatch(s) for s in ('那你呢', '那我呢？', '它是什么颜色的？'))
+    assert not _skip_envelope('我们的蘑菇可还行')

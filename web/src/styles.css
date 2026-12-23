@@ -171,7 +171,9 @@ button { color: inherit; }
   border: 0;
 }
 button:focus-visible,
-label:has(input:focus-visible) {
+.avatar__edit:focus-within,
+.narrative-editor__material-upload:focus-within,
+.scene-evidence-picker__list input:focus-visible + .scene-evidence-picker__check {
   outline: 2px solid rgba(74, 105, 98, 0.7);
   outline-offset: 4px;
 }
@@ -1098,7 +1100,6 @@ label:has(input:focus-visible) {
   cursor: pointer;
 }
 .settings-range.cover-fade { gap: 2px; }
-#serein-settings label.cover-fade:has(input:focus-visible) { outline: none; }
 .cover-fade input { height: 44px; touch-action: pan-y; }
 @media (forced-colors: none) {
   .cover-fade input {
@@ -4726,9 +4727,6 @@ label:has(input:focus-visible) {
   align-content: start;
   gap: 8px;
 }
-.diary-composer label:has(input:focus-visible) {
-  outline: 0;
-}
 .diary-composer label > span {
   color: #87938e;
   font-family: var(--font-editorial-cjk);
@@ -7682,7 +7680,7 @@ label:has(input:focus-visible) {
 .settings-menu .settings-group__heading { margin-top: 8px; }
 .settings-menu .settings-field { margin-block: 16px; }
 .settings-menu .settings-toggle { padding-block: 16px; }
-.configuration-save-status { position: sticky; top: 0; z-index: 1; color: var(--muted); background: var(--paper, #fff); }
+.configuration-save-status { margin: 10px 0; color: var(--muted); font-size: 13px; }
 .settings-menu .context-trim-actions { display: flex; align-items: end; flex-wrap: wrap; margin: 0 0 14px; }
 .settings-menu .context-trim-actions .settings-field { margin: 0; }
 .context-trim-actions input { width: 100%; max-width: 12em; }
@@ -7782,9 +7780,12 @@ label:has(input:focus-visible) {
   min-width: 44px; min-height: 44px;
 }
 #serein-settings :is(button, input[type="range"], input[role="switch"]):focus-visible,
-#serein-settings label:has(input:focus-visible),
-#serein-settings .import-upload:focus-within {
+#serein-settings .settings-upload:focus-within,
+#serein-settings .conversation-import .import-upload:focus-within {
   outline: 2px solid var(--control-ink); outline-offset: 2px;
+}
+#serein-settings .settings-field :is(input:not([type="file"]), textarea, select):focus-visible {
+  outline: 2px solid var(--control-ink); outline-offset: -2px;
 }
 #serein-settings button:enabled { cursor: pointer; }
 #serein-settings :is(button:disabled, .import-upload:has(input:disabled)) {
@@ -7915,3 +7916,28 @@ html::-webkit-scrollbar, body::-webkit-scrollbar { display: none; }
   .settings-panel__body--slides > [role="tabpanel"] { padding: 24px 18px 34px; }
 }
 @media (prefers-reduced-motion: reduce) { .settings-panel__body--slides { scroll-behavior: auto; } }
+
+/* Preserve a visible keyboard cue where the original editor/search styles
+   suppress the native ring. Keep file proxies and custom checks separate. */
+:is(.memory-search, .memory-date-filter, .diary-search, .route-threshold-control,
+    .scene-evidence-picker__search, .scene-cues__rows, .revision-draft-editor,
+    .relationship-manual-form__grid, .diary-composer, .recall-training-label__fields,
+    .route-family-create, .route-example-add, .route-example-row__edit) input:focus-visible,
+.scene-editor__title:focus-visible, .scene-editor__date:focus-visible {
+  outline: 2px solid #526d60;
+  outline-offset: 1px;
+}
+.configuration-save-toast {
+  position: fixed; z-index: 1000; left: 50%; bottom: calc(24px + env(safe-area-inset-bottom, 0px));
+  transform: translateX(-50%); width: min(87vw, 380px); box-sizing: border-box;
+  padding: 15px 20px; border-radius: 24px;
+  color: #202322; background: #fff; box-shadow: 0 4px 22px rgba(32, 43, 39, .16);
+  font: 15px/1.4 system-ui, sans-serif; pointer-events: none;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .configuration-save-toast { animation: configuration-toast 1800ms ease both; }
+}
+@keyframes configuration-toast {
+  0%, 100% { opacity: 0; transform: translate(-50%, 6px); }
+  10%, 87% { opacity: 1; transform: translate(-50%, 0); }
+}

@@ -44,19 +44,20 @@ class Writer:
         with self.store.transaction():
             # Obtain the write lock before checking receipt/revision state.
             self.store.conn.execute("UPDATE write_receipts SET operation_id=operation_id WHERE 0")
-            if action in {"promote_event", "mailbox_select", "mailbox_restore", "mailbox_draft", "mailbox_remove", "mailbox_decide"} and (self.promotion_policy is None or not self.promotion_policy(self.store)):
+            if action in {"promote_event", "promote_selected", "mailbox_select", "mailbox_restore", "mailbox_draft", "mailbox_remove", "mailbox_decide"} and (self.promotion_policy is None or not self.promotion_policy(self.store)):
                 raise ValueError("Event to Scene promotion is disabled")
             if action == 'mailbox_decide':
-                from .event_mailbox import require_autonomy
-                require_autonomy(self.store)  # even a replay must obey live policy
+                # A decision can be repeated after the owner restores the Event.
+                # Treat it as an idempotent state request, not an immutable append.
+                from .event_review import decide_batch
+                return decide_batch(self.store, request)
             old = self.store.conn.execute("SELECT * FROM write_receipts WHERE operation_id=?", (operation_id,)).fetchone()
             if old:
                 if old["request_sha256"] != stamp:
                     raise Conflict("operation_id was already used with different arguments")
                 return json.loads(old["result_json"])
             from .event_mailbox import mutate
-            from .event_review import decide_batch
-            methods = {"mailbox_decide": lambda r: decide_batch(self.store, r),
+            methods = {"promote_selected": self._promote_selected,
                        "mailbox_select": lambda r: mutate(self.store,r,"select"),
                        "mailbox_restore": lambda r: mutate(self.store,r,"restore"),
                        "mailbox_draft": lambda r: mutate(self.store,r,"draft"),
@@ -150,15 +151,21 @@ class Writer:
         self._dirty(document_id)
         return {"id": document_id, "kind": kind, "revision": doc["revision"], "status": "saved", **mark}
 
+    def _promote_selected(self, request):
+        # Resolve versions under the same lock as publication. Dashboard saves
+        # still use explicit expected versions to protect edits in progress.
+        from .event_mailbox import row_for
+        key = request['event_id']
+        event, row = self.store.read(key), row_for(self.store, key)
+        if not event or not row:
+            raise Conflict('Only a selected Event can be published')
+        return self._promote_event({**request, 'expected_revision': event['revision'],
+                                    'expected_queue_revision': row['revision']})
+
     def _promote_event(self, request):
         from .event_mailbox import check_promotion, complete
         from ..compat.scenes import Scenes
         mailbox_row = check_promotion(self.store, request)
-        if 'selected_review' in request:
-            from .event_review import _selected_state
-            current_review = _selected_state(self.store, request['event_id'])[-1]
-            if request['selected_review'] != current_review:
-                raise Conflict('Selected Event changed; read all pages again before publishing')
         saved_cues = json.loads(mailbox_row["payload_json"]).get("draft", {}).get("cues", []) if mailbox_row else []
         cues = Scenes._cues(request["cues"]) if "cues" in request else (Scenes._cues(saved_cues) if saved_cues else [])
         event = self._current(request["event_id"], request["expected_revision"])

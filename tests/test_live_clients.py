@@ -231,3 +231,73 @@ def test_event_keyword_list_count_and_pages_use_identical_filters(live):
         assert result['count'] == 2
         assert result['limit'] == 1 and result['offset'] == offset
         assert [row['item_id'] for row in result['items']] == ordered[offset:offset + 1]
+
+
+@pytest.mark.parametrize('first_change', ['punctuation', 'body', 'recallable'])
+def test_web_event_revision_conflict_preserves_saved_data(live, first_change):
+    settings, client = live
+    events = Events(settings.database)
+    key = events.write_many([item()])['items'][0]['item_id']
+    old = events.read(key)
+    change = {'title': old['title'] + '！'} if first_change == 'punctuation' else (
+        {'body': 'New words from another window'} if first_change == 'body' else {'recallable': False})
+    first = client.post('/api/fact-events/revise', json={'item_id': key,
+        'expected_updated_at': old['updated_at'], **change})
+    assert first.status_code == 200, first.text
+    current = first.json()['item']
+    with Store(settings.database, read_only=True) as store:
+        counts = [store.conn.execute('SELECT count(*) FROM ' + table).fetchone()[0]
+                  for table in ('fact_events', 'revisions', 'index_outbox')]
+    stale = client.post('/api/fact-events/revise', json={'item_id': key,
+        'expected_updated_at': old['updated_at'], 'body': 'Stale overwrite'})
+    assert stale.status_code == 409, stale.text
+    assert stale.json()['status'] == 'conflict' and stale.json()['ok'] is False
+    assert 'index_status' not in stale.json()
+    assert events.read(current['item_id']) == current
+    with Store(settings.database, read_only=True) as store:
+        assert [store.conn.execute('SELECT count(*) FROM ' + table).fetchone()[0]
+                for table in ('fact_events', 'revisions', 'index_outbox')] == counts
+    # The current version remains editable, including consecutive same-ID edits.
+    next_version = client.post('/api/fact-events/revise', json={'item_id': current['item_id'],
+        'expected_updated_at': current['updated_at'], 'title': current['title'] + '！！'})
+    assert next_version.status_code == 200, next_version.text
+    assert next_version.json()['item']['title'].endswith('！！')
+
+
+@pytest.mark.parametrize('version', [None, '', 1, False])
+def test_web_event_revision_rejects_invalid_explicit_version(live, version):
+    settings, client = live
+    events = Events(settings.database)
+    key = events.write_many([item()])['items'][0]['item_id']
+    old = events.read(key)
+    response = client.post('/api/fact-events/revise', json={'item_id': key,
+        'expected_updated_at': version, 'title': 'Never saved'})
+    assert response.status_code == 400
+    assert events.read(key) == old
+
+
+def test_web_event_revision_keeps_unversioned_metadata_client_compatible(live):
+    settings, client = live
+    events = Events(settings.database)
+    key = events.write_many([item()])['items'][0]['item_id']
+    response = client.post('/api/fact-events/revise', json={'item_id': key, 'recallable': False})
+    assert response.status_code == 200, response.text
+    assert response.json()['item']['recallable'] is False
+    assert response.json()['item']['body'] == item()['body']
+
+
+def test_web_concurrent_punctuation_saves_only_commit_one_version(live):
+    from concurrent.futures import ThreadPoolExecutor
+    settings, client = live
+    events = Events(settings.database)
+    key = events.write_many([item()])['items'][0]['item_id']
+    old = events.read(key)
+    def save(punctuation):
+        return client.post('/api/fact-events/revise', json={'item_id': key,
+            'expected_updated_at': old['updated_at'], 'title': old['title'] + punctuation})
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        results = list(workers.map(save, ['！', '？']))
+    assert sorted(result.status_code for result in results) == [200, 409]
+    winner = next(result.json()['item'] for result in results if result.status_code == 200)
+    assert winner['item_id'] == key
+    assert events.read(key)['title'] == winner['title']

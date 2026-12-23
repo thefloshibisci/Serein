@@ -1,4 +1,3 @@
-import {MemoryModeContext,MemoryMode} from './MemoryMode.jsx';
 import { EventMailboxSelect } from "../components/EventMailboxSelect.jsx";
 import { identityName, instanceSettings } from "../storage/instanceStore.js";
 import { useEffect, useRef, useState } from "react";
@@ -124,12 +123,27 @@ function FactEventDetail({ item, onClose, onRevised, onStatusChanged, onDeleted,
   const [draft, setDraft] = useState(() => ({
     title: item.title || "",
     body: item.body || "",
+    expectedUpdatedAt: item.updated_at,
   }));
+  const editBase = useRef(item);
   const [state, setState] = useState("idle");
   const [message, setMessage] = useState("");
 
+  const beginEditing = () => {
+    editBase.current = item;
+    setDraft({ title: item.title || "", body: item.body || "", expectedUpdatedAt: item.updated_at });
+    setEditing(true);
+    setState("idle");
+    setMessage("");
+  };
+
   const save = async () => {
     if (!draft.body.trim() || (item.item_type === "event" && !draft.title.trim())) return;
+    if (!draft.expectedUpdatedAt) {
+      setState("error");
+      setMessage("版本信息暂未读到，请复制当前输入，再重新打开这条记录后保存。");
+      return;
+    }
     setState("saving");
     setMessage("");
     try {
@@ -137,9 +151,10 @@ function FactEventDetail({ item, onClose, onRevised, onStatusChanged, onDeleted,
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          itemId: item.item_id,
-          ...(draft.title.trim() !== (item.title || "") ? { title: draft.title.trim() } : {}),
-          ...(draft.body.trim() !== item.body ? { body: draft.body.trim() } : {}),
+          itemId: editBase.current.item_id,
+          expectedUpdatedAt: draft.expectedUpdatedAt,
+          ...(draft.title.trim() !== (editBase.current.title || "") ? { title: draft.title.trim() } : {}),
+          ...(draft.body.trim() !== editBase.current.body ? { body: draft.body.trim() } : {}),
         }),
       });
       const payload = await response.json().catch(() => ({}));
@@ -149,7 +164,7 @@ function FactEventDetail({ item, onClose, onRevised, onStatusChanged, onDeleted,
       setState("saved");
       setMessage(
         payload.status === "superseded" && item.item_type === "event"
-          ? "已保存为新的修订版；请重新审核是否允许自动浮现"
+          ? "已保存为新的修订版，自动浮现设置不变"
           : "已保存",
       );
     } catch (error) {
@@ -166,11 +181,14 @@ function FactEventDetail({ item, onClose, onRevised, onStatusChanged, onDeleted,
       const response = await fetch("/__serein/memory/revise-fact-event", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ itemId: item.item_id, recallable: value }),
+        body: JSON.stringify({ itemId: item.item_id, expectedUpdatedAt: item.updated_at, recallable: value }),
       });
       const payload = await response.json().catch(() => ({}));
       if (!response.ok || !payload.item) throw new Error(payload.message || payload.error || "保存失败");
       onRevised(item.item_id, payload.item);
+      if (editing && payload.item.title === editBase.current.title && payload.item.body === editBase.current.body) {
+        setDraft(current => ({ ...current, expectedUpdatedAt: payload.item.updated_at }));
+      }
       setState("saved");
       setMessage(value === true ? "已允许自动浮现" : value === false ? "已关闭自动浮现" : "已设为未审核");
     } catch (error) {
@@ -237,7 +255,7 @@ function FactEventDetail({ item, onClose, onRevised, onStatusChanged, onDeleted,
             ) : (
               <>
                 {item.item_type==='event'&&<button type="button" aria-pressed={favorite} disabled={!favoriteReady} onClick={toggleFavorite}><Heart size={14} weight={favorite?'fill':'light'}/>{favorite?'已收藏':'收藏'}</button>}
-                <button type="button" onClick={() => setEditing(true)} disabled={state === "saving"}>
+                <button type="button" onClick={beginEditing} disabled={state === "saving"}>
                   <PencilSimple size={14} weight="light" aria-hidden="true" />编辑正文
                 </button>
                 <button type="button" onClick={() => setItemStatus(item.status === "archived" ? "active" : "archived")} disabled={state === "saving"}>
@@ -915,7 +933,6 @@ function PagedMemoryPage({ position }) {
   return (
     <div className="memory-layout">
       <aside className="memory-filters" aria-label="记忆筛选" inert={eventAction.busy || sceneActionState === "saving"}>
-        <MemoryMode />
         <label className="memory-search">
           <MagnifyingGlass size={18} weight="light" aria-hidden="true" />
           <span className="sr-only">搜索{memoryTypeLabels[memoryType]}</span>
@@ -1529,16 +1546,6 @@ function PagedMemoryPage({ position }) {
   );
 }
 
-import { MemoryPage as CachedMemoryPage } from './CachedMemoryPage.jsx';
-export function MemoryPage({position, initialMode = 'paged'}) {
-  const [mode,setMode]=useState(()=>window.localStorage.getItem('serein.memory.mode.v1')||initialMode);
-  const paged=mode==='paged';
-  function switchMode(){
-    if(!window.confirm('切换会关闭详情并清除当前选择，未保存的编辑会丢失。确认切换？'))return;
-    const next=paged?'cached':'paged';
-    if(position)position.current=null;
-    window.localStorage.setItem('serein.memory.mode.v1',next);
-    setMode(next);
-  }
-  return <MemoryModeContext.Provider value={{paged,switchMode}}>{paged?<PagedMemoryPage position={position}/>:<CachedMemoryPage/>}</MemoryModeContext.Provider>;
+export function MemoryPage({position}) {
+  return <PagedMemoryPage position={position}/>;
 }
