@@ -33,7 +33,10 @@ jobs:
           tests/test_embedding.py tests/test_index_safety.py
           tests/test_pipeline_admission.py tests/test_pipeline_pending.py
           tests/test_pipeline_continuity.py tests/test_pipeline_snapshot_compaction.py
-          tests/test_pipeline_limits.py -k "not (needs_repair_status_is_visible or malformed_route_cache_enters_repair or bad_cached_track_route_is_held)"
+          tests/test_pipeline_limits.py tests/test_auto_cache_repair.py
+          tests/test_pipeline_unattended_recovery.py tests/test_scheduled_isolation.py
+          tests/test_edit_pipeline_continuity.py tests/test_unattended_background.py
+          tests/test_unattended_projections.py
       - name: Recall, store and API checks
         run: >-
           python -m pytest -q

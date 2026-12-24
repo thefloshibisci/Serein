@@ -1,5 +1,7 @@
 # Public frontend
 
+遵循根目录 AGENTS.md 的维护与上游合入约定。不得把普通编辑、后台处理中或单项失败变成禁用其他操作、强制弹窗或要求手动恢复的理由。页面展示任务进度，关掉页面后任务仍应自行推进。
+
 Event list body previews show at most three lines before opening; the detail reader preserves the full body (Xiaoyu, 2026-10-09).
 
 Use the approved S-and-raindrop SVG for the tab favicon and sidebar mark. Show the full serif Serein wordmark only when the sidebar is expanded; preserve the existing compact mobile navigation.
@@ -12,7 +14,7 @@ No separate self category; favorites remain explicit. Garden rendering, diary lo
 ## 2026-09-08 navigation decision
 Clicking 醒来 in navigation opens its white second page (#awake). Initial cover and composition editing remain available. Settings is a separate #settings page with normal navigation, not a modal. Preserve saved appearance preferences.
 
-Public defaults hide composition elements and omit the Facts tab. Instance names are canonical settings, used by UI and authoring prompts; never rewrite original evidence on rename. Models are configured once, then selected per task. Keep upstream secrets server-side. Changing the embedding profile requires its own prepared index before memory injection can be enabled.
+Public defaults hide composition elements and omit the Facts tab. Instance names are canonical settings, used by UI and authoring prompts. Never rewrite original evidence on rename. Models are configured once, then selected per task. Keep upstream secrets server-side. Save the user's recall preference even while an embedding index is being prepared. Keep chat available and resume recall automatically when the selected profile is ready.
 
 Chat exposes every configured upstream model, using the gateway.upstreams grouping and alias mapping. Do not restrict chat to a single task selector. Other task selectors use the same aggregated catalog.
 

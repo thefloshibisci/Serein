@@ -1,5 +1,7 @@
 # Serein 部署指南与常用命令
 
+> 本分支的维护与升级请在 Git 工作区审查合入，再部署审查后的版本。下文的官方更新命令会直接安装公共版本，可能覆盖定制功能。
+
 更新日期：2026-10-03。适用于 [Yinglianchun/Serein](https://github.com/Yinglianchun/Serein) 当前一键脚本，覆盖 Linux／VPS、Windows 和安卓 Termux。
 
 这份指南从拿到代码、第一次安装写到客户端连接和日常维护。已经装好但遇到问题，请直接看 [Serein 排错指南](troubleshooting.md)。更详细的迁移规则与安装实现见 [交互安装说明](interactive-install.md)。
