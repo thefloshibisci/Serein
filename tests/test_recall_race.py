@@ -54,3 +54,18 @@ def test_interleaved_commit(runtime, monkeypatch, kind):
         assert l.check_before_recall(settings)['removed']==1
     else:assert l.reconcile_deleted(settings)['checked']
     assert count
+
+
+def test_reconcile_with_long_index_reader(runtime):
+    settings, _, _, event, _ = runtime
+    with closing(sqlite3.connect(settings.database)) as db, db:
+        db.execute("UPDATE documents SET lifecycle='deleted' WHERE id=?", (event,))
+    assert l.reconcile_deleted(settings)['removed'] == 1
+    l.close_monitors(settings.database)
+
+    with closing(sqlite3.connect(settings.index)) as scan:
+        assert scan.execute('PRAGMA journal_mode=delete').fetchone()[0] == 'delete'
+        scan.execute('BEGIN')
+        scan.execute('SELECT count(*) FROM documents').fetchone()
+        # A new process sees the existing tombstone, but has nothing to write.
+        assert l.check_before_recall(settings) == {'removed': 0, 'checked': True}

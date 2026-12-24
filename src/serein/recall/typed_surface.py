@@ -12,10 +12,13 @@ from functools import lru_cache
 import json
 import math
 import hashlib
+import os
+import sqlite3
 from sys import getsizeof
 from contextvars import ContextVar
 
 _hook_clock = ContextVar('hook_clock', default=None)
+_warm_checkpoint = ContextVar('warm_checkpoint', default=None)
 
 
 def mark(stage):
@@ -145,9 +148,10 @@ def _rows_for_ids(conn, statement, identifiers):
 # canonical visibility decisions, query, ranking or final response.
 _ROW_LOCK = Lock()
 _ROW_STATE = {}
-# Row reuse is independent of the small JSON decode LRU. Budget the payload
-# in bytes so adding a passage cannot evict the entire index generation.
-_ROW_CACHE_BYTES = 96 * 1024 * 1024
+# 4,795 vectors at 4,096 doubles each need 150 MiB before passage metadata.
+# Rows reference the decoder's arrays directly. Allow growth without making
+# every read reload the owners past the old 96 MiB cutoff.
+_ROW_CACHE_BYTES = 192 * 1024 * 1024
 
 
 def _cache_payload(rows, stamps):
@@ -177,7 +181,10 @@ def clear_vector_rows():
 
 
 def _read_vectors(conn, stamps, passages):
+    checkpoint = _warm_checkpoint.get()
     def decode(row):
+        if checkpoint is not None:
+            checkpoint()
         try:
             return _decode_vector(row['embedding'])
         except (TypeError, ValueError):
@@ -234,9 +241,39 @@ def _load_generation(db, state, stamps, passages, generation):
     return rows,contract,tags,mode,len(needed)
 
 
+def borrowed_vector_rows(conn, stamps, passages):
+    """Borrow current rows for a separate scan without replacing the live cache."""
+    empty = {}, [], []
+    # Concurrent borrowers share only the generation check. Allow brief
+    # contention without making them wait through a cold index load.
+    if conn.in_transaction or not _ROW_LOCK.acquire(timeout=.08):
+        return empty
+    try:
+        state = _ROW_STATE
+        if 'key' not in state or (passages and not state['passages']):
+            return empty
+        path = conn.execute('PRAGMA database_list').fetchone()[2]
+        if not path:
+            return empty
+        stat = os.stat(path)
+        if state['identity'] != (os.getpid(), path, stat.st_dev, stat.st_ino):
+            return empty
+        version = state['db'].execute('PRAGMA data_version').fetchone()[0]
+        if state['key'] != (version, stat.st_mtime_ns, stat.st_ctime_ns, state['passages'], stat.st_size):
+            return empty
+        available = state['stamps']
+        whole, parts = state['rows']
+    except (OSError, sqlite3.OperationalError):
+        # A concurrent swap or exclusive writer leaves the caller's scan intact.
+        return empty
+    finally:
+        _ROW_LOCK.release()
+    warm = {owner: stamp for owner, stamp in stamps.items() if available.get(owner) == stamp}
+    return (warm, [r for r in whole if r[0] in warm],
+            [r for r in parts if r[0] in warm] if passages else [])
+
+
 def _vector_rows(conn, stamps, passages):
-    import sqlite3
-    import os
     path = conn.execute('PRAGMA database_list').fetchone()[2]
     if not path or conn.in_transaction or len(stamps) < 100:
         _record_cache('direct',len(stamps))

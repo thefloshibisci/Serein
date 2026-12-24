@@ -85,7 +85,7 @@ def _semantic_query(settings, seed, eligible):
     embedding = EmbeddingClient(settings.database, settings.index, **settings.embedding).query(query)
     with Search(settings.database, settings.index) as search:
         hits = search.search(query, mode='lookup', limit=EXTRA_PER_ROUTE, query_embedding=embedding,
-                             min_cosine=0.3, use_passages=True,
+                             min_cosine=0.3, use_passages=True, count_all=False,
                              candidate_ids={item['source_id'] for item in eligible.values()
                                             if item['source_type'] in {'event', 'scene'}})['items']
     result = []
@@ -93,8 +93,6 @@ def _semantic_query(settings, seed, eligible):
         key = f"{hit['kind']}:{hit['id']}"
         if key in eligible:
             result.append({**eligible[key], 'semantic_score': hit['score']})
-        if len(result) == EXTRA_PER_ROUTE:
-            break
     return result
 
 

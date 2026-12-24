@@ -1,6 +1,8 @@
 import asyncio
+from contextlib import closing
 import json
 import sqlite3
+import threading
 from dataclasses import replace
 
 import pytest
@@ -11,7 +13,9 @@ from serein.compat.scout import Scout
 from serein.config import Settings
 from serein.core.store import Store, digest
 from serein.deployment import save_settings
+from serein.recall import typed_surface
 from serein.recall.index import Search, build_index
+from serein.recall.passages import ensure_tables
 from serein.tagging_entities import snapshot, validate
 from test_live_clients import live
 
@@ -142,6 +146,105 @@ def test_semantic_results_are_filtered_before_limit_and_reject_stale_index(tmp_p
     result, status = asyncio.run(candidates.semantic_candidates(settings, inventory, inventory[:1]))
     assert status['status'] == 'ok'
     assert [row['source_id'] for row in result['scene:seed']] == ['target']
+
+
+@pytest.fixture
+def scout_index(tmp_path):
+    settings = Settings(tmp_path / 'db', tmp_path / 'index',
+                        embedding={'endpoint': 'https://example.test', 'api_key_env': 'TEST'})
+    keys = [f's{i:03}' for i in range(105)]
+    with Store(settings.database) as store, store.transaction(immediate=True):
+        for key in keys:
+            store.create(key, 'scene', key, 'synthetic content ' + key)
+    build_index(settings.database, settings.index)
+    vector = [1, 0] + [0] * 4094
+    other = [0, 1] + [0] * 4094
+    with closing(sqlite3.connect(settings.index)) as db, db:
+        ensure_tables(db)
+        db.executemany('INSERT INTO settings VALUES (?,?)',
+                       [('embedding_profile', '{}'), ('embedding_dimension', '4096')])
+        db.execute('INSERT INTO vectors SELECT id,?,4096 FROM documents', (json.dumps(other),))
+        db.execute("DELETE FROM vectors WHERE id='s001'")
+        stamps = dict(db.execute('SELECT id,stamp FROM documents'))
+        # Equal passage scores break ties in insertion order, including on a warm read.
+        db.executemany('INSERT INTO passages VALUES (?,?,?,?,?,?,?,?,?)',
+                       [(key, order, stamps[key], order, order + 1, 'p', json.dumps(vector), 4096, 'test')
+                        for key in keys[:10] for order in (2, 1)])
+        db.execute("UPDATE passages SET stamp='stale' WHERE document_id='s002'")
+    with Store(settings.database) as store:
+        store.revise('s000', expected_revision=1, title='edited', body_md='changed')
+    try:
+        yield settings, stamps, dict(query='query', profile={}, embedding=vector)
+    finally:
+        typed_surface.clear_vector_rows()
+
+
+def test_scout_warm_partial_and_cold_reads_preserve_scores_and_visibility(scout_index, monkeypatch):
+    settings, stamps, embedding = scout_index
+    with Search(settings.database, settings.index) as search:
+        def lookup(**kwargs):
+            return search.search('query', mode='lookup', limit=4, query_embedding=embedding,
+                                 min_cosine=.3, use_passages=True, **kwargs)
+        baseline = lookup()
+        assert baseline['candidates'] == 9
+        assert baseline['suppressed'] == {'stale_content_rebuild_required': 1}
+        hits = baseline['items']
+        assert [hit['id'] for hit in hits] == ['s001', 's003', 's004', 's005']
+        assert hits[0]['score_channels'] == {'passage': 1.0}
+        assert hits[1]['score_channels'] == {'whole': 0.0, 'passage': 1.0}
+        assert all(hit['passage'] == dict(ordinal=2, start_offset=2, end_offset=3) for hit in hits)
+        active = {key: stamp for key, stamp in stamps.items() if key != 's005'}
+        cached = typed_surface._vector_rows(search.conn, active, True)
+        decoded = []
+        decode = typed_surface._decode_vector
+        def track(raw):
+            decoded.append(1)
+            return decode(raw)
+        monkeypatch.setattr(typed_surface, '_decode_vector', track)
+        assert lookup() == baseline
+        assert len(decoded) == 3
+        assert typed_surface._vector_rows(search.conn, active, True) is cached
+        assert lookup(candidate_ids={'s001', 's004'})['items'] == [hits[0], hits[2]]
+        assert len(decoded) == 3
+        with closing(sqlite3.connect(settings.index)) as db, db:
+            db.execute("DELETE FROM passages WHERE document_id='s001'")
+        assert lookup()['items'][0]['id'] == 's003'
+
+
+def test_parallel_scout_releases_read_locks_before_scoring(scout_index, monkeypatch):
+    settings, stamps, embedding = scout_index
+    class Embed:
+        def __init__(self, *args, **kwargs):
+            pass
+        def query(self, text):
+            return {**embedding, 'query': text}
+    monkeypatch.setattr(candidates, 'EmbeddingClient', Embed)
+    inventory = [material(key, 'synthetic ' + key) for key in stamps]
+    seeds = inventory[-3:]
+    reads = []
+    original_read = candidates.Reader.read
+    def read(self, key, **kwargs):
+        reads.append(key)
+        return original_read(self, key, **kwargs)
+    monkeypatch.setattr(candidates.Reader, 'read', read)
+    def commit():
+        with closing(sqlite3.connect(settings.index, timeout=0)) as writer, writer:
+            writer.execute("INSERT OR REPLACE INTO settings VALUES('concurrent_writer','1')")
+    rendezvous = threading.Barrier(3, action=commit, timeout=5)
+    seen = threading.local()
+    dot = typed_surface._dot
+    def score(left, right):
+        channel = 'whole' if right[1] else 'passage'
+        if not getattr(seen, channel, False):
+            setattr(seen, channel, True)
+            rendezvous.wait()
+        return dot(left, right)
+    monkeypatch.setattr(typed_surface, '_dot', score)
+    result, status = asyncio.run(candidates.semantic_candidates(settings, inventory, seeds))
+    assert status == {'status': 'ok', 'failed_queries': 0}
+    assert all([row['source_id'] for row in hits] == ['s001', 's003', 's004', 's005']
+               for hits in result.values())
+    assert len(reads) == 3 * 5  # one stale candidate and four visible hits per seed
 
 
 def test_daily_scan_supplies_entity_only_pair_and_notices_new_tags(live, tmp_path, monkeypatch):

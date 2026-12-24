@@ -88,6 +88,17 @@ def _warm_stamps(index, stamps, passages, dimension, deadline):
     return selected
 
 
+def _warm_rows(index, stamps, passages, deadline):
+    # The reusable row reader owns its own SQLite connection. The startup
+    # connection's progress handler cannot interrupt its JSON decoding loop.
+    _check_deadline(deadline)
+    token = typed_surface._warm_checkpoint.set(lambda: _check_deadline(deadline))
+    try:
+        return typed_surface._vector_rows(index, stamps, passages)
+    finally:
+        typed_surface._warm_checkpoint.reset(token)
+
+
 def _cue_values(cues, owners, model, dimension):
     scenes = (key for key, kind in owners.items() if kind == 'scene')
     for batch in _batches(scenes):
@@ -139,7 +150,7 @@ def prepare(settings, *, budget_seconds=30.0):
             stamps = {key:indexed[key] for key in owners}
             selected_stamps = _warm_stamps(index, stamps, passages, dimension, deadline)
             complete = len(selected_stamps) == len(stamps)
-            for group in typed_surface._vector_rows(index, selected_stamps, passages):
+            for group in _warm_rows(index, selected_stamps, passages, deadline):
                 for row in group:
                     receipt['invalid_vectors' if row[-1] is None else 'vectors'] += 1
             if cues is not None:
@@ -237,8 +248,7 @@ def after_update(settings):
             trace = {}
             handle = typed_surface._hook_clock.set(trace)
             try:
-                _check_deadline(deadline)
-                rows = typed_surface._vector_rows(db,stamps,passages)
+                rows = _warm_rows(db, stamps, passages, deadline)
             finally:
                 typed_surface._hook_clock.reset(handle)
             logging.getLogger('uvicorn.error.serein_recall').info(

@@ -283,3 +283,61 @@ def test_legacy_index_partial_hit_reloads_after_write(tmp_path,monkeypatch):
             assert t._vector_rows(db,stamps,False)==t._read_vectors(db,stamps,False)
         finally:
             t.clear_vector_rows()
+
+
+def test_production_size_vectors_share_decoded_arrays_and_fit_warmup(tmp_path):
+    # Repeating the immutable payload keeps this regression test lightweight.
+    vector=t._decode_vector('[1'+',0'*4095+']')
+    stamps=dict.fromkeys(map(str,range(2663)),'stamp')
+    whole=[(key,vector) for key in stamps]
+    parts=[(str(i//4),dict(ordinal=i%4,start_offset=0,end_offset=240,text='文'*240),vector)
+           for i in range(2132)]
+    rows=(whole,parts)
+    retained,kept=t._cache_payload(rows,stamps)
+    assert kept==stamps and retained is rows
+    assert retained[1][-1][-1] is t._decode_vector('[1'+',0'*4095+']')
+    with closing(sqlite3.connect(':memory:')) as db:
+        db.execute('CREATE TABLE passages(document_id TEXT)')
+        db.executemany("INSERT INTO passages VALUES (?)",[(k,) for k,_,_ in parts])
+        assert warmup._warm_stamps(db,stamps,True,4096,float('inf'))==stamps
+
+
+def test_borrowing_preserves_cache_and_falls_back_when_busy(tracked):
+    path,db,stamps,fetch=tracked
+    subset={'0':'v1','1':'stale','2':'v1','missing':'v1'}
+    originals=fetch(0,'hit')
+    for passages in (True,False):
+        warm,whole,parts=t.borrowed_vector_rows(db,subset,passages)
+        assert warm=={'0':'v1','2':'v1'}
+        assert (whole,parts)==t._read_vectors(db,warm,passages)
+        assert whole[0] is originals[0][0]
+        assert fetch(0,'hit') is originals
+    with t._ROW_LOCK:
+        assert t.borrowed_vector_rows(db,stamps,True)==({},[],[])
+    db.execute('BEGIN')
+    try:
+        assert t.borrowed_vector_rows(db,stamps,True)==({},[],[])
+    finally:
+        db.rollback()
+    with db:
+        db.execute("UPDATE vectors SET embedding='[0,1]' WHERE id='0'")
+    assert t.borrowed_vector_rows(db,stamps,True)==({},[],[])
+    fetch(1)
+    assert t.borrowed_vector_rows(db,stamps,True)[1][0][1]==t.array('d',[0,1])
+
+
+def test_warmup_deadline_interrupts_a_large_vector_scan_without_harming_reads(tracked,monkeypatch):
+    path,db,stamps,fetch=tracked
+    t.clear_vector_rows()
+    decoded=[]
+    original=t._decode_vector
+    def decode(raw):
+        decoded.append(True)
+        return original(raw)
+    monkeypatch.setattr(t, '_decode_vector', decode)
+    monkeypatch.setattr(warmup.time,'monotonic',lambda:len(decoded))
+    with pytest.raises(warmup._DeadlineReached):
+        warmup._warm_rows(db,stamps,True,5)
+    assert len(decoded)==5 and not db.in_transaction
+    fetch(len(stamps),'full')
+    fetch(0,'hit')

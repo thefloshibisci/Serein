@@ -183,6 +183,84 @@ def refresh_index(database, index, document_ids):
         conn.close()
 
 
+def _batches(keys, size):
+    for start in range(0, len(keys), size):
+        batch = keys[start:start + size]
+        yield ','.join('?' for _ in batch), batch
+
+
+def _semantic_vectors(conn, documents, passages):
+    """Borrow decoded vectors without replacing the interactive recall cache.
+
+    Cold reads finish a small SQL statement before decoding or scoring. In
+    rollback-journal mode an open cursor would block commits for the scan.
+    """
+    from .typed_surface import borrowed_vector_rows, _decode_vector
+    stamps = {key: doc['stamp'] for key, doc in documents.items()}
+    warm, whole, parts = borrowed_vector_rows(conn, stamps, passages)
+    for key, vector in whole:
+        yield key, None, vector
+    missing = [key for key in stamps if key not in warm]
+    for marks, keys in _batches(missing, 32):
+        rows = conn.execute(
+            'SELECT v.id,d.stamp,v.embedding FROM vectors v JOIN documents d ON d.id=v.id '
+            f'WHERE v.id IN ({marks})', keys).fetchall()
+        for key, stamp, raw in rows:
+            if stamps[key] == stamp:
+                yield key, None, _decode_vector(raw)
+    if not passages:
+        return
+    for key, part, vector in parts:
+        yield key, part, vector
+    # A single long document can contain many passages. Page by vector,
+    # using the covering (document_id, ordinal) index to find its rowids.
+    for marks, keys in _batches(missing, 400):
+        rowids = [row[0] for row in conn.execute(
+            f'SELECT rowid FROM passages WHERE document_id IN ({marks})', keys)]
+        for placeholders, ids in _batches(rowids, 32):
+            rows = conn.execute(
+                'SELECT document_id,stamp,ordinal,start_offset,end_offset,embedding '
+                f'FROM passages WHERE rowid IN ({placeholders}) AND embedding IS NOT NULL', ids).fetchall()
+            for row in rows:
+                key = row['document_id']
+                if stamps.get(key) == row['stamp'] and key not in warm:
+                    yield key, row, _decode_vector(row['embedding'])
+
+
+def _semantic_candidates(conn, vector, kind, candidate_ids, passages, min_cosine):
+    from .typed_surface import _dot
+    kinds = {kind} if kind else {'event', 'scene'}
+    documents = {row['id']: dict(row) for row in conn.execute('SELECT id,kind,stamp FROM documents')
+                 if row['kind'] in kinds and (candidate_ids is None or row['id'] in candidate_ids)}
+    merged = {}
+    for key, part, stored in _semantic_vectors(conn, documents, passages):
+        if stored is None:
+            continue
+        score = _dot(vector, stored)
+        if key not in merged:
+            merged[key] = {**documents[key], 'score': score, 'score_channels': {}}
+        item = merged[key]
+        channels = item['score_channels']
+        if part is None:
+            channels['whole'] = score
+        else:
+            previous = channels.get('passage')
+            # The original passage scan broke ties in SQLite insertion order.
+            # Warm rows are ordered by ordinal, which can differ after edits.
+            if score == previous:
+                first = conn.execute('SELECT ordinal FROM passages WHERE document_id=? '
+                                     'AND ordinal IN (?,?) ORDER BY rowid LIMIT 1',
+                                     (key, item['passage']['ordinal'], part['ordinal'])).fetchone()
+                if not first or first[0] != part['ordinal']:
+                    continue
+            if previous is None or score >= previous:
+                channels['passage'] = score
+                item['passage'] = {name: part[name] for name in ('ordinal','start_offset','end_offset')}
+        item['score'] = max(item['score'], score)
+    return sorted((item for item in merged.values() if item['score'] >= min_cosine),
+                  key=lambda row: (-row['score'], row['id']))
+
+
 class Search:
     def __init__(self, database, index):
         self.reader = Reader(database)
@@ -208,7 +286,7 @@ class Search:
 
     def search(self, query, *, kind=None, mode="surface", limit=10, with_evidence=False,
                query_embedding=None, min_cosine=None, use_passages=False, candidate_ids=None,
-               keyword_fallback=False):
+               keyword_fallback=False, count_all=True):
         """Return current eligible objects, not proof of successful injection.
 
         Surface mode permits only current surfaceable Event/Scene. Explicit lookup
@@ -216,6 +294,8 @@ class Search:
         Query embeddings require exact query/profile and a caller-chosen cutoff.
         Optional candidate_ids restrict the pool before the result limit; all
         current readability and content-stamp checks still apply.
+        Set count_all=False for consumers of items alone. Candidate and
+        suppression counts then cover only rows examined to fill the page.
         """
         if kind not in {None, "scene", "event", "narrative"} or mode not in {"surface", "lookup"}:
             raise ValueError("Unsupported search kind or mode")
@@ -241,23 +321,8 @@ class Search:
             if dimension is None:
                 return result
             vector = unit_vector(query_embedding["embedding"], dimension)
-            merged = {}
-            for row in self.conn.execute("SELECT d.*,v.embedding FROM vectors v JOIN documents d ON d.id=v.id"):
-                if kind and row['kind'] != kind: continue
-                score = sum(a * b for a, b in zip(vector, json.loads(row["embedding"])))
-                merged[row['id']]={**dict(row),'score':score,'score_channels':{'whole':score}}
-            if use_passages and self.has_passages:
-                rows=self.conn.execute('SELECT d.*,p.ordinal,p.start_offset,p.end_offset,p.embedding,p.stamp AS passage_stamp FROM passages p JOIN documents d ON d.id=p.document_id WHERE p.embedding IS NOT NULL')
-                for row in rows:
-                    if (kind and row['kind'] != kind) or row['stamp'] != row['passage_stamp']: continue
-                    score=sum(a*b for a,b in zip(vector,json.loads(row['embedding'])))
-                    previous=merged.setdefault(row['id'],{**dict(row),'score':score,'score_channels':{}})
-                    if score > previous['score_channels'].get('passage',-2):
-                        previous['score_channels']['passage']=score
-                        previous['passage']={'ordinal':row['ordinal'],'start_offset':row['start_offset'],'end_offset':row['end_offset']}
-                    previous['score']=max(previous['score'],score)
-            candidates=[row for row in merged.values() if row['score']>=min_cosine]
-            candidates.sort(key=lambda row: (-row["score"], row["id"]))
+            candidates = _semantic_candidates(self.conn, vector, kind, candidate_ids,
+                                              use_passages and self.has_passages, min_cosine)
         else:
             expression = " AND ".join('"' + term.replace('"', '""') + '"' for term in query_terms)
             candidates = self.conn.execute(
@@ -268,10 +333,11 @@ class Search:
         canonical.execute("BEGIN")
         try:
             for row in candidates:
-                if candidate_ids is not None and row['id'] not in candidate_ids:
-                    continue
-                if row["kind"] not in ({kind} if kind else {"event", "scene"}):
-                    continue
+                if query_embedding is None:
+                    if candidate_ids is not None and row['id'] not in candidate_ids:
+                        continue
+                    if row["kind"] not in ({kind} if kind else {"event", "scene"}):
+                        continue
                 result["candidates"] += 1
                 current = self.reader.read(row["id"], kind=row["kind"], with_evidence=False)
                 if not current["readable"]:
@@ -291,6 +357,8 @@ class Search:
                         hit['score_channels']=row['score_channels']
                         if row.get('passage'): hit['passage']=row['passage']
                     result["items"].append(hit)
+                    if not count_all and len(result["items"]) == limit:
+                        break
         finally:
             canonical.rollback()
         result["suppressed"] = dict(suppressed)

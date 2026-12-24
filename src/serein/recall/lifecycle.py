@@ -158,7 +158,12 @@ def _reconcile(database, index, *, writable, semantic, guard=None):
                             marks = ','.join('?' for _ in batch)
                             conn.execute(f'DELETE FROM {table} WHERE {column} IN ({marks})', batch)
         missing = _restored_missing(conn, reader.store, tables, semantic)
-        conn.commit()  # Preserve durable deletion evidence even on concurrent restore.
+        # In rollback-journal mode even an empty IMMEDIATE commit needs an
+        # exclusive lock. Release an unchanged transaction alongside readers.
+        if conn.total_changes:
+            conn.commit()  # Keep deletion evidence across a concurrent restore.
+        else:
+            conn.rollback()
         if guard is not None:
             state, version, identities = guard
             if state.versions()[0] != version:
