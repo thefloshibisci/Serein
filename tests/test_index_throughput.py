@@ -116,7 +116,7 @@ def test_parallel_transient_failure_preserves_backoff_budget(indexed):
     assert len(calls)==2 and index_status(settings.database)['attempts']==1
 
 
-def test_mixed_parallel_failures_pause_instead_of_retrying_a_permanent_error(indexed):
+def test_mixed_parallel_failures_back_off_on_a_configuration_error(indexed):
     from serein.adapters.embedding import EmbeddingTransientError
     settings,client=indexed;gate=threading.Barrier(2)
     def documents(texts):
@@ -126,11 +126,11 @@ def test_mixed_parallel_failures_pause_instead_of_retrying_a_permanent_error(ind
         raise ValueError('Synthetic permanent contract failure')
     client.documents=documents
     with pytest.raises(IndexBlocked):fill_vectors(settings,client=client,batch_size=1,concurrency=2)
-    assert index_status(settings.database)['status']=='paused'
+    assert index_status(settings.database)['status']=='backoff'
     assert index_status(settings.database)['reason']=='index_configuration_or_contract_error'
 
 
-def test_parallel_interruption_is_not_automatically_replayed(indexed):
+def test_parallel_interruption_is_not_replayed_immediately(indexed):
     settings,client=indexed;gate=threading.Barrier(2);calls=[]
     def documents(texts):
         calls.extend(texts);gate.wait(timeout=5)
@@ -141,7 +141,7 @@ def test_parallel_interruption_is_not_automatically_replayed(indexed):
     with pytest.raises(KeyboardInterrupt):fill_vectors(settings,client=client,batch_size=1,concurrency=2)
     assert index_status(settings.database)['status']=='running'
     with pytest.raises(IndexBlocked):fill_vectors(settings,client=client)
-    assert len(calls)==2 and index_status(settings.database)['status']=='paused'
+    assert len(calls)==2 and index_status(settings.database)['status']=='backoff'
 
 
 def test_incremental_worker_never_reads_unrelated_bodies_for_coverage(indexed,monkeypatch):

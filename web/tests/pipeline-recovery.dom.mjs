@@ -69,9 +69,27 @@ function held(kind='routing_evidence'){
     blocked_scopes:[{batch_id:'batch-synthetic',scope:'synthetic',hold_status:'needs_repair',repair_kind:kind,reason:'synthetic hold'}]};
 }
 
+test('a delayed batch leaves independent work eligible and displays the next automatic check',async()=>{
+  await render({status:'blocked',stage:'blocked',blocked_scopes:[
+    {batch_id:'delayed',scope:'same-window',hold_status:'waiting_materials',next_retry_at:'2026-10-10T00:45:00Z'}]});
+  assert.match(document.body.textContent,/等待自动重试/);
+  assert.match(document.body.textContent,/下次重试/);
+  assert.match(document.body.textContent,/同一聊天中的其他独立材料继续处理/);
+  assert.doesNotMatch(document.body.textContent,/请先查看重建确认|此聊天按序等待|先点“校验”/);
+  assert(!requests.some(item=>item.body));
+});
+
+test('a running batch ignores stale result text from a previous batch',async()=>{
+  await render({status:'running',stage:'event_writer',batch_id:'new',error:'stale error',result:{
+    status:'needs_repair',batch_id:'old',reason:'previous failure',note:'old note',events:88}});
+  assert.match(document.body.textContent,/自动整理正在后台运行/);
+  assert.doesNotMatch(document.body.textContent,/previous failure|stale error|old note|88 条 Event|旧计划/);
+  assert(!button('重新校验并继续'));
+});
+
 test('a rejected old-plan request is explained without showing a pipeline failure',async()=>{
   await render({status:'idle',stage:'idle',last_request_rejection:'版本已变化，请选择重新切分，不复用旧执行计划',pending_materials:[]});
-  assert.match(document.body.textContent,/上次恢复请求未执行：旧计划版本不兼容，可在待处理材料中重新整理/);
+  assert.match(document.body.textContent,/上次请求使用了旧版计划，后台会按当前版本重新检查/);
   assert(!document.body.textContent.includes('当前批次需要处理下方的失败原因'));
   assert.equal(document.querySelectorAll('.import-error').length,0);
   assert.equal(button('继续整理').disabled,false);
@@ -91,9 +109,9 @@ test('an upgraded isolated parent keeps rebuild confirmation scoped to that pare
     {batch_id:'pipeline:isolated-parent',confirm:'REBUILD_PIPELINE_BATCH'});
 });
 
-test('runtime contract explains the hold and requires explicit rebuild confirmation',async()=>{
+test('legacy plan is retried automatically and targeted manual rebuild remains available',async()=>{
   await render(held('runtime_contract'));
-  assert.match(document.body.textContent,/重新校验不会迁移旧计划/);
+  assert.match(document.body.textContent,/后台会按当前版本重新检查/);
   assert(button('继续整理其他聊天'));assert(!button('重新校验并继续'));
   await click(button('查看重建确认'));
   assert(document.querySelector('#pipeline-rebuild-title').closest('dialog').open);
@@ -104,14 +122,14 @@ test('runtime contract explains the hold and requires explicit rebuild confirmat
 test('runtime contract in a top-level result still permits other chats to continue',async()=>{
   const value=held('runtime_contract');delete value.blocked_scopes;
   await render(value);
-  assert.match(document.body.textContent,/重新校验不会迁移旧计划/);
+  assert.match(document.body.textContent,/后台会按当前版本重新检查/);
   await click(button('继续整理其他聊天'));
   assert(requests.some(item=>item.url.endsWith('/next')));
   assert(!requests.some(item=>item.url.endsWith('/rebuild')));
 });
 test('ordinary repair still revalidates without silently rebuilding',async()=>{
   await render(held());
-  assert(!document.body.textContent.includes('重新校验不会迁移旧计划'));
+  assert(!document.body.textContent.includes('后台会按当前版本重新检查'));
   await click(button('重新校验并继续'));
   assert(requests.some(item=>item.url.endsWith('/next')));
   assert(!requests.some(item=>item.url.endsWith('/rebuild')));
@@ -137,12 +155,12 @@ test('image history stays collapsed and a paused batch still has its own recover
   await render({status:'blocked',stage:'blocked',failed_images:images,paused_batches:[
     {batch_id:'old-batch',reason:'每张输入图片必须恰有一份 image_transcriptions 转录'}]});
   assert.doesNotMatch(document.body.textContent,/image_transcriptions/);
-  assert.match(button('重试此批次').closest('p').textContent,/本批已暂停.*转录条数/);
+  assert.match(button('重试此批次').closest('p').textContent,/本批等待重试.*转录条数/);
 });
 test('each runtime hold is explained when ordinary and runtime repairs coexist',async()=>{
   const value=held();value.blocked_scopes.push({batch_id:'runtime-second',scope:'other',hold_status:'needs_repair',repair_kind:'runtime_contract',reason:'synthetic old version'});
   await render(value);
-  assert.match(document.body.textContent,/重新校验不会迁移旧计划/);
+  assert.match(document.body.textContent,/后台会按当前版本重新检查/);
   assert(button('重新校验并继续'));
 });
 
@@ -182,7 +200,7 @@ test('a delayed pre-skip poll cannot restore the completed batch or remove unrel
   await click(button('跳过本批，保留原话'));await click(button('确认跳过本批'));
   await act(async()=>{releasePoll();await wait();});
   assert.deepEqual([...document.querySelectorAll('.pending-material')].map(node=>node.getAttribute('aria-label')),['待办 18']);
-  assert(!document.body.textContent.includes('本批已暂停：synthetic failure'));
+  assert(!document.body.textContent.includes('本批等待重试：synthetic failure'));
   assert.match(document.body.textContent,/已跳过本批 8 条原话/);
   assert(!requests.some(item=>item.url.endsWith('/next')));
 });

@@ -96,7 +96,7 @@ def test_exactly_three_hundred_also_allows_a_curator_create():
     assert event['action'] == 'create' and event['source_message_ids'] == [3,4]
 
 
-def test_protected_low_capacity_error_retains_originals_without_writer_or_skip(settings, monkeypatch):
+def test_protected_low_capacity_creates_followup_without_rewriting_or_skipping(settings, monkeypatch):
     from fastapi.testclient import TestClient
     from serein.api.http import create_app
     old = _seed_base(settings, 299)
@@ -104,15 +104,14 @@ def test_protected_low_capacity_error_retains_originals_without_writer_or_skip(s
     ingest(settings, 2)
     calls = _api_outputs(settings,monkeypatch,lambda request:None)
     result = asyncio.run(p.advance(settings.database,include_recent=True))
-    assert result['status'] == 'retained' and 'cannot safely create a follow-up Event' in result['reason']
-    assert [request['role'] for request in calls] == ['track_router'] + ['event_curator'] * 3
+    assert result['status'] == 'processed' and result['events'] == 1 and result['pending'] == 0
+    assert [request['role'] for request in calls] == list(p.ROLES)
     client = TestClient(create_app(settings,token='synthetic',live=True),headers={'Authorization':'Bearer synthetic'})
-    pending, = client.get('/v1/pipeline/status').json()['pending_materials']
-    assert 'cannot safely create a follow-up Event' in pending['reason'] and pending['status'] == 'open'
+    assert client.get('/v1/pipeline/status').json()['pending_materials'] == []
     with Store(settings.database,read_only=True) as store:
         assert dict(store.conn.execute('SELECT * FROM fact_events WHERE item_id=?',(old['item_id'],)).fetchone()) == old
-        assert store.conn.execute('SELECT count(*) FROM fact_events').fetchone()[0] == 1
-        assert not store.conn.execute('SELECT 1 FROM raw_processing WHERE raw_id IN (3,4)').fetchone()
+        assert store.conn.execute('SELECT count(*) FROM fact_events').fetchone()[0] == 2
+        assert store.conn.execute("SELECT count(*) FROM raw_processing WHERE raw_id IN (3,4) AND outcome='settled'").fetchone()[0] == 2
 
 
 def _seed_base(settings, remaining):
@@ -206,30 +205,86 @@ def test_three_hundred_remaining_still_appends_and_preserves_settings(settings):
         assert current['title'] == old['title'] and current['recallable'] == old['recallable']
 
 
+@pytest.mark.parametrize('corrected', [False, True])
+def test_valid_paragraph_one_character_over_remaining_space_becomes_its_own_event(settings, corrected):
+    from serein.compat.events import Events
+    from serein.deployment import save_settings
+    from test_incremental_material_handoff import _annotate, _material
+    old = _seed_base(settings, 300)
+    if corrected:
+        Events(settings.database).edit(old['item_id'], old['updated_at'], title='Book club meeting')
+        save_settings(settings.database, {'pipeline': {'material_review_enabled': True}})
+        with Store(settings.database, read_only=True) as store:
+            old = dict(store.conn.execute("SELECT * FROM fact_events WHERE status='active'").fetchone())
+    ingest(settings, 2)
+    text = 'Next meeting ' + 'x' * (301 - len('We agreed to Next meeting '))
+    with Store(settings.database) as store:
+        store.conn.execute("UPDATE raw_events SET text=? WHERE source_event_id='u2'", (text,))
+    writers = []
+
+    async def runner(role, request):
+        output = output_for(role, request)
+        if corrected and role == 'event_curator':
+            _annotate(output, [_material(i) for i in (3, 4)])
+        if role == 'event_writer':
+            assert request['writer_mode'] == 'append'
+            assert len(output['event_draft']) == 301
+            output['title'] = ''
+            writers.append(request)
+        return output
+
+    result = asyncio.run(p.advance(settings.database, include_recent=True, runner=runner))
+    assert result['events'] == 1 and result['processed_originals'] == 2 and len(writers) == 1
+    with Store(settings.database, read_only=True) as store:
+        active = {row['item_id']: dict(row) for row in store.conn.execute(
+            "SELECT * FROM fact_events WHERE status='active'")}
+        assert active.pop(old['item_id']) == old
+        new, = active.values()
+        assert new['body'] == 'We agreed to ' + text
+        assert new['title'] == old['title'] and new['recallable'] == old['recallable']
+        assert {row[0] for row in store.conn.execute(
+            'SELECT message_id FROM fact_event_sources WHERE item_id=?', (new['item_id'],))} == {'u2', 'a2'}
+        details = json.loads(store.conn.execute(
+            'SELECT details_json FROM pipeline_event_details WHERE event_id=?', (new['item_id'],)).fetchone()[0])
+        assert details['capacity_recovery']['base_event_id'] == old['item_id']
+        if corrected:
+            assert details['material_snapshot']['source_materials'] == [_material(i) for i in (3, 4)]
+            assert not details['material_snapshot'].get('unreviewed_source_message_ids')
+
+
 @pytest.mark.parametrize('remaining', [1, 10, 149, 150, 299])
 @pytest.mark.parametrize('kind', ['disabled', 'forked', 'unselected_manual', 'stable_old_sources'])
-def test_small_capacity_cannot_bypass_protected_source_boundary(remaining, kind):
+def test_small_capacity_preserves_old_ownership_and_runs_independent_new_sources(remaining, kind):
     stable = (1, 2, 3, 4) if kind in ('unselected_manual', 'stable_old_sources') else (3, 4)
     component, proposal = case(stable=stable, opt_in=kind != 'disabled',
                                manual=kind == 'unselected_manual')
     component['base_event_candidates'][0]['body'] = 'x' * (1500 - 2 - remaining)
     if kind == 'forked':
         component['base_event_candidates'][0]['forked'] = True
-    with pytest.raises(ValueError, match='cannot safely create a follow-up Event'):
-        latest.normalize_event_curator_output(proposal, component)
+    if kind in ('disabled', 'forked'):
+        event, = latest.normalize_event_curator_output(proposal, component)['events']
+        assert event['action'] == 'create' and event['base_event_ids'] == []
+        assert event['source_message_ids'] == [3, 4]
+    else:
+        with pytest.raises(ValueError, match='cannot safely create a follow-up Event'):
+            latest.normalize_event_curator_output(proposal, component)
 
 
 @pytest.mark.parametrize('remaining', [1, 10, 149, 150, 299])
 @pytest.mark.parametrize('action', ['rewrite', 'merge'])
-def test_small_capacity_base_cannot_be_rewritten_or_merged(remaining, action):
+def test_small_capacity_reorganization_keeps_old_bases_and_creates_new_material(remaining, action):
     component, proposal = case(stable=(5, 6), action=action)
     base = component['base_event_candidates'][0]
     base.update(protected=False, body='x' * (1500 - 2 - remaining))
     if action == 'merge':
         component['base_event_candidates'].append({
             **base, 'event_id': 'manual-other', 'body': 'Second body', 'source_message_ids': [3, 4]})
-    with pytest.raises(ValueError, match='容量.*只作背景'):
-        latest.normalize_event_curator_output(proposal, component)
+    before = copy.deepcopy(component)
+    event, = latest.normalize_event_curator_output(proposal, component)['events']
+    assert event['action'] == 'create' and event['base_event_ids'] == []
+    assert event['source_message_ids'] == [5, 6]
+    assert event['capacity_recovery']['requested_action'] == action
+    assert component == before
 
 
 @pytest.mark.parametrize('remaining', [1, 10, 149, 150, 299])
@@ -248,8 +303,8 @@ def test_capacity_rollover_needs_new_primary_evidence(remaining):
 def test_unfinished_frozen_append_request_recovers_to_followup(settings, monkeypatch, remaining, legacy_request):
     old = _seed_base(settings, remaining)
     ingest(settings, 2)
-    # Old request shape at the current runtime; actual older revisions still
-    # require the existing explicit rebuild, exercised separately below.
+    # Exercise each request shape. A prior runtime of the same task format
+    # resumes automatically, exercised separately below.
     with monkeypatch.context() as legacy:
         legacy.setattr(latest, 'EVENT_APPEND_MIN_REMAINING_CHARS', 1)
         task = asyncio.run(p.advance(settings.database, include_recent=True))
@@ -290,7 +345,7 @@ def test_unfinished_frozen_append_request_recovers_to_followup(settings, monkeyp
         assert store.conn.execute("SELECT count(*) FROM fact_events WHERE status='active'").fetchone()[0] == 2
 
 
-def test_old_runtime_needs_explicit_rebuild_before_near_full_followup(settings, monkeypatch):
+def test_same_contract_old_runtime_resumes_near_full_followup_automatically(settings, monkeypatch):
     old = _seed_base(settings, 10)
     ingest(settings, 2)
     with monkeypatch.context() as legacy:
@@ -314,15 +369,10 @@ def test_old_runtime_needs_explicit_rebuild_before_near_full_followup(settings, 
             store.conn.execute('UPDATE pipeline_jobs SET request_json=? WHERE id=?',
                                (json.dumps(request), row['id']))
 
-    async def forbidden(*args):
-        raise AssertionError('An old runtime must be held before model calls')
-
-    held = asyncio.run(p.advance(settings.database, include_recent=True, runner=forbidden))
-    assert held['status'] == 'needs_repair' and held['repair_kind'] == 'runtime_contract'
-    asyncio.run(recovery.rebuild(settings.database, batch_id, 'REBUILD_PIPELINE_BATCH'))
     writers = []
 
     async def runner(role, request):
+        assert role == 'event_writer'
         if role == 'event_writer':
             writers.append(request)
             assert request['writer_mode'] == 'create'

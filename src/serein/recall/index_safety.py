@@ -1,9 +1,4 @@
-"""One durable, fail-closed budget for indexing and explicit preparation.
-
-The OS lock covers request AND persistence, across threads/processes. Reserve an
-attempt before work; an interrupted operation requires human recovery rather than
-replaying a possibly billed request. Nested fills share the outer operation.
-"""
+"""Serialize index work and persist retry timing across processes and restarts."""
 from contextvars import ContextVar
 from contextlib import closing
 from functools import wraps
@@ -13,8 +8,8 @@ from uuid import uuid4
 
 from ..core.store import Store, encode
 from ..file_lock import exclusive_lock
+from ..background_retry import retry_delay
 
-MAX_ATTEMPTS = 3
 NAME = 'embedding_index_safety'
 _active = ContextVar('embedding_index_operation', default=None)
 
@@ -24,13 +19,15 @@ class IndexBlocked(ValueError):
 
 
 def _initial():
-    return dict(status='ready', attempts=0, max_attempts=MAX_ATTEMPTS,
-                retry_at=None, reason=None, recovery_token=None)
+    return dict(status='ready', attempts=0, max_attempts=None,
+                retry_at=None, reason=None, recovery_token=None, retry_policy='automatic')
 
 
 def _read(store):
     row = store.conn.execute('SELECT value_json FROM background_state WHERE name=?', (NAME,)).fetchone()
-    return json.loads(row[0]) if row else _initial()
+    state = json.loads(row[0]) if row else _initial()
+    state.update(max_attempts=None, retry_policy='automatic')
+    return state
 
 
 def _write(store, state):
@@ -53,7 +50,7 @@ def resume_index(database, expected_token):
         with _lock(database), Store(database) as store:
             with store.transaction(immediate=True):
                 state = _read(store)
-                if state['recovery_token'] != expected_token or state['status'] not in ('paused', 'running'):
+                if state['recovery_token'] != expected_token or state['status'] not in ('paused', 'running', 'backoff'):
                     raise IndexBlocked('Index recovery state changed; refresh status')
                 # Acquiring the OS lock proves a running marker is abandoned.
                 state = _initial()
@@ -64,22 +61,11 @@ def resume_index(database, expected_token):
 
 
 def _target(settings):
-    """Hash only non-secret identity; config changes cannot reset a failed budget."""
+    """Compare configuration fingerprints without persisting model credentials."""
     import hashlib
     import sqlite3
-    from ..deployment import read_settings
-    public = read_settings(settings.database, public=True)
-    assigned = public.get('assignments', {}).get('embedding')
-    selected = []
-    for upstream in public.get('upstreams', []):
-        for entry in upstream.get('models', []):
-            model = {'id': entry, 'upstream_model': entry} if isinstance(entry, str) else entry
-            if model.get('id') == assigned:
-                selected.append({
-                    'base_url': upstream.get('base_url'),
-                    'protocol': upstream.get('protocol'),
-                    **{key: model.get(key) for key in ('id', 'upstream_model', 'dimension', 'query_instruction', 'document_instruction', 'tokenizer')},
-                })
+    from ..deployment import task_model
+    selected = task_model(settings.database, 'embedding')
     profile = {}
     if settings.index and settings.index.is_file():
         try:
@@ -87,7 +73,7 @@ def _target(settings):
                 profile = dict(conn.execute("SELECT key,value FROM settings WHERE key LIKE 'embedding_%'"))
         except sqlite3.Error:
             profile = {'invalid': True}
-    return hashlib.sha256(encode([str(settings.index), settings.embedding.get('endpoint'), assigned, selected, profile]).encode()).hexdigest()
+    return hashlib.sha256(encode([str(settings.index), settings.embedding, selected, profile]).encode()).hexdigest()
 
 
 def guarded_index(function):
@@ -101,24 +87,19 @@ def guarded_index(function):
                 with Store(database) as store:
                     state = _read(store)
                     if state['status'] == 'running':
-                        state.update(status='paused', reason='interrupted_operation', retry_at=None)
+                        state.update(status='backoff', reason='interrupted_operation',
+                                     retry_at=time.time() + retry_delay(state['attempts']))
                         _write(store, state)
                     if state['status'] == 'paused':
-                        raise IndexBlocked('Indexing paused; inspect status and explicitly recover')
-                    operation = function.__module__ + '.' + function.__name__
-                    if background_poll and state['status'] == 'backoff' and state.get('operation') != operation:
-                        raise IndexBlocked('Waiting for the original index operation to retry')
-                    target = _target(settings)
-                    if state['status'] == 'backoff' and (state.get('operation') != operation or state.get('target') != target):
-                        state.update(status='paused', reason='index_configuration_changed', retry_at=None)
+                        state.update(status='backoff', retry_at=time.time(), retry_policy='automatic')
                         _write(store, state)
-                        raise IndexBlocked('A failed index operation requires recovery before another entry point')
+                    operation = function.__module__ + '.' + function.__name__
+                    target = _target(settings)
+                    if state['status'] == 'backoff' and state.get('target') != target:
+                        state.update(retry_at=time.time(), reason='index_configuration_changed')
+                        _write(store, state)
                     if state['retry_at'] and time.time() < state['retry_at']:
                         raise IndexBlocked('Index retry backoff is active')
-                    if state['attempts'] >= MAX_ATTEMPTS:
-                        state.update(status='paused', reason='attempt_limit', retry_at=None)
-                        _write(store, state)
-                        raise IndexBlocked('Index attempt limit reached')
                     state.pop('provider_http_status', None)
                     state.update(status='running', attempts=state['attempts'] + 1,
                                  operation=operation, target=target,
@@ -135,8 +116,9 @@ def guarded_index(function):
                         transient = transient or isinstance(error, (httpx.TimeoutException, httpx.NetworkError))
                     except ImportError:
                         pass
-                    retry = transient and state['attempts'] < MAX_ATTEMPTS
-                    delay = max(5 * 2 ** (state['attempts'] - 1), getattr(error, "retry_after", None) or 0) if transient else 0
+                    delay = retry_delay(state['attempts'], error)
+                    if not transient:
+                        delay = max(21600, delay)
                     reason = 'transient_provider_error' if transient else 'index_configuration_or_contract_error'
                     if isinstance(error, EmbeddingSetupError):
                         reason = error.reason
@@ -144,9 +126,8 @@ def guarded_index(function):
                         reason = 'embedding_invalid_response'
                     elif isinstance(error, (EmbeddingPermanentError, EmbeddingTransientError)) and getattr(error, 'status_code', None):
                         state['provider_http_status'] = error.status_code
-                    state.update(status='backoff' if retry else 'paused',
-                                 retry_at=time.time() + delay if retry else None,
-                                 reason=reason)
+                    state.update(status='backoff', retry_at=time.time() + delay,
+                                 reason=reason, retry_policy='automatic')
                     with Store(database) as store:
                         _write(store, state)
                     # Never persist/log exception text, URLs, response bodies or inputs.

@@ -31,7 +31,7 @@ def check_response(response):
     """No response body or request URL is included in errors."""
     if response.status_code == 200:
         return
-    if response.status_code in (429, 500, 502, 503, 504):
+    if response.status_code in (408, 429, 500, 502, 503, 504):
         import math
         from datetime import datetime, timezone
         from email.utils import parsedate_to_datetime

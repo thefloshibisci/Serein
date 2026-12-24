@@ -106,11 +106,21 @@ def test_followup_cannot_leak_from_stopped_pass_to_later_tick(settings,terminal)
             asyncio.run(work_tasks.execute(db,'pipeline',stopped))
     else:
         asyncio.run(work_tasks.execute(db,'pipeline',stopped))
-    assert not work_tasks.poll_work(db)
+    queued=work_tasks.poll_work(db)
+    if terminal in ('error','cancel'):
+        assert len(queued)==1 and queued[0]['arguments']=={'_automatic_recovery':True}
+        assert not queued[0].get('followup_arguments')
+    else:
+        assert not queued
     async def quiet():
         return {'status':'settled_today'}
-    asyncio.run(work_tasks.execute(db,'pipeline',quiet))
-    assert not work_tasks.poll_work(db)
+    if queued:
+        asyncio.run(work_tasks.execute(db,'pipeline',quiet,queued_id=queued[0]['run_id']))
+        # A delayed error retry remains queued until its due time.
+        assert all(not item.get('followup_arguments') for item in work_tasks.poll_work(db))
+    else:
+        asyncio.run(work_tasks.execute(db,'pipeline',quiet))
+        assert not work_tasks.poll_work(db)
 
 
 def test_0300_producer_and_settlement_share_whole_envelopes(settings,monkeypatch):
@@ -182,22 +192,27 @@ def test_route_failure_budget_holds_scope_across_restart_new_raw_and_budget(sett
     for _ in range(2):asyncio.run(p.flush_routes(settings.database))
     assert len(calls)==3
     with Store(settings.database,read_only=True) as store:
-        paused=store.conn.execute("SELECT * FROM pipeline_batches WHERE status='waiting_materials'").fetchone()
+        paused=store.conn.execute("SELECT * FROM pipeline_batches WHERE status='retry_wait'").fetchone()
         assert paused and store.conn.execute('SELECT failures FROM pipeline_job_failures').fetchone()[0]==3
         assert store.conn.execute('SELECT count(*) FROM pipeline_attempts').fetchone()[0]==3
         assert store.conn.execute('SELECT count(*) FROM raw_processing').fetchone()[0]==0
     seed(settings,session='other',start=Clock.value-timedelta(hours=2),count=1)
     assert asyncio.run(p.advance(settings.database,include_recent=True,runner=synthetic_runner))['events']==1
-    p.retry_batch(settings.database,paused['id'])
-    # Manual recovery uses exactly the old producer request, despite smaller budget.
+    Clock.value+=timedelta(hours=1)
+    # The background retry reuses the original producer request and its ledger.
     calls=api(settings,monkeypatch,lambda r:output_for(r['role'],r))
     asyncio.run(p.flush_routes(settings.database))
-    assert len(calls)==2
+    original_requests=[r for r in calls if r['batch_id']==paused['id']]
+    assert [[m['id'] for m in r['messages']] for r in original_requests]==[list(range(1,11)),list(range(11,15))]
+    # The transport fixture ran the clock forward another 22 minutes. Only in
+    # that case is the second dialogue already quiet long enough for routing.
+    additional=[m['id'] for r in calls if r['batch_id']!=paused['id'] for m in r['messages']]
+    assert additional==(list(range(15,29)) if bad=='transport' else [])
     with Store(settings.database,read_only=True) as store:
         assert store.conn.execute('SELECT status FROM pipeline_batches WHERE id=?',(paused['id'],)).fetchone()[0]=='routed'
 
 
-def test_repair_is_scope_hold_and_schedule_never_reports_completion(settings,monkeypatch):
+def test_repair_recovers_automatically_and_keeps_other_windows_moving(settings,monkeypatch):
     seed(settings)
     calls=api(settings,monkeypatch,lambda r:output_for(r['role'],r))
     p.initialize(settings.database)
@@ -205,17 +220,13 @@ def test_repair_is_scope_hold_and_schedule_never_reports_completion(settings,mon
     p.mark_needs_repair(settings.database,batch,p.RoutingRecoveryError('missing proof'))
     seed(settings,session='other',start=Clock.value-timedelta(hours=2),count=1)
     assert asyncio.run(p.scheduled_advance(settings.database))['events']==1
-    assert asyncio.run(p.scheduled_advance(settings.database))['status']=='needs_repair'
-    assert all(r['role']!='track_router' or r['messages'][0]['original_session_id']=='other' for r in calls)
-    p.initialize(settings.database)
-    client=TestClient(create_app(settings,token='test',live=True),headers={'Authorization':'Bearer test'})
-    hold=client.get('/v1/pipeline/status').json()['blocked_scopes'][0]
-    assert hold['batch_id']==batch['id'] and hold['hold_status']=='needs_repair'
+    assert asyncio.run(p.scheduled_advance(settings.database))['events']==1
+    assert asyncio.run(p.scheduled_advance(settings.database))['status']=='current'
     with Store(settings.database,read_only=True) as store:
-        assert store.conn.execute('SELECT completed FROM pipeline_schedule').fetchone()[0]==0
-        assert store.conn.execute('SELECT count(*) FROM raw_processing WHERE raw_id<=14').fetchone()[0]==0
-    result=asyncio.run(p.advance(settings.database,include_recent=True,runner=synthetic_runner,retry_repair=True))
-    assert result['events']==1
+        assert store.conn.execute('SELECT status FROM pipeline_batches WHERE id=?',(batch['id'],)).fetchone()[0]=='superseded_repair'
+        assert store.conn.execute('SELECT count(*) FROM raw_processing WHERE raw_id<=14').fetchone()[0]==2
+        assert store.conn.execute('SELECT completed FROM pipeline_schedule').fetchone()[0]==1
+    assert {r['messages'][0]['original_session_id'] for r in calls if r['role']=='track_router'}=={'edge','other'}
 
 
 def test_successful_router_prefix_is_reused_after_pause(settings,monkeypatch):
@@ -227,9 +238,9 @@ def test_successful_router_prefix_is_reused_after_pause(settings,monkeypatch):
     asyncio.run(p.flush_routes(settings.database))
     assert len(calls)==4
     with Store(settings.database,read_only=True) as store:
-        row=store.conn.execute("SELECT * FROM pipeline_batches WHERE status='waiting_materials'").fetchone()
+        row=store.conn.execute("SELECT * FROM pipeline_batches WHERE status='retry_wait'").fetchone()
         successful=store.conn.execute('SELECT output_json FROM pipeline_jobs WHERE output_json IS NOT NULL').fetchone()[0]
-    p.retry_batch(settings.database,row['id'])
+    Clock.value+=timedelta(hours=1)
     calls=api(settings,monkeypatch,lambda r:output_for(r['role'],r))
     asyncio.run(p.flush_routes(settings.database))
     assert len(calls)==1 and calls[0]['messages'][0]['id']==11
@@ -275,7 +286,7 @@ def test_route_only_explicit_rebuild_preserves_watermark_and_old_jobs(settings,m
         assert store.conn.execute('SELECT count(*) FROM raw_events').fetchone()[0]==14
 
 
-def test_upgrade_cannot_charge_or_reset_backoff_budget(settings,monkeypatch):
+def test_upgrade_preserves_frozen_input_and_backoff_ledger(settings,monkeypatch):
     seed(settings)
     def broken(r):raise OSError('synthetic failure')
     calls=api(settings,monkeypatch,broken)
@@ -283,14 +294,16 @@ def test_upgrade_cannot_charge_or_reset_backoff_budget(settings,monkeypatch):
     with Store(settings.database,read_only=True) as store:
         snapshot=store.conn.execute("SELECT input_json FROM pipeline_batches WHERE status='retry_wait'").fetchone()[0]
     monkeypatch.setattr(p,'runtime_revision',lambda:'upgraded')
-    Clock.value+=timedelta(hours=1)
     asyncio.run(p.flush_routes(settings.database))
     assert len(calls)==1
+    Clock.value+=timedelta(hours=1)
+    asyncio.run(p.flush_routes(settings.database))
+    assert len(calls)==2
     with Store(settings.database,read_only=True) as store:
-        row=store.conn.execute("SELECT * FROM pipeline_batches WHERE status='needs_repair'").fetchone()
+        row=store.conn.execute("SELECT * FROM pipeline_batches WHERE status='retry_wait'").fetchone()
         assert row['input_json']==snapshot
-        assert store.conn.execute('SELECT failures FROM pipeline_job_failures').fetchone()[0]==1
-        assert store.conn.execute('SELECT count(*) FROM pipeline_attempts').fetchone()[0]==1
+        assert store.conn.execute('SELECT failures FROM pipeline_job_failures').fetchone()[0]==2
+        assert store.conn.execute('SELECT count(*) FROM pipeline_attempts').fetchone()[0]==2
 
 
 def test_incremental_start_uses_exact_producer_frame_not_newer_card(settings,monkeypatch):
@@ -310,7 +323,7 @@ def test_incremental_start_uses_exact_producer_frame_not_newer_card(settings,mon
 
 
 @pytest.mark.parametrize('missing_anchors',[False,True])
-def test_gap_start_never_reanchors_future_prose_or_reroutes_on_continue(settings,monkeypatch,missing_anchors):
+def test_gap_start_reroutes_unsettled_prefix_without_future_prose(settings,monkeypatch,missing_anchors):
     seed(settings)
     calls=api(settings,monkeypatch,lambda r:output_for(r['role'],r))
     asyncio.run(p.flush_routes(settings.database))
@@ -320,22 +333,17 @@ def test_gap_start_never_reanchors_future_prose_or_reroutes_on_continue(settings
         row=store.conn.execute('SELECT * FROM pipeline_tracks').fetchone()
         card=json.loads(row['card_json']);card['throughline']='FUTURE MUST NOT BE REANCHORED'
         if missing_anchors:card.pop('recent_source_message_ids')
-        encoded=encode(card)
-        store.conn.execute('UPDATE pipeline_tracks SET card_json=?',(encoded,))
+        store.conn.execute('UPDATE pipeline_tracks SET card_json=?',(encode(card),))
     before=len(calls)
     asyncio.run(p.flush_routes(settings.database))
-    assert len(calls)==before
-    hold=p.scope_holds(settings.database)[0]
-    assert hold['hold_status']=='needs_repair'
-    assert 'historical pre-routing' in hold['reason']
-    assert asyncio.run(p.advance(settings.database,include_recent=True,retry_repair=True))['status']=='needs_repair'
-    assert len(calls)==before
+    assert len(calls)>before
+    assert all('FUTURE MUST NOT BE REANCHORED' not in request['prompt'] for request in calls[before:])
+    assert not p.scope_holds(settings.database)
     with Store(settings.database,read_only=True) as store:
-        assert store.conn.execute('SELECT card_json FROM pipeline_tracks').fetchone()[0]==encoded
         assert store.conn.execute('SELECT count(*) FROM raw_processing').fetchone()[0]==0
 
 
-def test_partial_unit_continue_cannot_create_model_jobs_without_rebuild(settings,monkeypatch):
+def test_partial_unit_automatically_replays_the_complete_unsettled_prefix(settings,monkeypatch):
     seed(settings)
     calls=api(settings,monkeypatch,lambda r:output_for(r['role'],r))
     asyncio.run(p.flush_routes(settings.database))
@@ -344,12 +352,11 @@ def test_partial_unit_continue_cannot_create_model_jobs_without_rebuild(settings
         store.conn.execute('DELETE FROM pipeline_route_provenance WHERE raw_id=1')
     before=len(calls)
     asyncio.run(p.flush_routes(settings.database))
-    hold=p.scope_holds(settings.database)[0]
-    assert hold['hold_status']=='needs_repair'
-    assert asyncio.run(p.advance(settings.database,include_recent=True,retry_repair=True))['status']=='needs_repair'
-    assert len(calls)==before
+    assert len(calls)>before
+    assert not p.scope_holds(settings.database)
     with Store(settings.database,read_only=True) as store:
-        assert store.conn.execute('SELECT count(*) FROM pipeline_jobs WHERE batch_id=?',(hold['batch_id'],)).fetchone()[0]==0
+        assert store.conn.execute('SELECT count(*) FROM pipeline_routes').fetchone()[0]==14
+        assert store.conn.execute('SELECT count(*) FROM raw_processing').fetchone()[0]==0
 
 
 def test_router_frame_hash_and_predecessor_state_are_verified(settings,monkeypatch):
@@ -390,17 +397,18 @@ def test_scope_head_gate_applies_to_recheck_resume_and_daytime(settings,monkeypa
     assert not calls
 
 
-def test_backfilled_older_timestamp_never_reads_future_track_card(settings,monkeypatch):
+def test_backfilled_older_timestamp_recovers_pre_routing_state(settings,monkeypatch):
     seed(settings)
     calls=api(settings,monkeypatch,lambda r:output_for(r['role'],r))
     asyncio.run(p.flush_routes(settings.database))
     before=len(calls)
     seed(settings,start=Clock.value.replace(hour=2,minute=42),count=5)
     asyncio.run(p.flush_routes(settings.database))
-    assert len(calls)==before
-    hold=p.scope_holds(settings.database)[0]
-    assert hold['hold_status']=='needs_repair' and 'historical pre-routing' in hold['reason']
-    assert asyncio.run(p.scheduled_advance(settings.database))['status']=='needs_repair'
+    assert len(calls)>before
+    assert not p.scope_holds(settings.database)
+    with Store(settings.database,read_only=True) as store:
+        for request in calls[before:]:
+            p.track_state.assert_before(store,request['active_tracks'],request['messages'][0]['id'])
 
 
 def test_candidate_selection_replay_keeps_complete_predecessor_state(settings,monkeypatch):
@@ -455,7 +463,7 @@ def test_status_cannot_reuse_old_completion_over_scope_hold(settings,monkeypatch
     visible=client.get('/v1/pipeline/status').json()
     assert visible['status']=='blocked' and visible['stage']=='blocked'
     assert visible['blocked_scopes'][0]['batch_id']==batch['id']
-    assert asyncio.run(p.scheduled_advance(settings.database))['status']=='needs_repair'
+    assert asyncio.run(p.scheduled_advance(settings.database))['status']=='processed'
     with Store(settings.database,read_only=True) as store:
         assert store.conn.execute('SELECT completed FROM pipeline_schedule').fetchone()[0]==0
-    assert not calls
+    assert calls

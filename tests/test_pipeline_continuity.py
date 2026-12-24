@@ -318,7 +318,7 @@ def test_compact_curator_does_not_add_a_second_bridge_owner():
     assert plan['events'][1]['source_message_ids'] == [2, 3]
 
 
-def test_shared_bridge_protection_defers_both_joint_events():
+def test_protected_predecessor_leaves_both_new_joint_events_runnable():
     messages = [
         {'id': 1, 'track_id': 'a', 'session_id': 1, 'role': 'user',
          'content': 'Check the notebook cover.', 'created_at': '2026-01-01T00:00:00Z'},
@@ -352,5 +352,7 @@ def test_shared_bridge_protection_defers_both_joint_events():
                                                           'quote': 'label can be blue'}]}],
                             'dispositions': [], 'continuations': []}}
     plan = normalize_event_curator_output(proposal, component)
-    assert plan['events'] == []
-    assert set(plan['defer_source_message_ids']) == {1, 2, 3}
+    assert [event['action'] for event in plan['events']] == ['create', 'create']
+    assert [event['base_event_ids'] for event in plan['events']] == [[], []]
+    assert [event['source_message_ids'] for event in plan['events']] == [[1, 2], [2, 3]]
+    assert plan['defer_source_message_ids'] == []

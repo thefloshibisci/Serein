@@ -63,7 +63,7 @@ def test_busy_poll_preserves_queue_and_never_replays_claimed_work(settings, monk
         asyncio.run(work_tasks.run(settings))
     assert events == ['poll', .5, 'poll', ('running', task['run_id']), .5, 'poll', .5]
     execute.assert_awaited_once()
-    assert work_tasks.status(db, 'pipeline')['status'] == ('failed' if fail_after_claim else 'completed')
+    assert work_tasks.status(db, 'pipeline')['status'] == ('queued' if fail_after_claim else 'completed')
 
 
 @pytest.mark.parametrize('code', [sqlite3.SQLITE_LOCKED, sqlite3.SQLITE_BUSY_SNAPSHOT])

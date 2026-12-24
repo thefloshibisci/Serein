@@ -62,7 +62,7 @@ def freeze(database, batch, data):
     return True
 
 
-async def advance(database, batch, data, runner):
+async def advance(database, batch, data, runner, *, scheduled=False):
     from . import pipeline as p
     routed=p.validate_routing_result(data,data.get('routing_result'))
     if p._component_signature(data['components'])!=p._component_signature(p.components(database,data,routed,include_materials=False)):
@@ -75,6 +75,7 @@ async def advance(database, batch, data, runner):
         if not store.conn.execute('SELECT 1 FROM pipeline_batches b WHERE b.id=? AND '+p.SCOPE_HEAD, (batch['id'],)).fetchone():
             raise p.RoutingRecoveryError('Isolation parent is not the scope head')
     results = []
+    retries = []
     for entry in data['isolated_groups']:
         with Store(database, read_only=True) as store:
             row = store.conn.execute('SELECT * FROM pipeline_batches WHERE id=?', (entry['batch_id'],)).fetchone()
@@ -96,29 +97,32 @@ async def advance(database, batch, data, runner):
             with Store(database) as store, store.transaction(immediate=True):
                 woke = store.conn.execute("UPDATE pipeline_batches SET status='pending',result_json=NULL "
                     "WHERE id=? AND status='retry_wait' AND julianday(json_extract(result_json,'$.next_retry_at'))"
-                    "<=julianday(?)", (child['id'], now())).rowcount
+                    "<=julianday(?)", (child['id'], p.datetime.now(p.timezone.utc).isoformat())).rowcount
             if woke:
                 child.update(status='pending', result_json=None)
         if child['status'] == 'pending':
             try:
-                result = await p._advance_frozen(database, runner=runner, _isolated_batch=child)
+                result = await p._advance_frozen(database, runner=runner, _isolated_batch=child, scheduled=scheduled)
             except p.StageOutputError as error:
                 result = {'status': 'pending', 'reason': str(error), 'group_local_failure': True}
         else:
             result = json.loads(child['result_json'] or '{}')
         results.append({'batch_id': child['id'], **result})
         if result.get('status') == 'retry_wait':
-            waiting = {**result, 'batch_id': batch['id'], 'waiting_child': child['id']}
-            with Store(database) as store, store.transaction(immediate=True):
-                store.conn.execute("UPDATE pipeline_batches SET status='retry_wait',result_json=? "
-                                   "WHERE id=? AND status='pending'", (encode(waiting), batch['id']))
-            return waiting
+            retries.append({**result, 'batch_id': batch['id'], 'waiting_child': child['id']})
+            continue
         if result.get('status') == 'awaiting_agent':
             return result
-        if child['status'] != 'done' and result.get('status') not in ('processed', 'current') and not result.get('group_local_failure'):
+        if child['status'] != 'done' and result.get('status') not in ('processed', 'current','retained') and not result.get('group_local_failure'):
             # Global/config/route/media failures keep their boundary. Never
             # reinterpret them as group-local output failures on replay.
             return hold(database, batch, results)
+    if retries:
+        waiting=min(retries,key=lambda retry:retry['next_retry_at'])
+        with Store(database) as store, store.transaction(immediate=True):
+            store.conn.execute("UPDATE pipeline_batches SET status='retry_wait',result_json=? "
+                               "WHERE id=? AND status='pending'", (encode(waiting), batch['id']))
+        return waiting
     with Store(database) as store, store.transaction(immediate=True):
         states = [store.conn.execute('SELECT status,result_json FROM pipeline_batches WHERE id=?',
                                     (e['batch_id'],)).fetchone() for e in data['isolated_groups']]
@@ -137,6 +141,10 @@ async def advance(database, batch, data, runner):
                     'bridge_only_skips','curator_omission_deferrals','image_deferrals','missing_images'):
             result[key]=[entry for r in receipts for entry in r.get(key,[])]
         result['retained_materials']=bool(pending)
+        if waiting:
+            deadlines=[receipt['next_retry_at'] for receipt in receipts if receipt.get('next_retry_at')]
+            if deadlines:
+                result.update(next_retry_at=min(deadlines),configuration_signature=p.recovery_configuration(database))
         if result['events']:
             note=f"同批已保存 {result['events']} 条事件"
             for e in data['isolated_groups']:
@@ -149,8 +157,10 @@ async def advance(database, batch, data, runner):
 
 
 def hold(database, batch, results):
+    from . import pipeline as p
     result = {'status': 'retained', 'batch_id': batch['id'], 'groups': results,
-              'reason': 'Isolation stopped at a non-local failure; resume its retained material first'}
+              'reason': '后台将按未完成的原话重新规划。', 'automatic_replan':True,
+              'next_retry_at': (p.datetime.now(p.timezone.utc)+p.timedelta(minutes=1)).isoformat()}
     with Store(database) as store:
         store.conn.execute("UPDATE pipeline_batches SET status='paused_failure',result_json=? WHERE id=?", (encode(result), batch['id']))
     return result

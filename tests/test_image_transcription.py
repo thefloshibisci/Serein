@@ -367,7 +367,7 @@ def test_agent_continues_with_original_text_after_image_failures(settings):
         assert text in store.conn.execute('SELECT body FROM fact_events').fetchone()[0]
 
 
-def test_durable_image_queue_recovers_with_bounded_delayed_retry(settings, monkeypatch):
+def test_durable_image_queue_recovers_with_delayed_retry_past_four_failures(settings, monkeypatch):
     import httpx
     from serein import work_tasks as tasks
     from serein.chat_archive import archive_user_turn
@@ -396,7 +396,8 @@ def test_durable_image_queue_recovers_with_bounded_delayed_retry(settings, monke
             stamp = queued['next_attempt_at'] + 1
             monkeypatch.setattr(tasks.time, 'time', lambda: stamp)
         else:
-            assert queued['status'] == 'failed'
+            assert queued['status'] == 'queued'
+            assert queued['next_attempt_at'] > tasks.time.time()
     assert len(calls) == 4
 
 

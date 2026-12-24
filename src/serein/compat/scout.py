@@ -12,7 +12,7 @@ from .germany.narrative_scan import NarrativeScout
 from .germany.narrative_http import NarrativeHTTP
 from .narrative_cleanup import cleanup_retired_bindings
 from ..core.notebook import resolve_entry
-from ..core.store import Store
+from ..core.store import Store, encode
 
 
 class StoreCalls:
@@ -137,11 +137,36 @@ class Scout(NarrativeScout):
         return changes
 
     async def run_due(self, current=None):
+        from .. import background_retry as retry
+        from ..deployment import task_model
         config = self._narrative_revision_scan_settings()
         current = current or datetime.now(config['timezone'])
-        previous = self._narrative_timestamp(self.inbox.scan_metadata().get('last_scan_at'), config['timezone'])
+        metadata=self.inbox.scan_metadata()
+        previous = self._narrative_timestamp(metadata.get('last_scan_at'), config['timezone'])
         target = current.replace(hour=config['hour'], minute=config['minute'], second=0, microsecond=0)
+        incomplete=(metadata.get('external_scout_status') in ('error','unavailable') or
+                    metadata.get('candidate_search',{}).get('semantic',{}).get('status') in ('partial','failed'))
         if (not config['enabled'] or current < target or
-                previous and previous.astimezone(config['timezone']).date() == current.date()):
-            return {'status': 'not_due'}
-        return await self._scan_narrative_revision_inbox()
+                previous and previous.astimezone(config['timezone']).date()==current.date() and not incomplete):
+            return {'status':'not_due'}
+        signature=hashlib.sha256(encode(task_model(self.settings.database,'narrative_scout') or {}).encode()).hexdigest()
+        key='narrative-scout'
+        with Store(self.settings.database) as store,store.transaction(immediate=True):
+            retry.initialize(store.conn)
+            if not retry.claim(store.conn,key,signature):
+                row=store.conn.execute('SELECT retry_at FROM background_retries WHERE task_key=?',(key,)).fetchone()
+                return {'status':'retry_wait','next_attempt_at':row[0]}
+        try:
+            result=await self._scan_narrative_revision_inbox()
+        except Exception as error:
+            with Store(self.settings.database) as store:
+                retry.failed(store.conn,key,signature,error)
+            raise
+        incomplete=(result.get('external_scout_status') in ('error','unavailable') or
+                    result.get('candidate_search',{}).get('semantic',{}).get('status') in ('partial','failed'))
+        with Store(self.settings.database) as store:
+            if incomplete:
+                result['next_attempt_at']=retry.failed(store.conn,key,signature)
+            else:
+                retry.succeeded(store.conn,key,signature)
+        return result

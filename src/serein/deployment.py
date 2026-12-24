@@ -180,6 +180,7 @@ def save_settings(database, changes):
         current = read_from_store(store)
         from .core.event_expiry import CLOCK, enabled as expiry_enabled
         expiry_was_on = expiry_enabled(current['features'])
+        passages_were_enabled = current['recall'].get('passages_enabled')
         previous_auto_enabled = current['pipeline']['auto_enabled']
         stored=store.conn.execute("SELECT value_json FROM background_state WHERE name='deployment_settings'").fetchone()
         explicit_mode='execution_mode' in (json.loads(stored[0]).get('pipeline',{}) if stored else {}) or 'execution_mode' in changes.get('pipeline',{})
@@ -287,6 +288,8 @@ def save_settings(database, changes):
                     raise ValueError('API 自动摘要所选上游缺少访问密钥')
         if not previous_auto_enabled and current['pipeline']['auto_enabled']:
             _advance_pipeline_auto_boundary(store,current['settings_version']+1)
+        if not passages_were_enabled and current['recall'].get('passages_enabled'):
+            enqueue_index_history(store.conn)
         if expiry_was_on != expiry_enabled(current['features']):
             # A new opt-in always starts a fresh window, even between worker ticks.
             store.conn.execute('DELETE FROM background_state WHERE name=?', (CLOCK,))
@@ -298,20 +301,49 @@ def save_settings(database, changes):
 
 
 def _advance_pipeline_auto_boundary(store, settings_version):
-    """Start automatic Event work after the latest original present at enable time."""
-    if not store.conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='raw_events'").fetchone():
-        return
+    """Exclude untouched history while preserving work already admitted to Event processing."""
+    tables={row[0] for row in store.conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    if 'raw_events' not in tables:return
     store.conn.execute('CREATE TABLE IF NOT EXISTS raw_processing('
                        'raw_id INTEGER PRIMARY KEY,operation_id TEXT NOT NULL,outcome TEXT NOT NULL)')
     cursor=store.conn.execute('SELECT COALESCE(MAX(id),0) FROM raw_events').fetchone()[0]
     operation_id=f'pipeline:auto-enable:{settings_version}:{cursor}'
+    # The scheduler may have frozen a batch before publishing its first route.
+    # Surviving claims and accepted routes also cover partially settled batches.
+    started=[]
+    if 'pipeline_batches' in tables:
+        started.append("""SELECT json_extract(m.value,'$.id') AS raw_id FROM pipeline_batches b,
+            json_each(COALESCE(json_extract(b.input_json,'$.routing_messages'),
+                               json_extract(b.input_json,'$.messages'))) m
+            WHERE b.status IN ('pending','routing_only','routed','retry_wait','paused_failure',
+                               'waiting_materials','needs_repair')""")
+        # Retire empty legacy placeholders only. A real pending batch keeps its
+        # original identity, jobs, lease and place in the queue.
+        store.conn.execute("""UPDATE pipeline_batches SET status='superseded_auto_boundary'
+            WHERE status='pending' AND COALESCE(json_array_length(input_json,'$.messages'),0)=0
+              AND COALESCE(json_array_length(input_json,'$.routing_messages'),0)=0""")
+    if 'pipeline_pending_materials' in tables:
+        started.append("""SELECT s.value AS raw_id FROM pipeline_pending_materials pm,
+            json_each(pm.source_ids_json) s WHERE pm.status IN ('open','running')""")
+    for table in ('pipeline_routes','pipeline_route_provenance'):
+        if table in tables:started.append('SELECT raw_id FROM '+table)
+    if 'pipeline_import_boundaries' in tables and any(
+            row[1]=='released' for row in store.conn.execute('PRAGMA table_info(pipeline_import_boundaries)')):
+        started.append("""SELECT r.id AS raw_id FROM raw_events r JOIN pipeline_import_boundaries b
+            ON b.upload_id=json_extract(r.metadata_json,'$.import_upload_id') WHERE b.released=1""")
+    admitted=(" AND id NOT IN (SELECT raw_id FROM ("+" UNION ALL ".join(started)+") WHERE raw_id IS NOT NULL)"
+              if started else "")
     inserted=store.conn.execute("INSERT OR IGNORE INTO raw_processing(raw_id,operation_id,outcome) "
-        "SELECT id,?,'auto_boundary' FROM raw_events WHERE id<=?",(operation_id,cursor)).rowcount
-    if store.conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='pipeline_batches'").fetchone():
-        store.conn.execute("UPDATE pipeline_batches SET status='superseded_auto_boundary' WHERE status='pending'")
+        "SELECT id,?,'auto_boundary' FROM raw_events WHERE id<=?"+admitted,(operation_id,cursor)).rowcount
     state={'raw_id':cursor,'skipped_originals':inserted,'moved_at':now(),'settings_version':settings_version}
     store.conn.execute("INSERT INTO background_state(name,value_json) VALUES ('pipeline_auto_boundary',?) "
                        "ON CONFLICT(name) DO UPDATE SET value_json=excluded.value_json",(encode(state),))
+
+
+def enqueue_index_history(conn):
+    conn.execute('''INSERT INTO index_outbox(document_id)
+        SELECT id FROM documents WHERE kind IN ('scene','event') AND lifecycle!='deleted'
+        EXCEPT SELECT document_id FROM index_outbox''')
 
 
 def identity(database):

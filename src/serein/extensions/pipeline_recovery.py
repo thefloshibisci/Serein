@@ -100,7 +100,7 @@ def _frames(database, batch):
         and bool(jobs) and all('routing_frame' in json.loads(row['request_json']) for row in jobs))
     current_revision = p.runtime_revision()
     if (original.get('contract') != p.CONTRACT
-            or (not p.runtime_compatible(original)
+            or (original.get('runtime_revision') not in (current_revision,p.PREVIOUS_UI_RUNTIME,p.PRE_RETRY_RUNTIME)
                 and not published_replay
                 and not (legacy_compacted and original.get('runtime_revision') in COMPACTED_ROUTER_REVISIONS))
             or original.get('scope') != batch['scope']):
@@ -176,6 +176,7 @@ def _frames(database, batch):
             break  # An unfinished suffix is never rerun by recovery.
         output = json.loads(row['output_json'])
         p.validate(request, output)
+        pre_tracks = deepcopy(state)
         assignments, updates, ordinal = p.normalize_event_track_message_output(
             output, messages, request['active_tracks'], session_id=original['scope'],
             next_track_ordinal=request['next_track_ordinal'])
@@ -187,6 +188,7 @@ def _frames(database, batch):
         used = {key for a in assignments for key in [a['primary_track_id'], *a['context_track_ids']]}
         frames.append({'batch_id': batch['id'], 'job_id': row['id'], 'messages': messages,
                        'assignments': assignments, 'tracks': [c for c in cards if c['track_id'] in used],
+                       'pre_tracks': pre_tracks,
                        'next_track_ordinal': ordinal})
     return frames
 
@@ -456,15 +458,23 @@ def _rebuild(database, batch_id, *, recovery_action=None, max_input_chars=None, 
     with Store(database) as store, store.transaction(immediate=True):
         from . import pipeline_groups as groups
         candidate=store.conn.execute('SELECT input_json FROM pipeline_batches WHERE id=?',(batch_id,)).fetchone()
+        automatic_claim=None
         if auto_cache:
             from ..pipeline_source_guard import assert_readable
             held, frozen, routing, stable = _recovery_scope(store,batch_id)
             assert_readable(store.conn,frozen)
-            if (json.loads(held['result_json'] or '{}').get('repair_kind')!='cache_only'
-                    or frozen.get('routing_evidence_error') or routing!=stable
-                    or not p.runtime_compatible(frozen) or 'rebuild_of' in frozen
-                    or store.conn.execute('SELECT 1 FROM pipeline_jobs WHERE batch_id=?',(batch_id,)).fetchone()):
+            if held['status']!='needs_repair':
                 raise Conflict('Automatic repair eligibility changed')
+            automatic_claim='auto_cache_repair:'+digest(encode([frozen['scope'],sorted(m['id'] for m in stable)]))
+            previous=store.conn.execute('SELECT value_json FROM background_state WHERE name=?',(automatic_claim,)).fetchone()
+            previous=json.loads(previous[0]) if previous else {}
+            current=p.datetime.now(p.TZ)
+            if store.conn.execute('SELECT julianday(?)>julianday(?)',(previous.get('next_retry_at'),current.isoformat())).fetchone()[0]:
+                raise Conflict('Automatic repair is waiting for its next background retry')
+            split_limit=json.loads(held['result_json'] or '{}').get('split_limit')
+            if type(split_limit) is int and 2000<=split_limit<=10000:
+                recovery_action='rebatch'
+                max_input_chars=split_limit
         container=bool(candidate and json.loads(candidate[0]).get('isolated_groups'))
         prepared=None;retired_children=[];completed_children=[]
         if container:
@@ -540,7 +550,15 @@ def _rebuild(database, batch_id, *, recovery_action=None, max_input_chars=None, 
         fresh['tracks'] = [c for c in fresh.get('tracks',[]) if p._card_is_complete(c)]
         previous_result = json.loads(batch['result_json'] or '{}')
         history_error = data.get('routing_evidence_error') or previous_result.get('reason', '')
-        if legacy_contract or data.get('routing_evidence_error') or 'No bounded historical pre-routing Track frame:' in history_error:
+        if auto_cache:
+            first=routing[0]
+            try:
+                fresh['tracks'],_=tracks.load_tracks(store,first['source'],first['original_session_id'],first['id'],p.task_message,
+                    lookback_days=fresh['input_policy'].get('track_lookback_days',3))
+            except p.RoutingRecoveryError:
+                fresh['tracks']=[]
+            fresh['automatic_routing_restart']={'reason':history_error,'source_batch_id':batch_id}
+        elif legacy_contract or data.get('routing_evidence_error') or 'No bounded historical pre-routing Track frame:' in history_error:
             # The existing explicit rebuild starts a new history segment for
             # this scope. Later windows must not reintroduce the same gap.
             fresh['tracks'] = []
@@ -609,4 +627,11 @@ def _rebuild(database, batch_id, *, recovery_action=None, max_input_chars=None, 
         else:
             store.conn.execute("UPDATE pipeline_pending_materials SET status=?,updated_at=? WHERE batch_id=? AND status IN ('open','running')",
                                ('resolved_skipped' if recovery_action=='skip' else 'resolved_rebuilt',now(),batch_id))
+        if automatic_claim:
+            from ..background_retry import retry_delay
+            attempts=int(previous.get('attempts',0))+1
+            receipt={'batch_id':batch_id,'replacement_batch_id':replacement,'at':current.isoformat(),'attempts':attempts,
+                'next_retry_at':(current+p.timedelta(seconds=retry_delay(attempts))).isoformat()}
+            store.conn.execute('INSERT INTO background_state VALUES (?,?) ON CONFLICT(name) DO UPDATE SET value_json=excluded.value_json',
+                (automatic_claim,encode(receipt)))
         return result

@@ -368,6 +368,8 @@ def test_mcp_automatic_method_tracks_saved_ui_embedding_without_restart(tmp_path
         # These only satisfy the configuration readiness guard. FakeRecall
         # deliberately avoids opening indexes, routing data or model endpoints.
         (root / 'scope.sqlite').touch()
+        (root / 'index.sqlite').touch()
+        (root / 'routes.json').write_text('{}', encoding='utf-8')
         (root / 'policy.json').write_text('{}', encoding='utf-8')
         (root / 'ready.json').write_text(json.dumps({
             'recall_resources':recall_resource_version()}), encoding='utf-8')
@@ -390,7 +392,7 @@ def test_mcp_automatic_method_tracks_saved_ui_embedding_without_restart(tmp_path
         # A newly selected but unprepared model must not silently fall back.
         (root / 'ready.json').unlink()
         previous = len(calls)
-        with pytest.raises(Exception, match='Prepare the selected embedding model'):
+        with pytest.raises(Exception, match='The selected embedding model is being prepared'):
             await server.call_tool('recall_memory', {'query':'synthetic'})
         assert len(calls) == previous
         save_settings(database, {'assignments':{'embedding':''}})

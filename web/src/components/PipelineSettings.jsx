@@ -10,7 +10,7 @@ import {useVisiblePolling} from '../hooks/useVisiblePolling.js';
 function progressMessage(report) {
   if(report.stage==='done')return '已完成整理。';
   if(report.stage==='empty')return '目前没有已进入整理的原话。';
-  if(report.stage==='blocked')return '当前整理已暂停或受阻，暂不估算剩余时间。';
+  if(report.stage==='blocked')return '部分材料正在等待处理，暂不估算剩余时间。';
   const stage=report.stage==='routing'?'归线':'结算';
   if(report.eta_reliable)return `${stage}阶段预计还需约 ${report.eta_human}（按近期速度估算，不含后续阶段）。`;
   if(report.eta_reason==='stalled')return `${stage}阶段近期没有进展，暂不估算剩余时间。`;
@@ -31,6 +31,7 @@ export function PipelineSettings({onOpenSummary,active=true}) {
   const recoveryDialog=useRef(null);
   const [recovery,setRecovery]=useState(null),[recoveryLimit,setRecoveryLimit]=useState('');
   const running=['queued','running'].includes(work?.status);
+  const automatic=limits?.auto_enabled===true&&work?.execution_mode!=='agent';
   const holds=work?.blocked_scopes||[];
   const repairHold=holds.find(item=>item.hold_status==='needs_repair');
   const needsRepair=work?.status==='needs_repair'||work?.result?.status==='needs_repair'||Boolean(repairHold);
@@ -41,16 +42,16 @@ export function PipelineSettings({onOpenSummary,active=true}) {
   const curatorOmissions=work?.result?.curator_omission_deferrals||[];
   const failedBatch=['failed','interrupted'].includes(work?.status)&&work.batch_id&&!holds.some(item=>item.batch_id===work.batch_id)?work.batch_id:null;
   const roleNames={track_router:'归线',event_curator:'切分',event_writer:'Event 写作'};
-  const autoMessage=limits?.auto_enabled===false?'自动整理已暂停；手动点击“继续整理”仍可启动任务。'
-    :work?.pending_materials?.some(item=>['open','running'].includes(item.status))?'自动整理已开启；下方待处理材料可继续整理，或只保留原话并结束。也可以让已连接 MCP 的助手处理。'
-    :work?.auto_boundary_originals>0?`自动整理已开启，但 ${work.auto_boundary_originals} 条旧原话在启用边界外，需要手动恢复。`
-    :work?.status==='awaiting_agent'?'自动整理已开启，当前等待 Agent 领取任务。'
-    :work?.status==='failed'||work?.status==='paused'||needsRepair?'自动整理已开启，当前批次需要处理下方的失败原因。'
+  const autoMessage=limits?.auto_enabled===false?'自动整理已暂停，仍可手动启动一次整理。'
     :work?.status==='queued'?'后台整理已排队，等待执行。'
     :running?'自动整理正在后台运行。'
+    :work?.status==='awaiting_agent'?'当前等待 Agent 领取任务。'
     :work?.unassigned_roles?.length===3?'自动整理已开启，但三个阶段都未配置模型，自动模型任务不会启动；请到“自动摘要管理”选择阶段模型，或切换 Agent 模式并让 Agent 领取任务。'
     :work?.unassigned_roles?.length?`自动整理已开启，但${work.unassigned_roles.map(role=>roleNames[role]||role).join('、')}未配置模型；运行到这些阶段会等待 Agent。请到“自动摘要管理”选择阶段模型。`
     :work?.execution_mode==='agent'?'自动整理已开启，当前为 Agent 模式；点击“继续”可创建任务，等待 Agent 领取。'
+    :work?.status==='paused'?'本次整理已暂停。'
+    :work?.status==='failed'||needsRepair||holds.length?'后台会自动接续未完成的批次。其他独立材料照常整理。'
+    :work?.pending_materials?.some(item=>['open','running'].includes(item.status))?'自动整理已开启，未完成的材料和已保存的进度都在下方。'
     :work?.stage==='settled_today'?'今天的自动检查已完成；新原话会在下一轮检查。'
     :'自动整理已开启；后台在每天 03:00 后检查新原话。要立即运行可点击“继续整理”。';
   const stages={archived_only:'已结束整理，原话保留',skipped_batch:'已跳过本批，原话保留',paused:'本批已暂停',idle:'尚未开始',queued:'等待后台处理',starting:'正在准备',track_router:'归线',event_curator:'切分整理',event_writer:'Event 写作',awaiting_agent:'等待 Agent',processed:'本批处理完成',current:'本轮检查完成',retained:'已移入待处理材料',needs_repair:'归线材料待修复',rebuilt:'计划已重建',blocked:'部分聊天等待处理',retry_wait:'等待自动重试'};
@@ -66,6 +67,10 @@ export function PipelineSettings({onOpenSummary,active=true}) {
       pending_materials:(result.pending_materials||[]).map(item=>skipped.has(item.batch_id)?{...item,status:'resolved_skipped'}:item),
       blocked_scopes:(result.blocked_scopes||[]).filter(item=>!skipped.has(item.batch_id)),
       paused_batches:(result.paused_batches||[]).filter(item=>!skipped.has(item.batch_id))};
+    if(['queued','running'].includes(current.status)){
+      current.result=null;
+      current.error='';
+    }
     // Skipping is terminal even if the follow-up refresh fails or an old poll
     // still contains the previous hold. Other batches keep their own state.
     if(!['queued','running'].includes(current.status)&&skipped.has(current.batch_id||current.result?.batch_id)){
@@ -96,10 +101,10 @@ export function PipelineSettings({onOpenSummary,active=true}) {
   });
   async function next() {
     if(busy||running)return;
-    setRestoreReceipt('');setBusy(true);setStatus(runtimeContractRepair?'正在请求继续整理其他聊天；旧计划仍等待明确重建…':needsRepair?'正在请求重新校验归线材料…':'正在提交后台整理任务…');
+    setRestoreReceipt('');setBusy(true);setStatus('正在提交后台整理任务…');
     try {
       const result=await call('next',{include_recent:true});accept(result);setOutput('');
-      setStatus(runtimeContractRepair?'已提交继续请求；版本变化的旧计划仍需明确重建，其他可处理聊天继续。':(result.status==='queued'?'后台任务已提交，等待执行。':pipelineReceipt(result)));
+      setStatus(result.status==='queued'?'后台任务已提交，等待执行。':pipelineReceipt(result));
     }catch(error){setStatus(error.message);}finally{setBusy(false);}
   }
   function beginRebuild(batchId) {
@@ -124,7 +129,7 @@ export function PipelineSettings({onOpenSummary,active=true}) {
       if(result.status==='busy')throw new Error('整理任务正在运行，请稍后重试。');
       accept(await call('status'));
       accept(await call('next',{include_recent:true}));
-      setStatus('已重新开放这张图片的三次转录机会，正在继续整理。');
+      setStatus('已请求重试这张图片的转录，正在继续整理。');
     }catch(error){setStatus(error.message);}finally{setBusy(false);}
   }
   async function restoreBoundary() {
@@ -218,7 +223,7 @@ export function PipelineSettings({onOpenSummary,active=true}) {
     <p>Event 整理与预计时间 · <button type="button" className="settings-link" disabled={progressBusy} onClick={showProgress} aria-label="查看 Event 整理进度与预计时间" title="查看 Event 整理进度与预计时间">查进度</button></p>
     {progressReport&&<p role="status">本次查看：原话档案 {progressReport.archived} 条 · 已进入整理 {progressReport.admitted} 条 · 已归线 {progressReport.routed} 条 · 已结算 {progressReport.processed} 条 · 当前阶段剩余 {progressReport.pending} 条。{progressMessage(progressReport)}</p>}
     {limits&&<p>{autoMessage}</p>}
-    {work?.last_request_rejection&&<p>上次恢复请求未执行：旧计划版本不兼容，可在待处理材料中重新整理。</p>}
+    {work?.last_request_rejection&&!running&&<p>上次请求使用了旧版计划{automatic?'，后台会按当前版本重新检查。':'。'}</p>}
     {work?.auto_boundary_originals>0&&<section className="summary-boundary" aria-label="启用前的旧原话">
       <strong>{work.auto_boundary_originals.toLocaleString()} 条旧原话未加入整理</strong>
       <p>重新开启自动摘要只整理新原话。“继续”不会补做这批旧原话。恢复会把这批原话全部放回整理池，可能产生模型费用。</p>
@@ -227,7 +232,7 @@ export function PipelineSettings({onOpenSummary,active=true}) {
     <button type="button" className="settings-link" onClick={onOpenSummary} aria-label="摘要页，管理自动摘要" title="自动摘要管理">摘要页</button>
     {work&&<div aria-live="polite"><p>当前阶段：{stages[work.stage]||work.stage} · 本批已完成 {work.completed||0} 个步骤 · 已保存 {work.events??work.result?.events??0} 条 Event</p>
       {work.prompt_chars>0&&<p>本次提示词 {work.prompt_chars} 字符 · 超时 {work.timeout_seconds} 秒 · 第 {work.attempt||1} 次尝试</p>}
-      {work.status==='interrupted'&&<p>任务已中断，可以继续。</p>}
+      {work.status==='interrupted'&&<p>任务已中断。{automatic&&'后台会接续已完成的步骤。'}</p>}
       {work.result?.note&&<p>{work.result.note}</p>}
       {curatorOmissions.map((item,index)=>{
         const shared=item.reason==='curator_omission_dependency';
@@ -239,7 +244,7 @@ export function PipelineSettings({onOpenSummary,active=true}) {
           {count>0&&<>本组暂缓 {count} 条原话。</>}原话保留，未标为跳过。
         </p>;
       })}
-      {candidateOverflows.map(item=><p key={item.track_id} className="import-error">Track <code>{item.track_id}</code> 有 {item.eligible_active_leaf_count} 条 active Event leaves，超过上限 {item.limit}；本批未调用 Curator 或 Writer。请先归档误归线或不再需要的 Event，或人工安全合并相关 leaves。</p>)}
+      {candidateOverflows.map(item=><p key={item.track_id}>话题 <code>{item.track_id}</code> 有 {item.eligible_active_leaf_count} 条候选事件。后续整理会选取最近 {item.limit} 条，其他事件照常保留。</p>)}
       {work.result?.skipped>0&&<p>本批跳过 {work.result.skipped} 条原话，原始记录仍保留。</p>}
       {work.result?.missing_images?.length>0&&<p>已跳过 {work.result.missing_images.length} 个缺失的图片附件；原话文字保留，未猜补图片内容。</p>}
       {work.failed_images?.length>0&&<details className="settings-disclosure"><summary>图片转录记录（{work.failed_images.length}）</summary>
@@ -248,16 +253,16 @@ export function PipelineSettings({onOpenSummary,active=true}) {
           <button type="button" disabled={busy||running} onClick={()=>retryImage(image.sha256)} aria-label="重试这张图片" title="重试这张图片">重试</button></p>)}
       </details>}
       {holds.filter(item=>item.hold_status!=='paused_failure').map(item=><p className="import-error" key={item.batch_id}>
-        聊天 <code>{item.scope}</code>：{item.hold_status==='needs_repair'?(item.repair_kind==='runtime_contract'?'旧计划版本已变化':'归线证据待修复'):item.hold_status==='retry_wait'?'等待自动重试':'归线尚未完成'}。{item.repair_kind==='runtime_contract'?'重新校验不会迁移旧计划；请先查看重建确认。':displayPipelineReason(item.reason)}
-        {item.next_retry_at&&<> 下次重试：{new Date(item.next_retry_at).toLocaleString()}。</>}
-        {' '}原文保留，此聊天按序等待，其他聊天可继续；当日尚未全部结算。
+        聊天 <code>{item.scope}</code>：{item.hold_status==='needs_repair'?(item.repair_kind==='runtime_contract'?'旧计划版本已变化':'归线材料待检查'):['retry_wait','waiting_materials'].includes(item.hold_status)?(automatic?'等待自动重试':'等待重试'):'归线尚未完成'}。{item.repair_kind==='runtime_contract'?(automatic&&'后台会按当前版本重新检查。'):displayPipelineReason(item.reason)}
+        {automatic&&item.next_retry_at&&<> 下次重试：{new Date(item.next_retry_at).toLocaleString()}。</>}
+        {' '}原话保留。{automatic&&'同一聊天中的其他独立材料继续处理。'}当日尚未全部结算。
         {item.hold_status==='needs_repair'&&<button type="button" disabled={busy||running} onClick={()=>beginRebuild(item.batch_id)} aria-label="查看重建确认" title="查看重建确认">重建</button>}
         {recoveryButtons(item.batch_id)}
       </p>)}
-      {(work.paused_batches||[]).map(batch=><p className="import-error" key={batch.batch_id}>本批已暂停：{displayPipelineReason(batch.reason)} 同一聊天的后续整理等待它恢复，其他聊天可继续。<button type="button" disabled={busy||running} onClick={()=>retryBatch(batch.batch_id)} aria-label="重试此批次" title="重试此批次">重试</button>{recoveryButtons(batch.batch_id)}</p>)}
+      {(work.paused_batches||[]).map(batch=><p className="import-error" key={batch.batch_id}>本批等待重试：{displayPipelineReason(batch.reason)} {automatic&&'后台会自动重试，其他独立材料继续处理。'}<button type="button" disabled={busy||running} onClick={()=>retryBatch(batch.batch_id)} aria-label="重试此批次" title="重试此批次">重试</button>{recoveryButtons(batch.batch_id)}</p>)}
       {failedBatch&&<p className="import-error">批次：<code>{failedBatch}</code>。{recoveryButtons(failedBatch)}</p>}
       {failure&&<p className="import-error">{needsRepair?'待修复原因':'失败原因'}：{displayPipelineReason(failure)}</p>}
-      {needsRepair&&<p>批次：<code>{repairHold?.batch_id||work.result?.batch_id||work.batch_id}</code>。原话与已完成步骤保留。{runtimeContractRepair?'当前程序与冻结旧计划的版本不一致，重新校验不会迁移旧计划。请点“重建”查看确认说明，明确同意后才重新归线；也可继续整理其他聊天。':'先点“校验”恢复历史归线；无法恢复时，可明确作废本批计划并重新归线。'}不会跳过原话或删除已保存的 Event。</p>}
+      {needsRepair&&<p>批次：<code>{repairHold?.batch_id||work.result?.batch_id||work.batch_id}</code>。原话与已完成步骤保留。{automatic&&!repairHold&&(runtimeContractRepair?'后台会按当前版本重新检查。':'后台会重新检查归线材料。')}</p>}
       {task&&<p>等待 {stages[task.role]||task.role}：下载任务交给 Agent，再提交返回的 JSON。</p>}</div>}
     <div className="settings-actions"><button type="button" disabled={busy||running} onClick={next} aria-label={work?.status==='queued'?'等待后台整理…':running?'后台整理中…':runtimeContractRepair?'继续整理其他聊天':needsRepair?'重新校验并继续':'继续整理'}>{work?.status==='queued'?'排队中':running?'整理中':runtimeContractRepair?'继续':needsRepair?'校验':'继续整理'}</button>
       {needsRepair&&<button type="button" disabled={busy||running} onClick={beginRebuild} aria-label={runtimeContractRepair?'查看重建确认':'作废本批计划并重新归线'}>重建</button>}

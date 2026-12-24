@@ -5,12 +5,14 @@ from .core.domains import canonical_domain
 import json
 import logging
 import re
+import time
 import httpx
 from .imports import initialize_imports
 from .core.store import Store, digest
 from .deployment import identity, task_model, read_settings
 from .tagging_entities import VERSION, snapshot, prompt_materials, validate
 from .tagging_cues import CUE_PROMPT, forbidden_names, validate_cues
+from . import background_retry
 
 TAGGING_PROMPT = '''判断记忆的主域大标签，并提取与这条记忆内容相关的明确命名实体。
 只返回 JSON {"domain":"主域 key 或 null","entities":[{"name":"原文中的完整名字","type":"person/place/organization/work/project/product/other","supports":[{"source_id":"提供的材料 ID","quote":"包含这个名字的连续原文"}],"aliases":[]}]}。
@@ -62,10 +64,23 @@ def tagging_failure(error):
 
 
 async def tag_one(database,job):
+    key = 'tagging:' + job['document_id']
+    with Store(database) as store, store.transaction(immediate=True):
+        background_retry.initialize(store.conn)
+        current = store.conn.execute("SELECT status,body_hash FROM import_tag_jobs WHERE document_id=?", (job['document_id'],)).fetchone()
+        if not current or current['status'] not in ('pending','failed') or current['body_hash'] != job['body_hash']:
+            return
+        if current['status'] == 'pending':
+            store.conn.execute("DELETE FROM background_retries WHERE task_key=? AND reason NOT LIKE 'running%'", (key,))
+        token = background_retry.claim(store.conn, key, job['body_hash'])
+        if not token:
+            return
+    failure = None
     with Store(database,read_only=True) as store:
         doc=store.read(job['document_id'])
         materials,stamp=snapshot(store,doc) if doc else ([], '')
-    if doc and doc['metadata'].get('legacy_tagging_pending'):return
+    if doc and doc['metadata'].get('legacy_tagging_pending'):
+        return
     if not doc or doc['lifecycle']!='active' or job['body_hash'] not in (stamp,digest(doc['body_md'])):
         status,error='stale','记忆已改变，跳过自动打标'
     elif (doc['metadata'].get('entity_extraction_version')==VERSION
@@ -75,7 +90,11 @@ async def tag_one(database,job):
         try:
             from .model_runtime import complete, non_thinking_options
             model=task_model(database,'operit_tagging')
-            if not model:return
+            if not model:
+                with Store(database) as store, store.transaction(immediate=True):
+                    if background_retry.owns(store.conn, key, token):
+                        background_retry.succeeded(store.conn, key, job['body_hash'])
+                return
             domains=[{key:item.get(key,'') for key in ('key','label','description')}
                      for item in read_settings(database)['tagging']['domains']]
             sent_materials=prompt_materials(materials)
@@ -101,6 +120,8 @@ async def tag_one(database,job):
             entities,rejected=validate(output.get('entities'),sent_materials)
             cues=validate_cues(output.get('cues'),blocked_names) if generate_cues else None
             with Store(database) as store,store.transaction(immediate=True):
+                if not background_retry.owns(store.conn, key, token):
+                    return
                 current=store.read(doc['id'])
                 if (not current or current['revision']!=doc['revision'] or current['lifecycle']!='active'
                         or snapshot(store,current)[1]!=stamp):
@@ -118,19 +139,25 @@ async def tag_one(database,job):
                     store.conn.execute('INSERT INTO index_outbox(document_id) VALUES (?)',(doc['id'],))
                     status,error='done',''
         except Exception as exc:
-            status='failed'  # A completed or timed-out request may already be billed.
-            error=tagging_failure(exc)+'；原文已保留，可重试'
-    with Store(database) as store:
+            status='failed'
+            error=tagging_failure(exc)+'；后台将自动重试'
+            failure = exc
+    with Store(database) as store, store.transaction(immediate=True):
+        if not background_retry.owns(store.conn, key, token):
+            return
         store.conn.execute('UPDATE import_tag_jobs SET status=?,attempts=attempts+1,error=? WHERE document_id=? AND body_hash=?',
             (status,error,job['document_id'],job['body_hash']))
-        if status=='done':
-            store.conn.execute('DELETE FROM tagging_outbox WHERE document_id=?',(job['document_id'],))
+        if failure is None:
+            background_retry.succeeded(store.conn, key, job['body_hash'])
+        else:
+            background_retry.failed(store.conn, key, job['body_hash'], failure)
 
 
 async def process(database):
     initialize_imports(database)
     if not task_model(database,'operit_tagging'):return
-    with Store(database) as store:
+    with Store(database) as store, store.transaction(immediate=True):
+        background_retry.initialize(store.conn)
         changed=store.conn.execute('SELECT document_id FROM tagging_outbox ORDER BY rowid LIMIT 100').fetchall()
         for row in changed:
             doc=store.read(row[0])
@@ -146,8 +173,6 @@ async def process(database):
             missing_cues=needs_operit_cues(doc)
             if meta.get('entity_extraction_version')==VERSION and meta.get('entity_input_hash')==stamp and not missing_cues:
                 store.conn.execute('DELETE FROM tagging_outbox WHERE document_id=?',(doc['id'],));continue
-            if job and not job['body_hash'].startswith('entities-v1:') and job['body_hash']!=digest(doc['body_md']):
-                store.conn.execute('DELETE FROM tagging_outbox WHERE document_id=?',(doc['id'],));continue  # An edited legacy import retains its original skip contract.
             store.conn.execute("INSERT INTO import_tag_jobs(document_id,body_hash,upload_id) VALUES (?,?,'') "
                 "ON CONFLICT(document_id) DO UPDATE SET body_hash=excluded.body_hash,status='pending',attempts=0,error='' "
                 "WHERE import_tag_jobs.body_hash!=excluded.body_hash OR import_tag_jobs.status='stale' "
@@ -155,21 +180,43 @@ async def process(database):
             store.conn.execute('DELETE FROM tagging_outbox WHERE document_id=?',(doc['id'],))
     with Store(database,read_only=True) as store:
         jobs=[dict(row) for row in store.conn.execute("SELECT j.* FROM import_tag_jobs j LEFT JOIN file_imports f ON f.id=j.upload_id "
-             "WHERE j.status='pending' AND (j.upload_id='' OR f.cursor=COALESCE(json_extract(f.payload_json,'$.total'),json_array_length(f.payload_json,'$.entries'))) ORDER BY j.rowid LIMIT 2")]
+             "WHERE j.status IN ('pending','failed') AND (j.upload_id='' OR f.cursor=COALESCE(json_extract(f.payload_json,'$.total'),json_array_length(f.payload_json,'$.entries'))) "
+             "AND NOT EXISTS (SELECT 1 FROM background_retries r WHERE r.task_key='tagging:'||j.document_id AND r.signature=j.body_hash AND r.retry_at>? "
+             "AND NOT (j.status='pending' AND r.reason NOT LIKE 'running%')) "
+             "ORDER BY j.rowid LIMIT 2", (time.time(),))]
     await asyncio.gather(*(tag_one(database,job) for job in jobs))
+
+
+def _index_stamp(path):
+    def modified(file):
+        try:
+            return file.stat().st_mtime_ns
+        except FileNotFoundError:
+            return None
+    return path,modified(path),modified(path.with_name(path.name+'-wal'))
 
 
 async def run(settings):
     database=settings.database
+    previous=None
+    revisit=0
     while True:
         try:
             await process(database)
             from .configured_models import effective_settings, memory_ready
             if memory_ready(settings):
                 from .recall.legacy_indexes import refresh
-                report=await refresh(effective_settings(settings))
-                new_failures = set(report['cues'].get('failed_scenes', [])) - set(report['cues'].get('paused_scenes', []))
-                if new_failures:
-                    logging.getLogger(__name__).warning('%d cue passage bindings paused until source changes or explicit retry', len(new_failures))
+                effective=effective_settings(settings)
+                stamp=_index_stamp(effective.index)
+                # New indexed content wakes the binder immediately. A periodic
+                # sweep also picks up policy-only changes and lost notifications.
+                if previous!=stamp or time.monotonic()>=revisit:
+                    report=await refresh(effective)
+                    failed=set(report['cues'].get('failed_scenes', []))
+                    previous=stamp
+                    revisit=time.monotonic()+(60 if failed else 3600)
+                    new_failures=failed-set(report['cues'].get('paused_scenes', []))
+                    if new_failures:
+                        logging.getLogger(__name__).warning('%d cue passage bindings waiting for automatic retry', len(new_failures))
         except Exception:logging.getLogger(__name__).exception('Import metadata tagging remains pending')
         await asyncio.sleep(15)

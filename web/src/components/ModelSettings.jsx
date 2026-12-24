@@ -315,7 +315,7 @@ export function ModelSettings({page,onOpenEventGuide,onOpenPipeline,onOpenCatalo
     } catch(error){setStatus(error.message);}finally{setBusy(false);}
   }
   async function recoverIndex() {
-    if(busy || !window.confirm('恢复将授权最多三次索引尝试，可能产生 embedding 费用。请先修正错误；若上次操作中断，请核对提供方用量。'))return;
+    if(busy)return;
     setBusy(true);
     try {
       await resumeIndex(config.index_status);
@@ -328,7 +328,6 @@ export function ModelSettings({page,onOpenEventGuide,onOpenPipeline,onOpenCatalo
     if(busy)return;
     setReuseExistingVectors(false);
     setBusy(true);setStatus("正在准备路由和记忆向量，这会调用你选择的 embedding 模型…");
-    setConfig(current=>({...current,memory_ready:false}));
     try {
       const result=await prepareMemoryIndex({loadSettings:instanceSettings,reuseExistingVectors});
       if(result.config)setConfig(result.config);
@@ -358,7 +357,7 @@ export function ModelSettings({page,onOpenEventGuide,onOpenPipeline,onOpenCatalo
             event.preventDefault();event.target.blur();
           }
         }}>
-      <div className="settings-group__heading"><h3>基础配置</h3><p>先选择检索模型并准备索引，再开启聊天记忆。</p></div>
+      <div className="settings-group__heading"><h3>基础配置</h3><p>选择检索模型后，后台自动准备索引。</p></div>
       <p className="model-connection-help">这页设置改完后自动保存，数字和文字在离开输入框时保存。上下文裁剪需单独确认。</p>
       {saveError ? <p className="configuration-save-status" role="alert">有设置未保存：{saveError}</p>
         : savingCount>0 ? <span className="sr-only" role="status">保存中…</span>
@@ -371,16 +370,16 @@ export function ModelSettings({page,onOpenEventGuide,onOpenPipeline,onOpenCatalo
         </select></div>)}</div>
       <p><button type="button" className="settings-link" onClick={onOpenCatalog}>管理上游与模型</button></p>
       <label className="settings-toggle"><span><strong>聊天时自动带入记忆</strong><small>{memoryAvailabilitySummary(config)}</small></span>
-        <input type="checkbox" role="switch" disabled={working||!config.memory_ready} checked={config.upstream.memory_enabled} onChange={event=>option("memory_enabled",event.target.checked)} /></label>
+        <input type="checkbox" role="switch" disabled={working} checked={config.upstream.memory_enabled} onChange={event=>option("memory_enabled",event.target.checked)} /></label>
       <label className="settings-toggle"><span><strong>本次准备时复用兼容的旧向量</strong>
         <small>仅同一上游的同一模型（例如只换 Serein 内的别名）、向量设置与维度一致时可复用。上游若原地更换了模型版本，复用可能影响召回准确率；不同模型会重新生成。</small></span>
         <input type="checkbox" role="switch" disabled={busy||!config.assignments.embedding} checked={reuseExistingVectors} onChange={event=>setReuseExistingVectors(event.target.checked)} /></label>
       <div className="settings-actions"><button disabled={busy || !config.assignments.embedding || (config.index_status && config.index_status.status !== "ready")} type="button" onClick={prepare}>建立 / 补齐检索索引</button>
         <button type="button" disabled={busy} onClick={async()=>{try{await refreshIndexStatus();}catch(error){setStatus(error.message);}}}>刷新索引状态</button>
-        {(config.index_status?.status === 'paused' || config.index_status?.status === 'running') && <button type="button" disabled={busy} onClick={recoverIndex}>修正后恢复索引</button>}
+        {['paused','backoff'].includes(config.index_status?.status) && <button type="button" disabled={busy} onClick={recoverIndex}>立即重试索引</button>}
       </div>
       <p role="status">{indexSafetySummary(config.index_status)}</p>
-      <p className="model-connection-help">首次使用或更换 Embedding 后准备索引。日常新增、修改记忆由后台处理。</p>
+      <p className="model-connection-help">选择或更换 Embedding 后后台自动准备索引。补齐期间聊天可继续，向量请求会使用所选模型的额度。</p>
       <details className="settings-menu">
       <summary><span>其他功能使用的模型<small>叙事卷、心绪、梦境、打标与归档</small></span></summary>
       <div className="model-assignment-groups">{taskGroups.filter(group=>group.key!=="events").map(group=><section className="model-assignment-group" key={group.key} aria-labelledby={`model-group-${group.key}`}>
@@ -437,7 +436,7 @@ export function ModelSettings({page,onOpenEventGuide,onOpenPipeline,onOpenCatalo
         <label className="settings-field">向量请求并发数<input type="number" min="1" max="4" step="1" disabled={working} value={embeddingConcurrency}
           onChange={event=>setIndexDraft(current=>({...current,embedding_concurrency:event.target.value}))}
           onBlur={event=>saveNumber('recall','embedding_concurrency',event.target,config.recall?.embedding_concurrency??1,setIndexDraft)}/></label>
-        <label className="settings-toggle"><span><strong>加快后台索引追赶</strong><small>有积压时，每轮最多处理 500 条待办，并连续推进；关闭时沿用每轮 100 条、间隔 5 秒。失败暂停和显式恢复规则保持不变。</small></span>
+        <label className="settings-toggle"><span><strong>加快后台索引追赶</strong><small>有积压时，每轮最多处理 500 条待办，并连续推进；关闭时沿用每轮 100 条、间隔 5 秒。失败后自动退避重试。</small></span>
           <input type="checkbox" role="switch" disabled={working} checked={config.recall?.index_catch_up ?? false}
             onChange={event=>saveConfiguration('recall','index_catch_up',event.target.checked)}/></label>
       </details>
@@ -465,7 +464,7 @@ export function ModelSettings({page,onOpenEventGuide,onOpenPipeline,onOpenCatalo
             <p>同一模型下，会复用当前有效的正文向量、已有分段和分段向量，只补缺失内容；不会重写记忆，也不会全库重切分段。已有空分段布局同样保留，降低起切门槛后再按也不会自动把旧短文重切。</p>
             <p>但每次仍会重新探测维度、计算路由例句向量、扫描记忆并更新实体索引，会产生模型调用和服务器开销。它不是无成本的刷新，也不是只补缺口的轻量操作。</p>
             <p>更换 Embedding 后会为新模型准备独立索引，正文和分段向量需要重新生成；已保存的共享分段布局可复用，尚未迁入共享布局的旧分段不保证复用。</p>
-            <p>首次配置、更换 Embedding、页面提示检索规则需要更新、首次给旧记忆开启 Passage，或确认有缺失向量时再按。按钮读取已保存的模型和 Passage 设置。准备期间会暂时撤下检索就绪标记，失败需重试完成；正常使用时不必反复点击。</p>
+            <p>后台自动准备并补齐索引。也可用上方按钮立即开始，已完成的向量会复用，失败后自动接续。</p>
           </details>
         </form>}
         <p role="status">{status}</p>

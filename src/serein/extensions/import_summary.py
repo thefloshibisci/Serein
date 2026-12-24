@@ -38,15 +38,14 @@ def _select(store,upload_id,policy):
         scope=p.track_state.scope_for(source,session)
         held=conn.execute("SELECT b.* FROM pipeline_batches b WHERE b.scope=? AND b.status IN ("+
                           p.UNFINISHED+") ORDER BY "+p.QUEUE_ORDER+" LIMIT 1",(scope,)).fetchone()
-        if conn.execute("SELECT 1 FROM pipeline_pending_materials WHERE scope=? AND status IN ('open','running')",
-                        (scope,)).fetchone():
-            note='同一会话有待处理材料，请先在原话整理中处理。'
-            continue
+        # Reserve only the older failed messages. A later complete exchange in
+        # the same chat can be summarized without reopening those materials.
         # Stop at the first foreign envelope. Filtering by upload in SQL here
         # would splice replies across gaps or overtake an earlier conversation.
         rows=p.pending_session_messages(conn,source,session,""" AND NOT EXISTS (
             SELECT 1 FROM pipeline_import_boundaries b WHERE b.released=0
-            AND b.upload_id=json_extract(r.metadata_json,'$.import_upload_id'))""")
+            AND b.upload_id=json_extract(r.metadata_json,'$.import_upload_id'))"""
+            +p.pending_materials.reservation_clause())
         def ready():
             nonlocal note
             for unit in p.iter_dialogue_units(rows):

@@ -75,7 +75,7 @@ def test_timeout_metadata_whitelists_finite_numbers_only():
     assert 'elapsed_seconds=' not in reason and 'read_timeout_seconds=' not in reason and 'pool_timeout_seconds=' not in reason
 
 
-def test_pipeline_persists_diagnostics_and_preserves_three_run_failure_budget(settings,monkeypatch):
+def test_pipeline_persists_diagnostics_and_keeps_a_durable_retry_after_three_failures(settings,monkeypatch):
     ingest(settings)
     save_settings(settings.database,{
         'models':[{'id':'synthetic','model':'synthetic','api_key':'synthetic-not-a-secret','base_url':'https://synthetic.invalid/v1'}],
@@ -92,7 +92,7 @@ def test_pipeline_persists_diagnostics_and_preserves_three_run_failure_budget(se
         with pytest.raises(httpx.ReadTimeout):asyncio.run(p.advance(settings.database,include_recent=True))
         assert len(calls)==number
     paused=asyncio.run(p.advance(settings.database,include_recent=True))
-    assert paused['status']=='retained' and paused['failures']==3 and len(calls)==3
+    assert paused['status']=='retry_wait' and paused['failures']==3 and len(calls)==3
     with Store(settings.database,read_only=True) as store:
         attempts=[dict(row) for row in store.conn.execute('SELECT * FROM pipeline_attempts ORDER BY attempt')]
         assert len(attempts)==3

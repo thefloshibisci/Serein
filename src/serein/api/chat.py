@@ -42,8 +42,13 @@ async def transcribe_image_turn(settings, turn):
         raise HTTPException(502, 'Image transcription failed; the chat model was not called') from None
 
 
-async def transcribe_archived_images(settings, message_id):
+async def transcribe_archived_images(settings, message_id, *, pipeline_repair=False):
     model = task_model(settings.database, 'image_transcription')
+    if not model and pipeline_repair:
+        from ..extensions.pipeline_config import load
+        config=load(settings.database)
+        if config['policy']['execution_mode']!='agent':
+            model=config['models'].get('track_router')
     if not model:
         raise HTTPException(409, 'Select an image transcription model in Settings')
     from ..compat.raw_archive import raw_archive
@@ -54,11 +59,7 @@ async def transcribe_archived_images(settings, message_id):
     event = raw_archive(settings).get_event(message_id)
     if event is None:
         raise ValueError('Source image message is missing')
-    async def run():
-        originals = [
-            {'source_message_id': message_id, 'position': index,
-             'evidence_role': 'owned', 'url': item['url']}
-            for index, item in enumerate(event['metadata'].get('attachments', []), 1)]
+    async def run(originals):
         if len(originals) > 24:
             raise ValueError('本批图片超过 24 张，请减小输入批次')
         receipts = await asyncio.to_thread(transcribed_image_receipts, [event], originals,
@@ -69,7 +70,9 @@ async def transcribe_archived_images(settings, message_id):
         images = sorted(receipts + frozen, key=lambda image: image['position'])
         cached = reusable_transcriptions(settings, [event], images)
         if len(cached) == len(images):
-            return transcription_context(cached), {'status':'cached','message_id':message_id,'images':len(cached)}
+            if cached and event.get('image_transcription_status')!='complete':
+                persist_transcriptions(settings,cached)
+            return cached, 'cached'
         mark_transcription(settings, [message_id], 'pending', images=images)
         persist_transcriptions(settings, cached)
         by_position = {item['position']: item for item in cached}
@@ -86,9 +89,29 @@ async def transcribe_archived_images(settings, message_id):
         if errors:
             raise errors[0]
         rows = [by_position[image['position']] for image in images]
-        return transcription_context(rows), {'status':'complete','message_id':message_id,'images':len(rows)}
+        return rows, 'complete'
     try:
-        return await asyncio.wait_for(run(), timeout=180)
+        originals = [
+            {'source_message_id': message_id, 'position': index,
+             'evidence_role': 'owned', 'url': item['url']}
+            for index, item in enumerate(event['metadata'].get('attachments', []), 1)]
+        if pipeline_repair and len(originals)>1:
+            # An expired attachment must not prevent its siblings from being
+            # downloaded and saved. Retry only the remaining gaps next time.
+            from ..work_tasks import progress
+            rows=[];status='cached';first_error=None
+            for original in originals:
+                try:
+                    found,state=await asyncio.wait_for(run([original]),timeout=180)
+                    rows.extend(found)
+                    if state=='complete':status='complete'
+                except Exception as error:
+                    if first_error is None:first_error=error
+                progress(completed=len(rows),total=len(originals))
+            if first_error is not None:raise first_error
+        else:
+            rows,status=await asyncio.wait_for(run(originals),timeout=180)
+        return transcription_context(rows), {'status':status,'message_id':message_id,'images':len(rows)}
     except Exception as error:
         mark_transcription(settings, [message_id], 'failed', error=type(error).__name__)
         raise
@@ -332,21 +355,30 @@ def routes(settings, services, auth):
                 resume_context = ''
             if use_memory and query and resume_query is None:
                 from ..configured_models import memory_ready
-                if not memory_ready(settings):
-                    raise HTTPException(409, 'Prepare the selected embedding model, reranker and routes in Settings')
                 from ..chat_state import recent_deliveries
                 from ..recall.policy import RecallPolicy
-                policy = RecallPolicy.from_config({**settings.recall, **state['recall']})
-                recent = recent_deliveries(settings.database, mode=policy.cooldown_mode,
-                                           rounds=policy.cooldown_rounds, hours=policy.cooldown_hours)
-                cooldown = list(dict.fromkeys([*recent, *delivered_ids]))
-                result = await asyncio.to_thread(services.recall, query, method='semantic', mode='surface',
-                    min_cosine=-1, limit=2, user_utterance=True,
-                    delivered_ids=cooldown, deadline_at=time.monotonic()+30)
-                recalled = result.get('context','')
-                selected = result.get('selected_refs',[]) if recalled else []
-                summary = recall_summary(result)
-                recall_state = 'selected' if selected else 'skipped' if result.get('status') == 'skipped' or (result.get('routing') or {}).get('action') == 'skip' else 'no_match'
+                def retrieve():
+                    if not memory_ready(settings):
+                        return None
+                    policy = RecallPolicy.from_config({**settings.recall, **state['recall']})
+                    recent = recent_deliveries(settings.database, mode=policy.cooldown_mode,
+                                               rounds=policy.cooldown_rounds, hours=policy.cooldown_hours)
+                    return services.recall(query, method='semantic', mode='surface',
+                        min_cosine=-1, limit=2, user_utterance=True,
+                        delivered_ids=list(dict.fromkeys([*recent, *delivered_ids])), deadline_at=time.monotonic()+30)
+                try:
+                    result = await asyncio.wait_for(asyncio.to_thread(retrieve), timeout=31)
+                except Exception as exc:
+                    logging.getLogger(__name__).warning('Recall unavailable for this turn (%s)', type(exc).__name__)
+                    result = None
+                if result is None:
+                    recall_state = 'unavailable'
+                    summary = {'recall_diagnostics': {'status': 'unavailable'}}
+                else:
+                    recalled = result.get('context','')
+                    selected = result.get('selected_refs',[]) if recalled else []
+                    summary = recall_summary(result)
+                    recall_state = 'selected' if selected else 'skipped' if result.get('status') == 'skipped' or (result.get('routing') or {}).get('action') == 'skip' else 'no_match'
             feature_context = ''
             if query and any(state['features'][key] for key in ('memos','persona','anti_retreat','dream_morning')):
                 from ..chat_features import prepare
@@ -381,6 +413,9 @@ def routes(settings, services, auth):
                 body['input'] = native.wire_input(prepared)
         elif not anthropic:
             context._restore_cached_reasoning_content(cache_window,body['messages'])
+        if summary.get('recall_diagnostics',{}).get('status') == 'unavailable':
+            recall_state = 'unavailable'
+        audit_recall = use_memory and recall_state != 'unavailable'
         observation.prepared(selected, summary, recall_state=recall_state, replayed=replay)
         receipt_id = observation.receipt_id
         def completed(message, native_result=None):
@@ -410,7 +445,7 @@ def routes(settings, services, auth):
                 record_delivery(settings.database,window_id,receipt_id,selected,
                                 query=observation.payload['query'], observation_id=observation.id,
                                 memory_items=summary.get('prepared_items', []),
-                                count_round=final_reply, audit=use_memory)
+                                count_round=final_reply, audit=audit_recall)
             if final_reply:
                 from ..chat_features import delivered, after_reply
                 first_delivery = feature_receipt and not feature_receipt.get('delivered')
@@ -422,9 +457,9 @@ def routes(settings, services, auth):
                         context._coerce_message_text(message['content']),incoming,
                         round_id=feature_receipt.get('round'),recalled_ids=selected,
                         persona_round=feature_receipt.get('persona_round'))
-        headers_out = {'X-Serein-Memory':'enabled' if use_memory else 'disabled',
+        headers_out = {'X-Serein-Memory':'unavailable' if recall_state=='unavailable' else 'enabled' if use_memory else 'disabled',
             'X-Serein-Selected-Ids':json.dumps(selected,ensure_ascii=True),
-            'X-Serein-Receipt-Id':receipt_id if use_memory else '',
+            'X-Serein-Receipt-Id':receipt_id if audit_recall else '',
             'X-Serein-Context-Replayed':'true' if replay else 'false', 'Cache-Control':'no-store'}
         headers_out['X-Serein-Resume'] = 'loaded' if resume_snapshot else 'none'
         headers_out['X-Serein-Observation-Id'] = str(observation.id or '')

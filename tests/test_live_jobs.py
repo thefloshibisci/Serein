@@ -107,7 +107,8 @@ def test_scene_retry_endpoint_is_explicit_and_rejects_duplicate_requests(live):
     linker.link_scene.reset_mock()
     asyncio.run(update_scene_jobs(settings,linker))
     asyncio.run(update_scene_jobs(settings,linker))
-    assert linker.link_scene.await_count==1
+    # Enabling the model wakes the second failed item independently.
+    assert sorted(call.args[0] for call in linker.link_scene.await_args_list)==sorted([source,target])
     assert client.post('/api/scene-relation-jobs/retry',json=body).status_code==409
 
 

@@ -67,7 +67,7 @@ def finish_recovery(settings):
 def test_isolated_recovery_preserves_committed_sibling_and_source_ownership(settings,monkeypatch,action,upgrade):
     parent,item,saved=isolated_failed(settings)
     if upgrade:
-        monkeypatch.setattr(p,'runtime_revision',lambda:'synthetic-runtime-upgrade')
+        monkeypatch.setattr(p,'CONTRACT','synthetic-format-upgrade')
         p.initialize(settings.database)
     target=parent if action.startswith('parent_') else item['batch_id']
     client=TestClient(create_app(settings,token='synthetic',live=True),headers={'Authorization':'Bearer synthetic'})
@@ -216,7 +216,7 @@ def test_isolated_recovery_keeps_later_same_chat_routing_history_usable(settings
     if action=='replan':pending.resume(settings.database,item['id'],replan=True)
     elif action=='rebatch':asyncio.run(recovery.recover_batch(settings.database,item['batch_id'],'rebatch','REBATCH_PIPELINE_BATCH',2000))
     else:
-        monkeypatch.setattr(p,'runtime_revision',lambda:'synthetic-upgraded-runtime')
+        monkeypatch.setattr(p,'CONTRACT','synthetic-format-upgrade')
         p.initialize(settings.database)
         asyncio.run(recovery.rebuild(settings.database,item['batch_id'],'REBUILD_PIPELINE_BATCH'))
     finish_recovery(settings)
@@ -256,7 +256,7 @@ def test_completed_isolation_parent_keeps_deferred_child_replanning_legal(settin
 @pytest.mark.parametrize('action',['rebuild','skip'])
 def test_parent_recovery_rolls_back_manifest_children_routes_and_sources_on_db_failure(settings,monkeypatch,action):
     parent,item,saved=isolated_failed(settings)
-    monkeypatch.setattr(p,'runtime_revision',lambda:'synthetic-atomic-upgrade')
+    monkeypatch.setattr(p,'CONTRACT','synthetic-format-upgrade')
     p.initialize(settings.database)
     tables=('pipeline_batches','pipeline_pending_materials','pipeline_routes','pipeline_route_provenance','raw_processing','pipeline_job_failures')
     def snapshot():
@@ -314,7 +314,7 @@ def failed(settings, *, tail=False):
         with pytest.raises(OSError):
             asyncio.run(p.advance(settings.database, include_recent=True, runner=broken))
     result = asyncio.run(p.advance(settings.database, include_recent=True, runner=broken))
-    assert result['status'] == 'retained'
+    assert result['status'] == 'retry_wait' and result['next_retry_at']
     return result['batch_id']
 
 
@@ -455,7 +455,7 @@ def test_daytime_router_failure_can_skip_or_start_smaller_event_batches(settings
         asyncio.run(p.flush_routes(settings.database))
         Clock.value += timedelta(minutes=11)
     with Store(settings.database, read_only=True) as store:
-        batch_id = store.conn.execute("SELECT id FROM pipeline_batches WHERE status='waiting_materials'").fetchone()[0]
+        batch_id = store.conn.execute("SELECT id FROM pipeline_batches WHERE status='retry_wait'").fetchone()[0]
     assert batch_id.startswith('route:')
     assert recovery.recovery_preview(settings.database, batch_id, 5000)['originals'] == 12
     if action == 'skip':

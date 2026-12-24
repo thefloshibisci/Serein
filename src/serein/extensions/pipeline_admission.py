@@ -122,6 +122,21 @@ def validate(review, output, component):
     return result
 
 
+def dialogue_waits(plans, remaining):
+    """A new exchange, not another timed call on unchanged text, can satisfy the gate."""
+    waiting = set()
+    reasons = {}
+    for _, plan, _ in plans:
+        for receipt in plan.get('admission_receipts', []):
+            if receipt['disposition'] not in ('defer', 'defer_shared_bridge'):
+                continue
+            ids = remaining.intersection(receipt['source_ids'])
+            if ids:
+                waiting.update(ids)
+                reasons['waiting_for_reply' if receipt['waiting_reply'] else 'waiting_for_rounds'] = True
+    return reasons if waiting == remaining else {}
+
+
 def apply_gate(plan, component):
     """Short open activities remain pending; an explicitly closed short activity is skipped."""
     if not component.get('writer_round_gate'):

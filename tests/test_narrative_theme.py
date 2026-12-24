@@ -224,7 +224,7 @@ def test_sampling_compatibility_is_limited_to_official_haiku_55(protocol, base_u
     if protocol == 'anthropic':
         assert url == base_url + '/messages'
         assert body['stop_sequences'] == ['END'] and body['system'] == 'Synthetic rules'
-        assert headers == {'x-api-key': 'synthetic', 'anthropic-version': '2023-06-01'}
+        assert headers == {'User-Agent': 'serein/0.1', 'x-api-key': 'synthetic', 'anthropic-version': '2023-06-01'}
     else:
         assert url == base_url + '/chat/completions' and body['stop'] == ['END']
 

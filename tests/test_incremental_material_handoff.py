@@ -68,10 +68,9 @@ def _assert_snapshot(row, expected_materials):
     return snapshot
 
 
-@pytest.mark.parametrize('protected,opt_in,mode', [(False, False, 'create'),
-    (True, False, None), (True, True, 'create')])
+@pytest.mark.parametrize('protected,opt_in', [(False, False), (True, False), (True, True)])
 @pytest.mark.parametrize('material_review', [False, True])
-def test_full_event_extension_recovers_without_repeating_impossible_append(settings, protected, opt_in, mode, material_review):
+def test_full_event_extension_recovers_without_repeating_impossible_append(settings, protected, opt_in, material_review):
     save_settings(settings.database, {'pipeline': {'material_review_enabled': material_review,
                                                   'append_protected_enabled': opt_in}})
     first_ids= _ingest_window(settings, 1)
@@ -111,27 +110,22 @@ def test_full_event_extension_recovers_without_repeating_impossible_append(setti
             assert view['base_events'][0]['append_remaining_chars']==0
             if material_review:_annotate(output,[_material(key) for key in new_ids])
         if role=='event_writer':
-            assert mode is not None
             writers.append(request)
-            assert request['writer_mode']==mode
+            assert request['writer_mode']=='create'
             assert {m['id'] for m in request['messages']}==set(new_ids)
             assert request['event']['capacity_recovery']['base_event_id']==old['item_id']
         return output
-    if mode is None:
-        with pytest.raises(p.StageOutputError, match='cannot safely create a follow-up Event'):
-            asyncio.run(p.advance(settings.database,include_recent=True,runner=continuation))
-        assert not writers
-        assert _active_details(settings.database)==[old]
-        with Store(settings.database,read_only=True) as store:
-            assert not store.conn.execute('SELECT 1 FROM raw_processing WHERE raw_id IN (?,?)',
-                                          new_ids).fetchone()
-        return
     result=asyncio.run(p.advance(settings.database,include_recent=True,runner=continuation))
     assert result['events']==1 and result['processed_originals']==2 and len(writers)==1
     with Store(settings.database,read_only=True) as store:
         previous=store.conn.execute('SELECT body,status FROM fact_events WHERE item_id=?',(old['item_id'],)).fetchone()
         assert previous['body']==full_body
         assert previous['status']=='active'
+        assert store.conn.execute('SELECT count(*) FROM raw_processing WHERE raw_id IN (?,?)',
+                                  new_ids).fetchone()[0] == 2
+        if protected:
+            assert store.conn.execute('SELECT source_id FROM evidence_bindings WHERE document_id=?',
+                                      ('synthetic_scene',)).fetchone()[0] == source_id
     active=_active_details(settings.database)
     new=next(row for row in active if row['item_id']!=old['item_id'])
     assert new['recallable']==old['recallable']

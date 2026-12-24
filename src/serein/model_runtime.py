@@ -245,15 +245,16 @@ def normalize_json_response(payload, result):
 async def complete(model, payload, *, window_id='', go_session_id=None, responses=False, map_reasoning_effort=False):
     url, headers, body = request_for(model, {**payload, 'stream':False}, window_id=window_id,
                                      go_session_id=go_session_id, responses=responses, map_reasoning_effort=map_reasoning_effort)
-    timeout=httpx.Timeout(model.get('request_timeout_seconds',120),connect=15,pool=15)
+    timeout=httpx.Timeout(model.get('request_timeout_seconds') or 120,connect=15,pool=15)
     started=monotonic()
     try:
-        async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as client:
-            response = await client.post(url, headers=headers, json=body)
-            if not response.is_success:
-                raise UpstreamError(response)
-            return response.json() if responses else normalize_json_response(payload, normalize_response(model, response.json()))
-    except (httpx.TimeoutException,asyncio.CancelledError) as error:
+        async with asyncio.timeout(timeout.read):
+            async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as client:
+                response = await client.post(url, headers=headers, json=body)
+                if not response.is_success:
+                    raise UpstreamError(response)
+                return response.json() if responses else normalize_json_response(payload, normalize_response(model, response.json()))
+    except (httpx.TimeoutException,TimeoutError,asyncio.CancelledError) as error:
         annotate_timeout(error,timeout,monotonic()-started)
         raise
 

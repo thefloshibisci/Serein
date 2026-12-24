@@ -78,6 +78,12 @@ def routes(settings,auth):
     def skip_import_summary(identifier:str):
         return release_imported_originals(settings.database,identifier,skip=True)
 
+    @router.get('/v1/pipeline/recovery')
+    def pipeline_recovery_report():
+        from ..extensions.pipeline_pending import recovery_report
+        with Store(settings.database,read_only=True) as store:
+            return recovery_report(store.conn)
+
     @router.get('/v1/pipeline/status')
     def pipeline_status():
         value=status(settings.database,'pipeline')

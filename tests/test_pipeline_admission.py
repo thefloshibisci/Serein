@@ -1,6 +1,6 @@
 """Synthetic complete-exchange admission without special activity sources."""
 
-from serein.extensions.pipeline_admission import add_lookahead, apply_gate, count_rounds, validate
+from serein.extensions.pipeline_admission import add_lookahead, apply_gate, count_rounds, dialogue_waits, validate
 
 
 def _messages():
@@ -28,6 +28,16 @@ def test_two_complete_owned_exchanges_write_and_one_open_exchange_waits():
     waiting = apply_gate(_plan([1, 2], {'closed_by': None}), component)
     assert waiting['events'] == []
     assert waiting['defer_source_message_ids'] == [1, 2]
+    assert dialogue_waits([(component, waiting, [])], {1, 2}) == {'waiting_for_rounds': True}
+
+
+def test_only_a_missing_reply_is_reported_as_waiting_for_reply():
+    messages = _messages()[:1]
+    component = {'writer_round_gate': True, 'messages': messages, 'context_messages': messages}
+    plan = apply_gate(_plan([1], {'closed_by': None}), component)
+    assert dialogue_waits([(component, plan, [])], {1}) == {'waiting_for_reply': True}
+    # An independent unfinished source in this batch still needs its ordinary retry.
+    assert dialogue_waits([(component, plan, [])], {1, 3}) == {}
 
 
 def test_explicitly_closed_short_exchange_is_skipped_with_verbatim_receipt():

@@ -573,6 +573,60 @@ def test_manual_auto_boundary_restore_requeues_only_boundary_originals(settings)
     assert [item['id'] for item in json.loads(batch['input_json'])['messages']]==[1,2]
 
 
+@pytest.mark.parametrize('stage',['pending','retry_wait','waiting_materials','deferred','routed'])
+def test_auto_boundary_preserves_already_started_work_across_pause(settings,monkeypatch,stage):
+    from test_route_scope_holds import Clock,api,seed
+    from serein.extensions.pipeline_progress import counts
+    from serein.model_runtime import UpstreamError
+    db=settings.database
+    Clock.value=datetime(2026,10,11,3,10,tzinfo=p.TZ)
+    calls=api(settings,monkeypatch,lambda req:output_for(req['role'],req))
+    p.initialize(db)
+    if stage=='routed':
+        seed(settings,start=Clock.value-timedelta(hours=3),count=6)
+        asyncio.run(p.flush_routes(db))
+        with Store(db,read_only=True) as store:
+            assert store.conn.execute('SELECT count(*) FROM pipeline_routes').fetchone()[0]==12
+    else:
+        ingest(settings)
+        if stage=='pending':
+            assert p.new_batch(db,True)
+        else:
+            async def stop_at_writer(role,request):
+                if role=='event_writer':
+                    if stage=='retry_wait':raise UpstreamError(httpx.Response(429))
+                    if stage=='waiting_materials':raise p.PromptLimitError('synthetic limit')
+                    return {'evidence_sufficient':False,'self_review':{}}
+                return output_for(role,request)
+            result=asyncio.run(p.advance(db,include_recent=True,runner=stop_at_writer))
+            assert result['status']=={'retry_wait':'retry_wait','waiting_materials':'retained','deferred':'processed'}[stage]
+    with Store(db,read_only=True) as store:
+        started=[row[0] for row in store.conn.execute('SELECT id FROM raw_events ORDER BY id')]
+        frozen=[tuple(row) for row in store.conn.execute('SELECT * FROM pipeline_batches')]
+        jobs=[tuple(row) for row in store.conn.execute('SELECT * FROM pipeline_jobs')]
+    save_settings(db,{'pipeline':{'auto_enabled':False}})
+    ingest(settings,3)
+    assert asyncio.run(p.scheduled_advance(db))=={'status':'auto_paused'}
+    save_settings(db,{'pipeline':{'auto_enabled':True}})
+    with Store(db,read_only=True) as store:
+        assert [tuple(row) for row in store.conn.execute('SELECT * FROM pipeline_batches')]==frozen
+        assert [tuple(row) for row in store.conn.execute('SELECT * FROM pipeline_jobs')]==jobs
+        boundary=json.loads(store.conn.execute("SELECT value_json FROM background_state WHERE name='pipeline_auto_boundary'").fetchone()[0])
+        assert boundary['skipped_originals']==2 and boundary['raw_id']==len(started)+2
+        assert counts(store)['admitted']==len(started)
+        assert counts(store)['processed']==0
+    calls.clear()
+    Clock.value+=timedelta(days=1)
+    for _ in range(3):asyncio.run(p.scheduled_advance(db))
+    with Store(db,read_only=True) as store:
+        assert [r[0] for r in store.conn.execute("SELECT raw_id FROM raw_processing WHERE outcome='settled' ORDER BY raw_id")]==started
+        assert [r[0] for r in store.conn.execute("SELECT raw_id FROM raw_processing WHERE outcome='auto_boundary' ORDER BY raw_id")]==[len(started)+1,len(started)+2]
+        assert counts(store)['processed']==len(started)
+        assert store.conn.execute("SELECT count(*) FROM pipeline_pending_materials WHERE status IN ('open','running')").fetchone()[0]==0
+    assert sum(r['role']=='event_writer' for r in calls)==1
+    assert sum(r['role']=='track_router' for r in calls)==int(stage=='pending')
+
+
 def test_pipeline_status_and_restore_endpoint_show_auto_boundary_backlog(settings):
     from fastapi.testclient import TestClient
     from serein.api.http import create_app

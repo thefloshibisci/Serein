@@ -568,9 +568,16 @@ def test_omitted_extend_keeps_only_the_resolved_base_claim(settings):
         base = store.conn.execute("SELECT item_id FROM fact_events WHERE status='active'").fetchone()[0]
         assert p.pending_materials._reserved_targets(store.conn, result['batch_id']) == {base}
     ingest(settings, 3)
-    assert asyncio.run(p.advance(settings.database, include_recent=True, runner=synthetic_runner))['status'] == 'retained'
+    later = asyncio.run(p.advance(settings.database, include_recent=True, runner=synthetic_runner))
+    assert later['status'] == 'processed' and later['events'] == 1 and later['processed_originals'] == 2
     with Store(settings.database, read_only=True) as store:
-        assert not store.conn.execute('SELECT 1 FROM raw_processing WHERE raw_id > 2').fetchone()
+        active = {row[0] for row in store.conn.execute("SELECT item_id FROM fact_events WHERE status='active'")}
+        assert len(active) == 2 and base in active
+        assert {row[0] for row in store.conn.execute('SELECT message_id FROM fact_event_sources WHERE item_id=?',
+                                                    ((active - {base}).pop(),))} == {'u3', 'a3'}
+        assert [row[0] for row in store.conn.execute('SELECT raw_id FROM raw_processing ORDER BY raw_id')] == [1, 2, 5, 6]
+        pending, = p.pending_materials.entries(store.conn)
+        assert pending['status'] == 'open' and pending['source_ids'] == [3, 4]
 
 
 def test_curator_omission_also_retains_overlapping_bridge_corridor():
@@ -680,7 +687,7 @@ def test_parked_correction_is_readable_but_not_owned(settings):
     assert len(latest.normalize_event_curator_output(deferred,component)['defer_source_message_ids'])==2
 
 
-def test_latest_rolling_policy_does_not_force_unrelated_leaves_and_defers_blockers(settings):
+def test_latest_rolling_policy_leaves_unrelated_and_protected_versions_alone(settings):
     ingest(settings);asyncio.run(p.advance(settings.database,include_recent=True,runner=synthetic_runner));ingest(settings,2)
     task=curator_task(settings);component=copy.deepcopy(task['request']['component'])
     base=component['base_event_candidates'][0]
@@ -690,6 +697,13 @@ def test_latest_rolling_policy_does_not_force_unrelated_leaves_and_defers_blocke
     normalized=latest.normalize_event_curator_output(plan,component)
     assert normalized['events'][0]['base_event_ids']==[base['event_id']]
     base['protected']=True
+    normalized=latest.normalize_event_curator_output(plan,component)
+    assert not normalized['defer_source_message_ids'] and not normalized['hard_skips']
+    created, = normalized['events']
+    assert created['action'] == 'create' and not created['base_event_ids']
+    assert created['source_message_ids'] == [row['id'] for row in component['messages']]
+    assert created['protection_recovery']['base_event_id'] == base['event_id']
+    base['source_message_ids'].append(component['messages'][0]['id'])
     normalized=latest.normalize_event_curator_output(plan,component)
     assert normalized['events']==[] and len(normalized['defer_source_message_ids'])==2
     assert normalized['hard_skips'][0]['blocking_flags']==['protected']
@@ -1013,9 +1027,10 @@ def test_image_transcription_defaults_only_deterministic_unreadable_flag():
     assert blank[0]['unreadable'] is True
 
 
-def test_runtime_revision_holds_frozen_work_and_preserves_producer_proof(settings):
+@pytest.mark.parametrize('contract', [p.CONTRACT, 'superseded-format'])
+def test_only_a_task_format_change_replans_frozen_work_and_preserves_producer_proof(settings,contract):
     p.initialize(settings.database)
-    stale={'contract':p.CONTRACT,'runtime_revision':'stale','routing_messages':[]}
+    stale={'contract':contract,'runtime_revision':'stale','routing_messages':[]}
     with Store(settings.database) as store:
         for index,status in enumerate(('pending','needs_repair','routing_only','routed'),1):
             store.conn.execute('INSERT INTO pipeline_batches(id,scope,input_json,status) VALUES (?,?,?,?)',
@@ -1028,7 +1043,9 @@ def test_runtime_revision_holds_frozen_work_and_preserves_producer_proof(setting
         rows=store.conn.execute("SELECT status FROM pipeline_batches WHERE id LIKE 'stale-%' ORDER BY id").fetchall()
         assert store.conn.execute('SELECT count(*) FROM pipeline_routes WHERE raw_id=999').fetchone()[0]==1
         assert store.conn.execute('SELECT count(*) FROM pipeline_route_provenance WHERE raw_id=999').fetchone()[0]==1
-    assert [row['status'] for row in rows]==['needs_repair','needs_repair','needs_repair','routed']
+    expected = (['pending','needs_repair','routing_only','routed'] if contract == p.CONTRACT
+                else ['needs_repair','needs_repair','needs_repair','routed'])
+    assert [row['status'] for row in rows] == expected
 
 def test_transcribe_component_prefers_frozen_exact_receipt(settings,monkeypatch):
     import hashlib

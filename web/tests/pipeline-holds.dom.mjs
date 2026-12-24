@@ -37,7 +37,7 @@ try{
  const wait=()=>new Promise(resolve=>setTimeout(resolve,30));
  await act(async()=>{root=mount();await wait();});
  assert.match(document.body.textContent,/chat-held/);assert.match(document.body.textContent,/chat-backoff/);
- assert.match(document.body.textContent,/下次重试/);assert.match(document.body.textContent,/其他聊天可继续/);
+ assert.match(document.body.textContent,/下次重试/);assert.match(document.body.textContent,/同一聊天中的其他独立材料继续处理/);
  assert.match(document.body.textContent,/当日尚未全部结算/);assert.equal(mutations.length,0);
  assert.match(document.body.textContent,/route:repair/);
  const omissionNotices=[...document.querySelectorAll('.import-error')].filter(p=>p.textContent.includes('原话编号：10'));

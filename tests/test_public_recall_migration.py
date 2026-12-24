@@ -81,7 +81,7 @@ def test_domain_projection_and_settings_policy_agree_without_rewriting(deploymen
         assert store.read('old')['metadata']=={'domain':['tech']}
 
 
-def test_worker_waits_after_recovery_until_manual_preparation_finishes(deployment, monkeypatch):
+def test_worker_recovers_after_unauthorized_without_manual_preparation(deployment, monkeypatch):
     settings, client = deployment
     configure(client).raise_for_status()
     client.patch('/v1/settings', json={'assignments': {'embedding': 'model-a'}}).raise_for_status()
@@ -103,18 +103,12 @@ def test_worker_waits_after_recovery_until_manual_preparation_finishes(deploymen
     monkeypatch.setattr(httpx, 'Client', lambda **kw: original(transport=httpx.MockTransport(embed), **kw))
     assert client.post('/v1/settings/prepare-memory').status_code == 400
     state = client.get('/v1/settings/index-status').json()
-    assert state['status'] == 'paused' and state['pending'] > 0
-    client.post('/v1/settings/resume-index', json={
-        'confirm': 'RESUME_INDEX_EMBEDDING', 'recovery_token': state['recovery_token'],
-    }).raise_for_status()
-    resumed = client.get('/v1/settings/index-status').json()
-    assert resumed['status'] == 'ready' and resumed['attempts'] == 0
-    for _ in range(2):
-        assert update_pending(settings, background_poll=True)['status'] == 'waiting_for_preparation'
-        assert client.get('/v1/settings/index-status').json() == resumed
+    assert state['status'] == 'backoff' and state['pending'] > 0
+    from serein.recall.index_safety import IndexBlocked
+    with pytest.raises(IndexBlocked):
+        update_pending(settings, background_poll=True)
     assert len(calls) == 1
-
-    client.post('/v1/settings/prepare-memory').raise_for_status()
+    monkeypatch.setattr('time.time', lambda: state['retry_at'] + 1)
     assert update_pending(settings, background_poll=True)['remaining'] == 0
     assert client.get('/v1/settings/index-status').json()['pending'] == 0
 

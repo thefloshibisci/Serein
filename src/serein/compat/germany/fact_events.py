@@ -49,6 +49,10 @@ def _normalized_search_text(value: Any) -> str:
 class FactEventStore:
     """SQLite owner for reviewed Fact/Event objects and their raw evidence."""
 
+    @staticmethod
+    def _append_manual_predecessors_allowed(conn, item_ids):
+        return False
+
     def __init__(self, config: dict[str, Any] | None = None, *, create: bool = False):
         config = config or {}
         state_dir = str(
@@ -415,7 +419,10 @@ class FactEventStore:
                             for row in family_rows
                             if not str(row["origin_id"] or "").startswith("assistant_bridge:")
                         )
-                        if untrusted_family_ids:
+                        if untrusted_family_ids and not (
+                            raw_items[index].get("append_only") is True
+                            and self._append_manual_predecessors_allowed(conn, untrusted_family_ids)
+                        ):
                             raise FactEventSettlementBlockedError(
                                 "manual_or_untrusted_provenance: "
                                 + ",".join(untrusted_family_ids)

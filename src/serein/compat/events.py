@@ -131,6 +131,8 @@ class Events(FactEventStore):
             # Only this explicit prose-correction path follows the old mailbox
             # choice. Pipeline settlements and multi-predecessor merges do not.
             conn.correction = (row, current['item_id'])
+            if current['item_id'] != row['item_id']:
+                _follow_pipeline_correction(conn, row['item_id'], current['item_id'])
         return result
 
     def settle(self, operation_id, raw_items, *, before_commit=None):
@@ -148,6 +150,26 @@ class Events(FactEventStore):
             _settling.reset(marker)
             _settlement_check.reset(check_marker)
 
+    @staticmethod
+    def _append_manual_predecessors_allowed(conn, item_ids):
+        """A prose correction keeps its original evidence and permits exact appends."""
+        if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='pipeline_event_details'").fetchone():
+            return False
+        fields = 'source_system,session_id,message_id,content_sha256,role,created_at'
+        def sources(key):
+            return {tuple(row) for row in conn.execute(
+                'SELECT '+fields+' FROM fact_event_sources WHERE item_id=?', (key,))}
+        for key in item_ids:
+            row = conn.execute('SELECT details_json FROM pipeline_event_details WHERE event_id=?', (key,)).fetchone()
+            previous = json.loads(row[0]).get('corrected_from_event_id') if row else None
+            if not previous or not conn.execute(
+                    'SELECT 1 FROM fact_event_replacement_edges WHERE predecessor_id=? AND successor_id=?',
+                    (previous, key)).fetchone():
+                return False
+            if sources(previous) != sources(key):
+                return False
+        return bool(item_ids)
+
     def read_many(self, item_ids, *, include_sources=True, resolve_active_successors=False):
         result = super().read_many(item_ids, include_sources=include_sources,
                                    resolve_active_successors=resolve_active_successors)
@@ -160,6 +182,56 @@ class Events(FactEventStore):
                     resolution['blocking_reasons'] = sorted(reasons)
                     resolution['blocked'] = bool(resolution.get('blocked') or reasons)
         return result
+
+
+def _follow_pipeline_correction(conn, before, current):
+    """Keep corrected Events in their Track without reusing old writing choices."""
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='pipeline_track_events'").fetchone():
+        return
+    conn.execute('INSERT OR IGNORE INTO pipeline_track_events(track_id,event_id) '
+                 'SELECT track_id,? FROM pipeline_track_events WHERE event_id=?', (current, before))
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE name='pipeline_event_details'").fetchone():
+        previous = conn.execute('SELECT details_json FROM pipeline_event_details WHERE event_id=?',
+                                (before,)).fetchone()
+        if previous:
+            details = json.loads(previous[0])
+            conn.execute('INSERT OR IGNORE INTO pipeline_event_details VALUES (?,?)',
+                         (current, encode({'corrected_from_event_id': before,
+                            'source_activity_roles': details.get('source_activity_roles', {})})))
+
+
+def recover_pipeline_corrections(conn):
+    """Reconnect pre-upgrade prose corrections once, following their existing edges."""
+    marker = 'pipeline_corrections_v1'
+    if conn.execute('SELECT 1 FROM background_state WHERE name=?', (marker,)).fetchone():
+        return 0
+    children = {}
+    for row in conn.execute('SELECT r.predecessor_id,r.successor_id FROM fact_event_replacement_edges r '
+            "JOIN fact_events e ON e.item_id=r.successor_id WHERE COALESCE(e.origin_id,'')='' "
+            "AND e.item_type='event' AND e.status!='tombstoned'"):
+        children.setdefault(row[0], []).append(row[1])
+    queue = [row[0] for row in conn.execute('SELECT DISTINCT event_id FROM pipeline_track_events')]
+    signatures, seen, recovered = {}, set(), 0
+    def sources(key):
+        if key not in signatures:
+            signatures[key] = {tuple(row) for row in conn.execute(
+                'SELECT source_system,session_id,message_id,content_sha256,role,created_at '
+                'FROM fact_event_sources WHERE item_id=?', (key,))}
+        return signatures[key]
+    while queue:
+        before = queue.pop()
+        if before in seen:
+            continue
+        seen.add(before)
+        for current in children.get(before, []):
+            if not sources(before) or sources(before) != sources(current):
+                continue
+            _follow_pipeline_correction(conn, before, current)
+            queue.append(current)
+            recovered += 1
+    conn.execute('INSERT OR IGNORE INTO background_state VALUES (?,?)',
+                 (marker, encode({'reconnected': recovered})))
+    return recovered
 
 
 def reference_blockers(conn, key):

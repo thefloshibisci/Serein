@@ -93,17 +93,28 @@ def load_tracks(store, source, session, before_id, message, *, lookback_days=3):
             from .pipeline_recovery import _frames
             producer=store.conn.execute('SELECT b.* FROM pipeline_route_provenance r '
                 'JOIN pipeline_batches b ON b.id=r.batch_id WHERE r.raw_id=?',(original['id'],)).fetchone()
-            historical=None;frame_crosses_start=False
+            historical=None;frame_crosses_start=False;created_after_start=False
             if producer:
                 for frame in _frames(store.conn.execute('PRAGMA database_list').fetchone()[2],dict(producer)):
                     if original['id'] not in {m['id'] for m in frame['messages']}:continue
                     if (max(m['id'] for m in frame['messages'])>=before_id or
                             any(datetime.fromisoformat(m['created_at'].replace('Z','+00:00'))>reference for m in frame['messages'])):
                         frame_crosses_start=True
+                        # The accepted request also records the state before
+                        # this producer. Use that earlier card when available.
+                        if min(m['id'] for m in frame['messages'])<=before_id and 'pre_tracks' in frame:
+                            prior=next((c for c in frame['pre_tracks'] if c['track_id']==card['track_id']),None)
+                            if prior:
+                                assert_before(store,[prior],before_id)
+                                historical=prior
+                                break
+                            created_after_start=True
                         continue
                     historical=next((c for c in frame['tracks'] if c['track_id']==card['track_id']),None)
                     if historical:break
             if historical is None:
+                if created_after_start:
+                    continue
                 if frame_crosses_start:
                     # A foreign Track whose producer read past this point is not yet a candidate.
                     if producer['scope'] != scope and card['origin_session_id'] != scope:

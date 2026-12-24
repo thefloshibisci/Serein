@@ -296,7 +296,7 @@ export function BasementRelationshipProposals() {
         <section className="relationship-manual-form" aria-label="未完成的关联任务">
           <header><div>
             <strong>关联未完成 · {failedJobs.length} 条</strong>
-            <p>失败后不会自动重复请求。修正模型配置后可重试一次，会调用模型；再次失败仍会暂停。</p>
+            <p>失败后后台会自动退避重试，其他记忆继续处理。也可点击按钮立即重试。</p>
           </div></header>
           {failedJobs.map((job) => (
             <div className="review-toolbar" key={job.scene_id}>

@@ -62,23 +62,33 @@ async def update_scene_jobs(settings, linker):
 async def _update_scene_jobs(settings, linker):
     from uuid import uuid4
     from ..work_tasks import failure_reason
+    from ..background_retry import retry_delay
+    from ..deployment import task_model
+    from hashlib import sha256
+    configuration_signature=sha256(encode(task_model(settings.database,'relations') or {}).encode()).hexdigest()
     with Store(settings.database, read_only=True) as store:
         rows = store.conn.execute("""
-            SELECT j.scene_id, MAX(j.sequence) sequence FROM scene_jobs j
+            SELECT j.scene_id, MAX(j.sequence) sequence, s.value_json FROM scene_jobs j
             LEFT JOIN background_state s ON s.name='scene-job:' || j.scene_id
             GROUP BY j.scene_id
             HAVING MAX(j.sequence)>COALESCE(json_extract(s.value_json,'$.through_sequence'),0)
+                OR (json_extract(s.value_json,'$.status') IN ('failed','interrupted')
+                    AND (COALESCE(json_extract(s.value_json,'$.next_attempt_at'),0)<=?
+                         OR COALESCE(json_extract(s.value_json,'$.configuration_signature'),'')!=?))
             ORDER BY MIN(j.sequence) LIMIT 100
-        """).fetchall()
+        """, (time.time(),configuration_signature)).fetchall()
     scenes = SceneReader(settings.database)
     failed = 0
     for row in rows:
         key, sequence = row['scene_id'], row['sequence']
-        # Persist before awaiting the provider. A crash/restart must not silently
-        # repeat a request whose response or billing outcome may be unknown.
+        previous=json.loads(row['value_json']) if row['value_json'] else {}
+        count=(previous.get('retry_count',0) if previous.get('through_sequence')==sequence else 0)+1
+        # Keep the attempt and its next wakeup durable before calling the model.
         state = {'scene_id': key, 'through_sequence': sequence, 'attempt_id': uuid4().hex,
-                 'status': 'interrupted', 'updated_at': now(), 'attempts': [],
-                 'error': '请求尚未完成，或服务在处理中中断；不会自动重复请求。'}
+                 'status': 'interrupted', 'updated_at': now(), 'attempts': [], 'retry_count':count,
+                 'next_attempt_at':time.time()+max(600,retry_delay(count)),
+                 'configuration_signature':configuration_signature,
+                 'error': '请求尚未完成，或服务在处理中中断；后台将按退避时间自动继续。'}
         def save_state():
             with Store(settings.database) as store:
                 store.conn.execute('INSERT INTO background_state VALUES (?,?) ON CONFLICT(name) DO UPDATE SET value_json=excluded.value_json',
@@ -109,19 +119,19 @@ async def _update_scene_jobs(settings, linker):
                             'evidence_not_verbatim': '证据为空或未匹配原文'}
                         reasons.extend(dict.fromkeys(rejection_labels.get(r.get('reason'), r.get('reason','未知原因'))
                             for a in attempts for r in a.get('rejections', [])))
-                        state.update(status='failed', attempts=attempts,
+                        state.update(status='failed', attempts=attempts,next_attempt_at=time.time()+retry_delay(count),
                                      error='；'.join(reasons) or '关联处理未成功')
                         save_state();failed += 1
-                        logger.warning('Scene relation paused: %s: %s', key, state['error'])
+                        logger.warning('Scene relation will retry: %s: %s', key, state['error'])
                         continue
             with Store(settings.database) as store, store.transaction(immediate=True):
                 store.conn.execute('DELETE FROM scene_jobs WHERE scene_id=? AND sequence<=?', (key, sequence))
-                state.update(status='completed', error='', attempts=result.get('attempts', []))
+                state.update(status='completed', error='', retry_count=0, next_attempt_at=0, attempts=result.get('attempts', []))
                 store.conn.execute('UPDATE background_state SET value_json=? WHERE name=?', (encode(state), 'scene-job:'+key))
         except Exception as exc:
-            state.update(status='failed', error=failure_reason(exc))
+            state.update(status='failed', error=failure_reason(exc),next_attempt_at=time.time()+retry_delay(count,exc))
             save_state();failed += 1
-            logger.exception('Scene relation paused; no automatic retry: %s', key)
+            logger.exception('Scene relation will retry automatically: %s', key)
     return {'status': 'updated' if rows else 'current', 'failed': failed}
 
 
@@ -156,7 +166,12 @@ class BackgroundJobs:
                     next_scan = time.monotonic() + self.scout._narrative_revision_scan_settings()['check_interval_seconds']
                 if self.dreams and time.monotonic() >= next_dream:
                     try:
-                        await self.dreams.run_due(DreamMaterialReader(self.settings.database),DreamVectors(self.settings))
+                        from ..configured_models import EmbeddingPreparationRequired
+                        try:vectors=DreamVectors(self.settings)
+                        except EmbeddingPreparationRequired:
+                            # The cue cache can be built lazily on the next read.
+                            vectors=None
+                        await self.dreams.run_due(DreamMaterialReader(self.settings.database),vectors)
                     except Exception:
                         logger.exception('Dream generation failed')
                     next_dream=time.monotonic()+self.dreams.check_interval_minutes*60

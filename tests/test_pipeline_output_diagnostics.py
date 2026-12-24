@@ -140,9 +140,9 @@ def test_needs_repair_is_not_reported_as_a_missing_paused_batch(settings):
 
 
 @pytest.mark.parametrize('outdated',[False,True])
-def test_existing_repair_hold_gets_runtime_guidance_only_when_revision_differs(settings,outdated):
+def test_existing_repair_hold_gets_runtime_guidance_only_when_contract_differs(settings,outdated):
     p.initialize(settings.database)
-    data=encode({'contract':p.CONTRACT,'runtime_revision':'older-synthetic-code' if outdated else p.runtime_revision()})
+    data=encode({'contract':'older-format' if outdated else p.CONTRACT,'runtime_revision':'older-synthetic-code'})
     detail=encode({'status':'needs_repair','reason':'Frozen predecessor frame disagrees'})
     with Store(settings.database) as store:
         store.conn.execute("INSERT INTO pipeline_batches(id,scope,input_json,status,result_json) VALUES (?,?,?,'needs_repair',?)",

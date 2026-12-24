@@ -130,22 +130,27 @@ def test_explicit_resume_after_rejected_correction_uses_new_model(settings,monke
     assert calls[before][:2]==(role,'replacement')
 
 
-def test_daytime_router_http400_is_not_retried_across_scheduler_ticks(settings, monkeypatch):
+def test_daytime_router_http400_retries_only_when_due(settings, monkeypatch):
     configure(settings, daytime=True)
     calls = []
     def reply(request, frozen):
         calls.append(frozen['role'])
-        return invalid_response(request, frozen, 'http400')
+        if len(calls)==1:
+            return invalid_response(request, frozen, 'http400')
+        return httpx.Response(200,json={'choices':[{'message':{'content':json.dumps(short_output(frozen['role'],frozen))}}]})
     transport(settings, monkeypatch, reply)
     for _ in range(12):
         asyncio.run(p.flush_routes(settings.database))
-        # Advance retry eligibility without actually waiting 5/10 minutes.
-        with Store(settings.database) as store:
-            store.conn.execute("UPDATE pipeline_batches SET result_json=json_set(result_json,'$.next_retry_at','2000-01-01T00:00:00+00:00') WHERE status='retry_wait'")
     assert len(calls) == 1
-    with Store(settings.database, read_only=True) as store:
+    with Store(settings.database) as store:
         assert store.conn.execute('SELECT count(*) FROM pipeline_batches').fetchone()[0] == 1
         assert store.conn.execute("SELECT count(*) FROM pipeline_pending_materials WHERE status='open'").fetchone()[0] == 1
+        store.conn.execute("UPDATE pipeline_batches SET result_json=json_set(result_json,'$.next_retry_at','2000-01-01T00:00:00+00:00') WHERE status='retry_wait'")
+    asyncio.run(p.flush_routes(settings.database))
+    assert len(calls)>1
+    with Store(settings.database, read_only=True) as store:
+        assert store.conn.execute("SELECT count(*) FROM pipeline_batches WHERE status='routed'").fetchone()[0]==1
+        assert store.conn.execute("SELECT count(*) FROM pipeline_pending_materials WHERE status='open'").fetchone()[0]==0
 
 
 def test_api_event_writer_works_without_agent_or_narrative_api_writer(settings, monkeypatch):
@@ -210,7 +215,8 @@ def test_temporary_http_limit_waits_then_reuses_all_completed_jobs(settings, mon
         asyncio.run(p.advance(settings.database, include_recent=True))
         assert calls == previous
         with Store(settings.database) as store:
-            assert store.conn.execute('SELECT count(*) FROM pipeline_pending_materials').fetchone()[0] == 0
+            reserved,=store.conn.execute('SELECT batch_id,status FROM pipeline_pending_materials')
+            assert tuple(reserved)==(wait['batch_id'],'open')
             store.conn.execute("UPDATE pipeline_batches SET result_json=json_set(result_json,'$.next_retry_at',"
                                "'2000-01-01T00:00:00+00:00') WHERE status='retry_wait'")
     result = asyncio.run(p.advance(settings.database, include_recent=True))
@@ -285,17 +291,18 @@ def test_route_only_recovers_from_429_on_later_flush(settings, monkeypatch):
     with Store(settings.database, read_only=True) as store:
         assert store.conn.execute("SELECT count(*) FROM pipeline_batches WHERE status='routed'").fetchone()[0] == 1
         assert store.conn.execute('SELECT count(*) FROM raw_processing').fetchone()[0] == 0
-        assert store.conn.execute('SELECT count(*) FROM pipeline_pending_materials').fetchone()[0] == 0
+        assert store.conn.execute("SELECT count(*) FROM pipeline_pending_materials WHERE status='resolved_routing'").fetchone()[0] == 1
 
 
-def test_rate_limit_in_one_isolated_group_keeps_settled_sibling(settings):
+@pytest.mark.parametrize('failed_writer',[1,2])
+def test_rate_limit_in_one_isolated_group_keeps_settled_sibling(settings,failed_writer):
     from test_pipeline_pending import isolation_inputs, isolation_output
     from serein.model_runtime import UpstreamError
     isolation_inputs(settings)
     calls = []
     async def run(role, request):
         calls.append(role)
-        if role == 'event_writer' and calls.count(role) == 2:
+        if role == 'event_writer' and calls.count(role) == failed_writer:
             raise UpstreamError(httpx.Response(429))
         return isolation_output(role, request)
     def advance():

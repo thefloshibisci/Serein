@@ -41,48 +41,51 @@ def indexed(tmp_path):
     return settings, Client()
 
 
-def test_deterministic_pause_survives_new_writes_configuration_and_rebuild(indexed):
+def test_configuration_failure_waits_and_configuration_change_wakes(indexed, monkeypatch):
     settings, client = indexed
+    clock = [1000.0]
+    monkeypatch.setattr('time.time', lambda: clock[0])
     client.error = ValueError('synthetic-key secret body https://private.invalid')
     with pytest.raises(IndexBlocked):
         update_pending(settings, client=client)
     before = index_status(settings.database)
-    assert before['status'] == 'paused' and before['attempts'] == 1
+    assert before['status'] == 'backoff' and before['attempts'] == 1
+    assert before['retry_at'] == 22600
     assert 'secret' not in json.dumps(before)
     with Store(settings.database) as store:
-        store.create('new', 'event', 'New', 'Saved while paused')
+        store.create('new', 'event', 'New', 'Saved during retry wait')
         store.conn.execute('INSERT INTO index_outbox(document_id) VALUES (?)', ('new',))
+    with pytest.raises(IndexBlocked):
+        fill_vectors(settings, client=client)
+    assert len(client.calls) == 1
     changed = replace(settings, index=settings.index.parent/'new-model.db')
     build_index(settings.database, changed.index)
-    for call in (lambda: update_pending(changed, client=client), lambda: fill_vectors(settings, client=client)):
-        with pytest.raises(IndexBlocked):
-            call()
-    assert len(client.calls) == 1
-    assert index_status(settings.database)['pending'] == before['pending'] + 1
-    assert index_status(settings.database)['attempts'] == 1
+    with sqlite3.connect(changed.index) as conn:
+        conn.executemany('INSERT INTO settings VALUES (?,?)',
+                         [('embedding_profile', json.dumps(client.profile)), ('embedding_dimension', '2')])
+    client.error = None
+    assert update_pending(changed, client=client)['updated'] == 19
+    assert index_status(settings.database)['pending'] == 0
 
 
-def test_transient_budget_backoff_retry_after_and_restart(indexed, monkeypatch):
+def test_transient_backoff_keeps_retrying_after_restart(indexed, monkeypatch):
     settings, client = indexed
     clock = [1000.0]
-    monkeypatch.setattr('serein.recall.index_safety.time.time', lambda: clock[0])
-    client.error = EmbeddingTransientError('private request', retry_after=30)
-    for attempt in range(1, 4):
-        with pytest.raises(IndexBlocked):
-            update_pending(settings, client=client)
-        state = index_status(settings.database)  # new connection, durable budget
-        assert state['attempts'] == attempt
-        assert len(client.calls) == attempt
-        if attempt < 3:
-            assert state['retry_at'] == clock[0] + 30
-            with pytest.raises(IndexBlocked):
-                update_pending(replace(settings), client=client)
-            clock[0] = state['retry_at']
-    for _ in range(3):
+    monkeypatch.setattr('time.time', lambda: clock[0])
+    client.error = EmbeddingTransientError('private request', retry_after=90)
+    for attempt in range(1, 6):
         with pytest.raises(IndexBlocked):
             update_pending(replace(settings), client=client)
-    assert len(client.calls) == 3 and state['status'] == 'paused'
-    assert state['pending'] > 0
+        state = index_status(settings.database)
+        assert state['attempts'] == attempt and len(client.calls) == attempt
+        assert state['status'] == 'backoff'
+        assert state['retry_at'] >= clock[0] + 90
+        with pytest.raises(IndexBlocked):
+            update_pending(replace(settings), client=client)
+        clock[0] = state['retry_at']
+    client.error = None
+    assert update_pending(settings, client=client)['updated'] == 18
+    assert index_status(settings.database)['pending'] == 0
 
 
 def test_successful_batches_reused_after_explicit_recovery(indexed):
@@ -140,20 +143,21 @@ def test_concurrent_worker_and_recovery_cannot_duplicate_requests(indexed):
     assert len(client.calls) == 2  # two distinct batches, only one worker
 
 
-def test_interrupted_request_is_not_replayed(indexed):
+def test_interrupted_request_recovers_after_lease_with_saved_batches(indexed, monkeypatch):
     settings, client = indexed
+    clock = [1000.0]
+    monkeypatch.setattr('time.time', lambda: clock[0])
     @guarded_index
     def interrupted(settings):
-        raise KeyboardInterrupt()  # death after reservation, before acknowledgement
+        raise KeyboardInterrupt()
     with pytest.raises(KeyboardInterrupt):
         interrupted(settings)
-    assert index_status(settings.database)['status'] == 'running'
     with pytest.raises(IndexBlocked):
         update_pending(settings, client=client)
     state = index_status(settings.database)
-    assert state['status'] == 'paused' and state['reason'] == 'interrupted_operation'
+    assert state['status'] == 'backoff' and state['reason'] == 'interrupted_operation'
     assert state['attempts'] == 1 and not client.calls
-    resume_index(settings.database, state['recovery_token'])
+    clock[0] = state['retry_at']
     assert update_pending(settings, client=client)['updated'] == 18
 
 
@@ -234,38 +238,41 @@ def test_timeout_and_network_errors_are_transient(indexed, error_type):
     assert 'secret' not in str(caught.value)
 
 
-def test_background_poll_preserves_manual_retry_budget(indexed, monkeypatch):
+def test_background_poll_can_resume_another_entry_point_after_backoff(indexed, monkeypatch):
     settings, client = indexed
-    clock = [1000.]
-    monkeypatch.setattr('serein.recall.index_safety.time.time', lambda: clock[0])
-    client.error = EmbeddingTransientError('temporary', retry_after=30)
+    clock = [1000.0]
+    monkeypatch.setattr('time.time', lambda: clock[0])
+    client.error = EmbeddingTransientError('temporary', retry_after=90)
     with pytest.raises(IndexBlocked):
         fill_vectors(settings, client=client)
     state = index_status(settings.database)
-    for elapsed in (1, 30):
-        clock[0] = 1000 + elapsed
-        with pytest.raises(IndexBlocked):
-            update_pending(settings, client=client, background_poll=True)
-        assert index_status(settings.database) == state
+    clock[0] = 1001
+    with pytest.raises(IndexBlocked):
+        update_pending(settings, client=client, background_poll=True)
+    assert index_status(settings.database) == state
+    clock[0] = state['retry_at']
+    client.error = None
+    assert update_pending(settings, client=client, background_poll=True)['updated'] == 18
+
+
+def test_changing_entry_point_preserves_due_time_without_manual_recovery(indexed, monkeypatch):
+    settings, client = indexed
+    clock = [1000.0]
+    monkeypatch.setattr('time.time', lambda: clock[0])
+    client.error = EmbeddingTransientError('temporary')
+    with pytest.raises(IndexBlocked):
+        update_pending(settings, client=client)
+    state = index_status(settings.database)
+    with pytest.raises(IndexBlocked):
+        fill_vectors(settings, client=client)
+    assert index_status(settings.database) == state
+    assert len(client.calls) == 1
+    clock[0] = state['retry_at']
     client.error = None
     assert fill_vectors(settings, client=client)['embedded'] == 18
 
 
-def test_changing_entry_point_during_backoff_requires_recovery(indexed):
-    settings, client = indexed
-    client.error = EmbeddingTransientError('temporary')
-    with pytest.raises(IndexBlocked):
-        update_pending(settings, client=client)
-    with pytest.raises(IndexBlocked):
-        fill_vectors(settings, client=client)
-    state = index_status(settings.database)
-    assert state['status'] == 'paused' and state['attempts'] == 1
-    assert state['reason'] == 'index_configuration_changed'
-    assert len(client.calls) == 1
-    resume_index(settings.database, state['recovery_token'])
-
-
-def test_same_assignment_with_changed_model_cannot_clear_failed_budget(indexed):
+def test_corrected_model_assignment_wakes_without_resetting_attempts(indexed):
     from serein.deployment import save_settings
     settings, _ = indexed
     model = dict(id='embedding', label='Synthetic', model='model-one', base_url='https://synthetic.invalid', api_key='')
@@ -280,8 +287,8 @@ def test_same_assignment_with_changed_model_cannot_clear_failed_budget(indexed):
     save_settings(settings.database, {'models':[{**model, 'model':'model-two'}]})
     with pytest.raises(IndexBlocked):
         operation(settings)
-    assert calls == [1]
-    assert index_status(settings.database)['reason'] == 'index_configuration_changed'
+    assert calls == [1, 1]
+    assert index_status(settings.database)['attempts'] == 2
 
 
 def test_uninitialized_status_is_stable_and_read_only(indexed):

@@ -421,6 +421,8 @@ def advance_import(settings,identifier,*,batch_size=DEFAULT_BATCH_SIZE):
     # Schema setup is outside the write transaction; row inserts below reuse it.
     archive=ImportArchive({'raw_events':{'db_path':str(settings.database)}})
     with Store(settings.database) as store,store.transaction(immediate=True):
+        from .work_tasks import ensure_current_lease
+        ensure_current_lease(store)
         row=store.conn.execute('SELECT * FROM file_imports WHERE id=?',(identifier,)).fetchone()
         if row is None:raise ValueError('找不到导入任务')
         data=json.loads(row['payload_json']);start=row['cursor'];errors=json.loads(row['errors_json'])

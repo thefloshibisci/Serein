@@ -91,7 +91,7 @@ async def run(settings):
     items=collect(settings.database)
     directory=Path(settings.database).parent/'migrations'/'cue-repair'/uuid4().hex
     saved_backup=_backup(settings.database,directory)
-    report={'backup':str(saved_backup),'total':len(items),'completed':0,'full_tagging':0,'cues_only':0,'empty':0}
+    report={'backup':str(saved_backup),'total':len(items),'completed':0,'failed':0,'full_tagging':0,'cues_only':0,'empty':0}
     report_path=directory/'report.json'
     ledger=_ledger(settings.database)
     try:
@@ -100,9 +100,13 @@ async def run(settings):
             previous=ledger.execute('SELECT * FROM jobs WHERE document_id=?',(item['document_id'],)).fetchone()
             feedback=previous['error'] if previous and previous['stamp']==item['stamp'] else ''
             with Store(settings.database,read_only=True) as store:
-                doc=store.read(item['document_id']);materials,current_stamp=snapshot(store,doc)
-            if not doc or doc['revision']!=item['revision'] or current_stamp!=item['stamp']:
-                raise ValueError('待补 cues 的 Scene 已改变，请重新预览')
+                doc=store.read(item['document_id'])
+                if not doc or doc['lifecycle']!='active' or doc['metadata'].get('scene_cues'):
+                    continue
+                materials,current_stamp=snapshot(store,doc)
+                if current_stamp!=item['stamp']:
+                    feedback=''
+                    item={**item,'revision':doc['revision'],'stamp':current_stamp}
             sent=prompt_materials(materials)
             payload={'title':doc['title'],'content':doc['body_md'],'kind':'scene',
                      'forbidden_names':item['forbidden_names']}
@@ -141,7 +145,8 @@ async def run(settings):
                 error=tagging_failure(exc)
                 ledger.execute("INSERT INTO jobs VALUES (?,?,?,'failed',1,?) ON CONFLICT(document_id) DO UPDATE SET stamp=excluded.stamp,mode=excluded.mode,status='failed',attempts=jobs.attempts+1,error=excluded.error",
                                (doc['id'],item['stamp'],item['mode'],error))
-                raise ValueError('补 cues 失败（'+error+'），本次请求可能已计费；已停止自动重试，下次从此条继续：'+doc['id']) from None
+                report['failed']+=1
+                continue
             report['completed']+=1;report[item['mode']]+=1
             if not cues:report['empty']+=1
             report_path.write_text(encode(report),'utf-8')

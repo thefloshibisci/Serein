@@ -42,7 +42,7 @@ async def run(application):
                 if feature=='event_pipeline':
                     selected_models=[item for item in configured_models(config) if item['id'] in
                                      [config['assignments'].get(role) for role in ROLES]]
-                    signature=encode(selected_models) if selected_models else ''
+                    signature='program-check:'+encode(selected_models)
                 previous=running.get(feature)
                 if previous and (previous[0]!=signature or previous[1].done()):
                     previous[1].cancel();await asyncio.gather(previous[1],return_exceptions=True)

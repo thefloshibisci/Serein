@@ -314,7 +314,7 @@ def test_disable_cues_after_failure_keeps_successes_and_clears_cue_feedback(setu
         assert 'validation_feedback' not in data and 'forbidden_names' not in data
         return response({'domain':'life','entities':[]})
     monkeypatch.setattr('serein.legacy_migration.workflow.complete',complete)
-    with pytest.raises(ValueError,match='停止自动重试'):asyncio.run(migration.tag_all())
+    assert asyncio.run(migration.tag_all())==1
     with Store(settings.database) as store:before=store.read(migration.ids['a'])
     resumed=Migration(settings,plan,{**migration.options,'generate_cues':False})
     try:asyncio.run(resumed.tag_all())
@@ -342,7 +342,10 @@ def test_model_import_and_freeze(setup):
     state['models'][0]['model']='different';save_settings(settings.database,{'models':state['models']})
     # The first model may be an unassigned imported model; change the active assignment too.
     save_settings(settings.database,{'assignments':{'operit_tagging':state['models'][0]['id']}})
-    with pytest.raises(ValueError,match='续跑'):migration.freeze_configuration()
+    migration.freeze_configuration()
+    stored=json.loads(migration.db.execute("SELECT value FROM config WHERE key='processing'").fetchone()[0])
+    assert stored['models']['operit_tagging']['model']=='different'
+    assert 'synthetic-secret' not in json.dumps(stored)
 
 
 def test_model_import_reentry_preserves_grouped_legacy_routes(setup):
@@ -657,3 +660,100 @@ def test_migration_owns_tagging_and_missing_edges_only_warn(setup,monkeypatch):
     scanned=scan(root)
     assert not scanned['errors'] and scanned['summary']['scenes']==plan['summary']['scenes']
     assert scanned['summary']['old_edges']==0 and 'Docker' in scanned['summary']['edge_warning']
+
+
+def test_legacy_retry_keeps_user_edit_and_finishes_other_jobs(setup,monkeypatch):
+    settings,_,_,migration=setup
+    migration.import_bodies()
+    with Store(settings.database) as store:
+        doc=store.read(migration.ids['a'])
+        store.revise(doc['id'],expected_revision=doc['revision'],title='Updated title',
+            body_md='Updated synthetic text.', metadata={**doc['metadata'],'scene_cues':['Updated cues'],
+                                                        'canonical_domain':'project','domain':['project']})
+    migration.db.execute("DELETE FROM jobs WHERE key='body:a'")
+    migration.import_bodies()
+    calls=[]
+    async def complete(model,payload):
+        data=json.loads(payload['messages'][1]['content'])
+        calls.append(data['title'])
+        if len(calls)==1:
+            raise TimeoutError('synthetic interruption')
+        return response({'domain':'life','entities':[],'cues':['New model cue']})
+    monkeypatch.setattr('serein.legacy_migration.workflow.complete',complete)
+    assert asyncio.run(migration.tag_all())==1
+    assert not migration.done('a','tag') and migration.done('b','tag')
+    assert asyncio.run(migration.tag_all())==0
+    assert len(calls)==3
+    with Store(settings.database) as store:
+        doc=store.read(migration.ids['a'])
+        assert (doc['title'],doc['body_md'])==('Updated title','Updated synthetic text.')
+        assert doc['metadata']['scene_cues']==['Updated cues']
+        assert doc['metadata']['canonical_domain']=='project'
+        assert not doc['metadata']['legacy_tagging_pending']
+
+
+def test_one_incomplete_legacy_body_does_not_block_other_bodies(setup,monkeypatch):
+    from serein.recall import passage_layouts
+    settings,_,_,migration=setup
+    original=passage_layouts.prepare_layouts
+    attempts=[]
+    def temporary_failure(settings,keys):
+        attempts.extend(keys)
+        if migration.ids['a'] in keys and attempts.count(migration.ids['a'])==1:
+            raise OSError('synthetic interruption after body import')
+        return original(settings,keys)
+    monkeypatch.setattr(passage_layouts,'prepare_layouts',temporary_failure)
+    assert migration.import_bodies()==1
+    assert not migration.done('a','body') and migration.done('b','body')
+    assert migration.import_bodies()==0
+    assert migration.done('a','body') and attempts.count(migration.ids['b'])==1
+    with Store(settings.database,read_only=True) as store:
+        assert store.read(migration.ids['a'])['revision']==1
+
+
+def test_web_migration_continues_past_unavailable_companion_data(setup,monkeypatch):
+    from serein.legacy_migration import web
+    settings,_,plan,migration=setup
+    identifier='a'*64
+    root=web.location(settings,identifier)
+    root.mkdir(parents=True)
+    (root/'plan.json').write_text(json.dumps(plan),'utf-8')
+    (root/'options.json').write_text(json.dumps(migration.options),'utf-8')
+    original=Migration.import_companion
+    companions=[];tags=[];vectors=[]
+    def interrupted(self):
+        companions.append(True)
+        if len(companions)==1:raise OSError('temporary sidecar interruption')
+        return original(self)
+    async def complete(model,payload):
+        tags.append(True)
+        return response({'domain':'life','entities':[],'cues':['A useful cue']})
+    async def refresh(*args,**kwargs):return {'cues':{}}
+    monkeypatch.setattr(Migration,'import_companion',interrupted)
+    monkeypatch.setattr('serein.legacy_migration.workflow.complete',complete)
+    monkeypatch.setattr('serein.configured_models.prepare_selected',lambda *args,**kwargs:vectors.append(True))
+    monkeypatch.setattr('serein.configured_models.effective_settings',lambda current:current)
+    monkeypatch.setattr('serein.recall.legacy_indexes.refresh',refresh)
+    with pytest.raises(ValueError,match='自动接续'):
+        web.run(settings,identifier)
+    assert len(tags)==2 and len(vectors)==1
+    assert migration.done('a','body') and migration.done('b','tag')
+    assert web.run(settings,identifier)['status']=='completed'
+    assert len(companions)==2 and len(tags)==2 and len(vectors)==1
+
+
+def test_legacy_explicit_cue_job_keeps_following_scenes_after_one_failure(setup,monkeypatch):
+    settings,_,_,migration=setup
+    migration.import_bodies()
+    calls=[]
+    async def complete(model,payload):
+        calls.append(True)
+        if len(calls)==1:raise TimeoutError('synthetic interruption')
+        return response({'domain':'life','entities':[],'cues':['New model cue']})
+    monkeypatch.setattr('serein.legacy_migration.cues.complete',complete)
+    report=asyncio.run(repair_cues(settings))
+    assert (report['completed'],report['failed'])==(1,1)
+    assert cue_preview(settings.database)['candidates']==1
+    report=asyncio.run(repair_cues(settings))
+    assert (report['completed'],report['failed'])==(1,0)
+    assert len(calls)==3

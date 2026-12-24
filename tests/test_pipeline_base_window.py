@@ -78,26 +78,19 @@ def test_eight_active_leaves_are_complete_candidates(catalog):
     assert all(row['originals'] for row in rows)
 
 
-def test_ninth_active_leaf_fails_closed_before_reading_sources(catalog):
+def test_ninth_active_leaf_keeps_recent_candidates_and_preserves_history(catalog):
     conn,add=catalog
     for index in range(pipeline.EVENT_CURATOR_MAX_ACTIVE_LEAVES_PER_TRACK+1):
         add(f'event-{index}')
-    calls=[]
-    conn.set_trace_callback(calls.append)
     overflow=[]
-    assert pipeline.candidates('unused',['track'],overflow_out=overflow)==[]
-    assert overflow==[{
-        'track_id':'track',
-        'eligible_active_leaf_count':9,
-        'limit':pipeline.EVENT_CURATOR_MAX_ACTIVE_LEAVES_PER_TRACK,
-        'event_ids':[f'event-{index}' for index in range(9)],
-    }]
-    assert not any('FROM fact_event_sources' in sql or 'FROM raw_events' in sql for sql in calls)
-    with pytest.raises(ValueError,match='bounded active Event leaf limit'):
-        pipeline.candidates('unused',['track'])
+    rows=pipeline.candidates('unused',['track'],overflow_out=overflow)
+    assert [row['event_id'] for row in rows]==[f'event-{index}' for index in range(1,9)]
+    assert not overflow
+    assert conn.execute("SELECT count(*) FROM fact_events WHERE status='active'").fetchone()[0]==9
+    assert all(row['originals'] for row in rows)
 
 
-def test_component_overflow_defers_every_stable_source_without_model_materials(catalog,monkeypatch):
+def test_large_history_still_supplies_bounded_candidates_for_new_material(catalog,monkeypatch):
     _,add=catalog
     for index in range(pipeline.EVENT_CURATOR_MAX_ACTIVE_LEAVES_PER_TRACK+1):
         add(f'event-{index}')
@@ -111,9 +104,7 @@ def test_component_overflow_defers_every_stable_source_without_model_materials(c
     monkeypatch.setattr(pipeline,'route_result',lambda data,routed:([assignment],[card],1))
     data={'messages':[message],'routing_messages':[message]}
     component=pipeline.components('unused',data,{})[0]
-    assert component['base_event_candidates']==[]
-    assert component['context_messages']==[message]
-    assert component['base_event_candidate_overflow'][0]['eligible_active_leaf_count']==9
-    plan=pipeline.overflow_plan(component)
-    assert plan['events']==[] and plan['defer_source_message_ids']==[1]
-    assert plan['host_deferrals']==component['base_event_candidate_overflow']
+    assert len(component['base_event_candidates'])==8
+    assert component['context_messages'][0]==message
+    assert len(component['context_messages'])==9
+    assert not component['base_event_candidate_overflow']

@@ -418,7 +418,7 @@ def _link_candidates(conn, kind, query='', date_filter='', offset=0, limit=30, i
 
 def routes(settings, auth):
     router = APIRouter(dependencies=auth)
-    from ..configured_models import memory_ready, memory_status, prepare_selected
+    from ..configured_models import memory_status, prepare_selected
     from ..recall.index_safety import index_status, resume_index, IndexBlocked
 
     @router.get('/v1/settings/resume-candidates')
@@ -465,11 +465,7 @@ def routes(settings, auth):
 
     @router.patch('/v1/settings')
     def save(body: SettingsPatch, response: Response):
-        if body.upstream and body.upstream.memory_enabled and not memory_ready(settings):
-            raise HTTPException(409, 'Configure embedding, reranker and semantic routes before enabling memory')
         save_settings(settings.database, body.model_dump(exclude_none=True))
-        if not memory_ready(settings) and read_settings(settings.database)['upstream']['memory_enabled']:
-            save_settings(settings.database, {'upstream': {'memory_enabled': False}})
         return read(response)
 
     @router.post('/v1/settings/models/discover')

@@ -137,22 +137,22 @@ def main():
             print('同时迁入扫描到的 Persona 状态／历史与照顾备忘，保留期限、已提醒次数与会话轮次；相关功能开关不自动开启。')
             if ask('确认开始／继续（yes）')!='yes':raise SystemExit('尚未开始模型处理。')
             migration.freeze_configuration()
-            migration.import_history()
-            migration.import_companion()
-            migration.import_bodies()
-            asyncio.run(migration.tag_all())
+            failed_supplements=migration.import_supplements()
+            failed_bodies=migration.import_bodies()
+            failed_tags=asyncio.run(migration.tag_all())
             from ..configured_models import prepare_selected,effective_settings
             reuse={}
             if not migration.done('all','vectors'):
                 def reuse_before_fill(current,profile):reuse.update(reuse_legacy(current,profile,plan,migration.ids))
                 report=prepare_selected(settings,before_fill=reuse_before_fill)
                 migration.mark('all','vectors','done',{'reuse':reuse,'preparation':report})
-            asyncio.run(migration.edges())
+            failed_edges=asyncio.run(migration.edges())
             from ..recall.legacy_indexes import refresh
             cue_report=asyncio.run(refresh(effective_settings(settings), retry_failed=True))
             if cue_report['cues'].get('failed_scenes'):raise ValueError('部分 cue passage 绑定失败，可继续重试')
             migration.mark('all','cue_bindings','done',cue_report)
-            print(json.dumps({'status':'complete','stages':migration.report(),'vectors':reuse,'report_dir':str(migration.root)},ensure_ascii=False,indent=2))
+            partial=failed_supplements or failed_bodies or failed_tags or failed_edges
+            print(json.dumps({'status':'partial' if partial else 'complete','stages':migration.report(),'vectors':reuse,'report_dir':str(migration.root)},ensure_ascii=False,indent=2))
         finally:
             migration.report();migration.close()
 

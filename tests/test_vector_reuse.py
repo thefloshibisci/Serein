@@ -1,3 +1,4 @@
+import os
 import sqlite3
 import pytest
 from serein.recall import typed_surface as t
@@ -43,11 +44,18 @@ def test_swap_and_passage_stamp(tmp_path):
         finally:db.close()
     try:
         build(path,'[0,1]');assert list(read('v1')[0][2])==[0,1]
-        other=tmp_path/'replacement';build(other,'[1,0]');other.replace(path)
+        other=tmp_path/'replacement';build(other,'[1,0]')
+        previous=t._ROW_STATE['identity']
+        if os.name=='nt':
+            # Windows requires the SQLite monitor to release its file handle.
+            # Keep the old identity and cached rows to exercise swap detection.
+            t._ROW_STATE['db'].close()
+        other.replace(path)
         assert list(read('v1')[0][2])==[1,0]
+        assert t._ROW_STATE['identity']!=previous
         assert read('v2')==[]
     finally:
-        t._ROW_STATE['db'].close();t._ROW_STATE.clear()
+        t.clear_vector_rows()
 
 
 def test_literal_shortcuts_match_original():

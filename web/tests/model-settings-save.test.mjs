@@ -53,7 +53,7 @@ async function withModelSettings(run,initial={}) {
         return {ok:false,status:400,json:async()=>({detail:'Missing API stage model'})};
       // The replacement embedding has no prepared index in this synthetic fixture.
       if(next.assignments.embedding!==state.assignments.embedding){
-        state.memory_ready=false;state.upstream.memory_enabled=false;
+        state.memory_ready=false;
       }
       for(const key of ['upstreams','models'])if(key in body)state[key]=body[key];
       for(const key of ['assignments','recall','upstream','pipeline','dream'])Object.assign(state[key],body[key]);
@@ -204,8 +204,8 @@ test('changing a saved embedding only patches its assignment and respects the re
     });
     assert.deepEqual(saves[0],{expected_version:4,assignments:{embedding:'unprepared-embedding'}});
     assert.equal(state.memory_ready,false);
-    assert.equal(field('聊天时自动带入记忆').disabled,true);
-    assert.equal(field('聊天时自动带入记忆').checked,false);
+    assert.equal(field('聊天时自动带入记忆').disabled,false);
+    assert.equal(field('聊天时自动带入记忆').checked,true);
   },initial);
 });
 

@@ -161,7 +161,7 @@ def test_prompt_builder_defends_append_against_mispassed_old_materials():
     assert 'OLD_FULL_TEXT' not in prompt and 'OLD_MATERIAL_QUOTE' not in prompt
 
 
-def test_append_total_body_limit_remains_1500_and_preserves_old_body_on_overflow(settings):
+def test_overflow_with_mismatched_evidence_keeps_old_body_and_waits_for_a_valid_paragraph(settings):
     ingest(settings)
     with Store(settings.database) as store:
         store.conn.execute("UPDATE raw_events SET text=? WHERE source_event_id='u1'",('Synthetic grounded text '+'x'*800,))
@@ -175,7 +175,7 @@ def test_append_total_body_limit_remains_1500_and_preserves_old_body_on_overflow
             assert request['append_remaining_chars']==1500-len(old)-2
             result['event_draft']='x'*(request['append_remaining_chars']+1)
         return result
-    with pytest.raises(ValueError,match='总计不得超过 1500'):
+    with pytest.raises(ValueError,match='event_draft 与 sentence_evidence'):
         asyncio.run(p.advance(settings.database,include_recent=True,runner=oversized))
     with Store(settings.database,read_only=True) as store:
         assert store.conn.execute("SELECT body FROM fact_events WHERE status='active'").fetchone()[0]==old
@@ -187,13 +187,20 @@ def test_append_total_body_limit_remains_1500_and_preserves_old_body_on_overflow
 
 
 @pytest.mark.parametrize('old_chars', [1497, 1492, 1449, 1498, 1500])
-def test_full_old_body_stays_active_and_new_sources_form_a_followup(settings, old_chars):
+@pytest.mark.parametrize('request_merge', [False, True])
+def test_full_old_body_stays_active_and_new_sources_form_a_followup(settings, old_chars, request_merge):
     ingest(settings)
     with Store(settings.database) as store:
         store.conn.execute("UPDATE raw_events SET text=? WHERE source_event_id='u1'",('x'*(old_chars-13),))
     assert asyncio.run(p.advance(settings.database,include_recent=True,runner=synthetic_runner))['events']==1
     with Store(settings.database,read_only=True) as store:
         old=dict(store.conn.execute("SELECT * FROM fact_events WHERE status='active'").fetchone())
+    if request_merge:
+        from serein.compat.events import Events
+        Events(settings.database).edit(old['item_id'], old['updated_at'], title='Edited book club title')
+        with Store(settings.database,read_only=True) as store:
+            old=dict(store.conn.execute("SELECT * FROM fact_events WHERE status='active'").fetchone())
+            assert old['title']=='Edited book club title'
     ingest(settings,2)
     calls=[]
     async def runner(role,request):
@@ -229,20 +236,30 @@ def test_full_old_body_stays_active_and_new_sources_form_a_followup(settings, ol
         if role=='event_curator':
             # Full earlier parts must not be absorbed into a later rewrite/merge.
             assert output['events'][0]['action']=='merge'
-            with pytest.raises(ValueError,match='容量耗尽.*只作背景'):
-                p.validate(request,output)
-            proposal=output['events'][0]
-            proposal['action']='extend'
-            proposal['base_event_ids']=[current['item_id']]
+            if not request_merge:
+                proposal=output['events'][0]
+                proposal['action']='extend'
+                proposal['base_event_ids']=[current['item_id']]
         if role=='event_writer':
-            assert request['writer_mode']=='append'
+            assert request['writer_mode']==('create' if request_merge else 'append')
+            if request_merge:
+                assert not request['event']['base_event_ids']
+                assert set(request['event']['capacity_recovery']['base_event_ids'])=={old['item_id'],current['item_id']}
             assert {m['id'] for m in request['messages']}=={5,6}
         return output
     assert asyncio.run(p.advance(settings.database,include_recent=True,runner=next_window))['events']==1
     with Store(settings.database,read_only=True) as store:
-        previous=store.conn.execute('SELECT body,status FROM fact_events WHERE item_id=?',(old['item_id'],)).fetchone()
-        assert tuple(previous)==(old['body'],'active')
-        assert store.conn.execute("SELECT count(*) FROM fact_events WHERE status='active'").fetchone()[0]==2
+        previous=store.conn.execute('SELECT * FROM fact_events WHERE item_id=?',(old['item_id'],)).fetchone()
+        assert dict(previous)==old
+        active=dict(store.conn.execute("SELECT item_id,body FROM fact_events WHERE status='active'"))
+        assert len(active)==(3 if request_merge else 2)
+        if request_merge:
+            assert active[current['item_id']]==current['body']
+        newest,=set(active)-{old['item_id'],current['item_id']}
+        sources={row[0] for row in store.conn.execute(
+            'SELECT message_id FROM fact_event_sources WHERE item_id=?',(newest,))}
+        assert sources==({'u3','a3'} if request_merge else {'u2','a2','u3','a3'})
+        assert store.conn.execute("SELECT count(*) FROM raw_processing WHERE outcome='settled'").fetchone()[0]==6
 
 
 def test_completed_legacy_writer_is_not_replayed_or_appended_twice(settings):

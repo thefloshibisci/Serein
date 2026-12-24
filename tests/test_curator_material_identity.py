@@ -49,6 +49,9 @@ def annotate(output, component):
 @pytest.mark.parametrize('order', list(itertools.permutations(range(4))))
 def test_material_identity_survives_protected_bridge_filtering_and_reordering(order):
     component, output = annotated_proposals()
+    # The protected version actually owns source 1. Only that overlap stops
+    # the connected bridge decisions. Unrelated activity remains independent.
+    component['base_event_candidates'][0]['source_message_ids'].append(1)
     output['events'] = [output['events'][index] for index in order]
     annotate(output, component)
     plan = latest.normalize_event_curator_output(output, component)
@@ -60,8 +63,31 @@ def test_material_identity_survives_protected_bridge_filtering_and_reordering(or
     assert all(row['reason'] == 'Material for Track d' for row in event['source_materials'])
 
 
+@pytest.mark.parametrize('order', list(itertools.permutations(range(4))))
+def test_new_sources_stay_bound_to_their_track_after_preserving_a_protected_base(order):
+    component, output = annotated_proposals()
+    output['events'] = [output['events'][index] for index in order]
+    annotate(output, component)
+    plan = latest.normalize_event_curator_output(output, component)
+    expected = {'a': [1, 2], 'b': [2, 3, 4], 'c': [4, 5], 'd': [6, 7]}
+    assert not plan['hard_skips'] and not plan['defer_source_message_ids']
+    assert not plan['skip_source_message_ids']
+    assert [event['primary_track_id'] for event in plan['events']] == ['abcd'[i] for i in order]
+    for index, event in enumerate(plan['events']):
+        track = event['primary_track_id']
+        assert event['event_ref'] == f'event:{index + 1}'
+        assert event['action'] == 'create' and event['base_event_ids'] == []
+        assert event['source_message_ids'] == expected[track]
+        assert [row['source_message_id'] for row in event['source_materials']] == expected[track]
+        assert all(row['reason'] == 'Material for Track ' + track for row in event['source_materials'])
+        if track == 'a':
+            assert event['protection_recovery']['base_event_id'] == 'protected'
+            assert 90 not in event['source_message_ids']
+
+
 def test_all_proposals_deferred_still_validate_their_materials():
     component, output = annotated_proposals()
+    component['base_event_candidates'][0]['source_message_ids'].append(1)
     component['messages'] = component['messages'][:5]
     component['memberships'] = component['memberships'][:5]
     output['events'].pop()
@@ -83,12 +109,17 @@ def test_all_proposals_deferred_still_validate_their_materials():
 def test_protected_append_filters_writer_materials_to_new_owned_sources(settings):
     batch, _, _, second, _, component = _two_track_bridge_batch(settings)
     component.update(writer_material_review=True, append_protected=True)
-    component['context_messages'].append({**component['messages'][0], 'id': 10,
-        'session_id': 10, 'content': 'Earlier cover repair.'})
-    component['context_session_ids'].append(10)
+    raw_archive(settings).ingest([{'source_event_id': 'previous-cover', 'session_id': 'earlier',
+        'role': 'user', 'text': 'Earlier cover repair.', 'created_at': '2024-12-31T00:00:00Z'}],
+        source='test')
+    with Store(settings.database, read_only=True) as store:
+        previous = p.task_message(store.conn.execute(
+            "SELECT * FROM raw_events WHERE source_event_id='previous-cover'").fetchone())
+    component['context_messages'].append(previous)
+    component['context_session_ids'].append(previous['session_id'])
     component['base_event_candidates'] = [{
-        'event_id': 'earlier-cover', 'primary_track_id': second, 'session_ids': [10],
-        'source_message_ids': [10], 'predecessor_event_ids': [], 'active': True,
+        'event_id': 'earlier-cover', 'primary_track_id': second, 'session_ids': [previous['session_id']],
+        'source_message_ids': [previous['id']], 'predecessor_event_ids': [], 'active': True,
         'title': 'Cover repair', 'body': 'We repaired the cover earlier.',
         'protected': True, 'continuation_allowed': True}]
     output = {'events': [{'action': 'extend', 'primary_track_id': second,
@@ -100,7 +131,7 @@ def test_protected_append_filters_writer_materials_to_new_owned_sources(settings
     annotate(output, component)
     plan = latest.normalize_event_curator_output(output, component)
     event = plan['events'][0]
-    assert event['append_only'] and set(event['source_message_ids']) == {4, 10}
+    assert event['append_only'] and set(event['source_message_ids']) == {4, previous['id']}
     requests = []
     async def runner(role, request):
         requests.append(request)
@@ -113,7 +144,7 @@ def test_protected_append_filters_writer_materials_to_new_owned_sources(settings
     assert [message['id'] for message in request['messages']] == [4]
     materials = json.loads(request['prompt'].split('<curator_materials_json>\n')[1].split('\n</')[0])
     assert [row['source_message_id'] for row in materials] == [4]
-    assert all(row['source_message_id'] in {4, 10} for row in event['source_materials'])
+    assert all(row['source_message_id'] in {4, previous['id']} for row in event['source_materials'])
 
 
 @pytest.mark.parametrize('with_image', [False, True])

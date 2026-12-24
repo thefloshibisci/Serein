@@ -370,7 +370,7 @@ def test_deleted_owners_are_removed_from_all_six_tables_and_cannot_restore(runti
     assert snapshot(settings.index) == snapshot(fresh.index)
 
 
-def test_index_failure_keeps_lifecycle_work_pending_for_explicit_recovery(runtime):
+def test_index_failure_keeps_lifecycle_work_pending_and_allows_early_recovery(runtime):
     settings, client, embeddings, event, scene = runtime
     scene_status(client, scene, 'deleted')
     event_status(client, event, 'archived')
@@ -386,7 +386,7 @@ def test_index_failure_keeps_lifecycle_work_pending_for_explicit_recovery(runtim
     with pytest.raises(IndexBlocked):
         update_pending(settings, client=embeddings)
     state = index_status(settings.database)
-    assert state['status'] == 'paused'
+    assert state['status'] == 'backoff' and state['retry_at'] is not None
     assert counts(settings.index, scene) == dict.fromkeys(TABLES, 0)
     with Store(settings.database, read_only=True) as store:
         assert [tuple(row) for row in store.conn.execute('SELECT * FROM index_outbox')] == pending

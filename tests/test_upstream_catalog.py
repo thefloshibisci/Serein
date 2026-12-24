@@ -101,7 +101,7 @@ def test_index_status_distinguishes_missing_selection_and_provider_response(depl
     assert client.post('/v1/settings/prepare-memory').status_code == 400
     state = status()
     assert calls == ['https://a.example/v1/embeddings']
-    assert state['reason'] == reason and state['status'] == 'paused'
+    assert state['reason'] == reason and state['status'] == 'backoff' and state['retry_at'] is not None
     assert state.get('provider_http_status') == (403 if code == 403 else None)
     assert 'synthetic-private-body' not in json.dumps(state)
 
@@ -276,7 +276,9 @@ def test_opencode_go_session_is_optional_and_scoped_to_stable_chat_windows(deplo
     chat('Other/ordinary-model','first').raise_for_status()
     assert headers[0].startswith('ses_') and 'first' not in headers[0]
     assert headers[0] == headers[1] and headers[0] != headers[2]
-    assert headers[3:] == [None,None]
+    from serein.model_runtime import identity_headers
+    assert headers[3] == identity_headers(go,window_id='main')['x-opencode-session']
+    assert headers[4] is None
 
 
 @pytest.mark.parametrize('legacy', [False, True])

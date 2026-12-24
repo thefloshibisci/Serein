@@ -661,7 +661,9 @@ def test_summary_followup_respects_explicit_pause(settings):
         pause(settings.database,'pipeline')
         return {'status':'current'}
     asyncio.run(execute(settings.database,'pipeline',finishing))
-    assert status(settings.database,'pipeline')['status']!='queued'
+    waiting=status(settings.database,'pipeline')
+    assert waiting['status']=='paused'
+    assert waiting['stop_requested'] and not waiting.get('followup_arguments')
 
 
 def test_duplicate_only_import_summary_does_not_queue_unrelated_work(settings):
@@ -704,6 +706,26 @@ def summaries(settings):
     return client,upload,click,run
 
 
+def test_auto_boundary_keeps_explicit_file_queue_and_excludes_untouched_import(settings,summaries):
+    client,upload,click,run=summaries
+    queued=upload('chosen')
+    task=click(queued)
+    assert task['status']=='queued'
+    save_settings(settings.database,{'pipeline':{'auto_enabled':False}})
+    untouched=upload('untouched')
+    save_settings(settings.database,{'pipeline':{'auto_enabled':True}})
+    items={item['id']:item for item in client.get('/v1/imports').json()['items']}
+    assert items[queued]['auto_boundary_originals']==0
+    assert items[untouched]['event_boundary_active']
+    with Store(settings.database,read_only=True) as store:
+        assert [tuple(row) for row in store.conn.execute("""SELECT json_extract(r.metadata_json,'$.import_upload_id'),count(*)
+            FROM raw_processing p JOIN raw_events r ON r.id=p.raw_id
+            WHERE p.outcome='auto_boundary' GROUP BY 1""")]==[(untouched,2)]
+    result=run()
+    assert result['role']=='track_router'
+    assert set(router_texts(result))=={'chosen user','chosen assistant'}
+
+
 def test_file_button_leaves_other_repair_for_continue(settings,summaries):
     from serein.imports import release_imported_originals
     client,upload,click,run=summaries
@@ -733,6 +755,21 @@ def test_file_button_preserves_order_and_mixed_frozen_batch(settings,summaries):
     assert '没有稳定' in run()['note']
 
 
+def test_file_summary_skips_only_reserved_turns_in_the_same_session(settings,summaries):
+    from serein.extensions.pipeline_pending import park
+    client,upload,click,run=summaries
+    click(upload('failed','shared'))
+    assert router_texts(run())==['failed user','failed assistant']
+    with Store(settings.database,read_only=True) as store:
+        batch=dict(store.conn.execute("SELECT * FROM pipeline_batches WHERE status='pending'").fetchone())
+    park(settings.database,batch,'synthetic provider timeout')
+    click(upload('later','shared'))
+    assert router_texts(run())==['later user','later assistant']
+    with Store(settings.database,read_only=True) as store:
+        assert store.conn.execute("SELECT count(*) FROM pipeline_pending_materials WHERE status='open'").fetchone()[0]==1
+        assert store.conn.execute("SELECT count(*) FROM raw_processing").fetchone()[0]==0
+
+
 def test_file_button_queues_distinct_files_once_while_busy(settings,summaries):
     from serein.work_tasks import execute, status
     client,upload,click,run=summaries
@@ -742,7 +779,7 @@ def test_file_button_queues_distinct_files_once_while_busy(settings,summaries):
         return {'status':'current'}
     asyncio.run(execute(settings.database,'pipeline',finishing))
     assert [run()['upload_id'],run()['upload_id']]==[a,b]
-    assert status(settings.database,'pipeline')['status']!='queued'
+    assert status(settings.database,'pipeline')['status']=='awaiting_agent'
     assert all('Agent' in item['summary_note'] for item in client.get('/v1/imports').json()['items'])
 
 
@@ -833,7 +870,7 @@ def test_file_agent_submission_can_continue_without_switching_files(settings,sum
 
 
 @pytest.mark.parametrize('stop',['shutdown','expired','pause'])
-def test_restart_only_picks_up_the_unclaimed_file(settings,summaries,monkeypatch,stop):
+def test_restart_resumes_current_then_queued_file_without_losing_either(settings,summaries,monkeypatch,stop):
     from types import SimpleNamespace
     from serein import work_tasks as tasks
     from serein.extensions import pipeline as p
@@ -886,18 +923,24 @@ def test_restart_only_picks_up_the_unclaimed_file(settings,summaries,monkeypatch
         assert not waiting and not poll()
         return
     next_task,=waiting
-    assert next_task['arguments']['upload_id']==b
+    assert next_task['arguments']['upload_id']==a
     assert poll()[0]['run_id']==next_task['run_id']
     assert run()['events']==1
-    assert routers==['first user','second user']
-    assert not poll()  # Never replay the interrupted request or its global follow-up.
+    assert poll()[0]['arguments']['upload_id']==b
+    assert run()['events']==1
+    assert routers==['first user','first user','second user']
+    # An explicit global follow-up may remain after both files, without widening either file pass.
+    if poll():
+        assert not poll()[0]['arguments'].get('upload_id')
+        run()
+    assert not poll()
     with Store(db,read_only=True) as store:
         rows=store.conn.execute("""SELECT json_extract(r.metadata_json,'$.import_upload_id')
             FROM raw_events r JOIN raw_processing x ON x.raw_id=r.id""")
-        assert [row[0] for row in rows]==[b,b]
+        assert sorted(row[0] for row in rows)==sorted([a,a,b,b])
 
 
-def test_failing_file_does_not_restart_itself_or_drop_next_request(settings,summaries):
+def test_failing_file_keeps_a_delayed_retry_and_preserves_next_request(settings,summaries):
     from serein.work_tasks import execute, status
     client,upload,click,run=summaries
     a,b=upload('first'),upload('second')
@@ -909,4 +952,7 @@ def test_failing_file_does_not_restart_itself_or_drop_next_request(settings,summ
     with pytest.raises(ValueError,match='synthetic failure'):
         asyncio.run(execute(settings.database,'pipeline',failing,queued_id=task['run_id']))
     assert run()['upload_id']==b
-    assert status(settings.database,'pipeline')['status']!='queued'
+    waiting=status(settings.database,'pipeline')
+    assert waiting['status']=='queued'
+    assert waiting['arguments']['upload_id']==a
+    assert waiting['next_attempt_at']>__import__('time').time()

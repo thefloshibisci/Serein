@@ -35,7 +35,7 @@ _RUNTIME_CONTRACT_FILES = (
 
 
 def runtime_revision():
-    """Invalidate unfinished frozen work when code or role rules change."""
+    """Record which code and role rules produced a frozen task."""
     root=Path(__file__).parent
     code={name:digest((root/name).read_bytes()) for name in _RUNTIME_CONTRACT_FILES}
     code['../image_transcription.py']=digest((root.parent/'image_transcription.py').read_bytes())
@@ -50,8 +50,10 @@ PRE_RETRY_RUNTIME = '1d674c072c9e2e5434099f36add801db12f3dcbf7e4f4e9222a76a917cf
 
 
 def runtime_compatible(data):
-    return data.get('contract') == CONTRACT and data.get('runtime_revision') in (
-        runtime_revision(), PREVIOUS_UI_RUNTIME, PRE_RETRY_RUNTIME)
+    # The explicit contract versions persisted requests and output formats.
+    # File hashes record the implementation that produced a task. Editing a
+    # prompt, diagnostic or retry policy does not change that task's format.
+    return data.get('contract') == CONTRACT
 
 
 class PausedBatch(ValueError):
@@ -90,6 +92,7 @@ def initialize(database):
         store.conn.executescript('''
             CREATE TABLE IF NOT EXISTS raw_processing(raw_id INTEGER PRIMARY KEY,operation_id TEXT NOT NULL,outcome TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS pipeline_batches(id TEXT PRIMARY KEY,scope TEXT NOT NULL,input_json TEXT NOT NULL,status TEXT NOT NULL DEFAULT 'pending',result_json TEXT);
+            CREATE INDEX IF NOT EXISTS pipeline_batch_status ON pipeline_batches(status,scope);
             CREATE TABLE IF NOT EXISTS pipeline_jobs(id TEXT PRIMARY KEY,batch_id TEXT NOT NULL,role TEXT NOT NULL,request_json TEXT NOT NULL,output_json TEXT,UNIQUE(batch_id,role));
             CREATE TABLE IF NOT EXISTS pipeline_tracks(id TEXT PRIMARY KEY,scope TEXT NOT NULL,card_json TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS pipeline_track_events(track_id TEXT NOT NULL,event_id TEXT NOT NULL,PRIMARY KEY(track_id,event_id));
@@ -98,6 +101,7 @@ def initialize(database):
             CREATE TABLE IF NOT EXISTS pipeline_schedule(day TEXT PRIMARY KEY,completed INTEGER NOT NULL DEFAULT 0);
             CREATE TABLE IF NOT EXISTS pipeline_attempts(id INTEGER PRIMARY KEY,job_id TEXT NOT NULL,attempt INTEGER NOT NULL,
                 created_at TEXT NOT NULL,output_text TEXT NOT NULL,error TEXT NOT NULL,model TEXT,prompt_chars INTEGER);
+            CREATE INDEX IF NOT EXISTS pipeline_attempts_job ON pipeline_attempts(job_id);
             CREATE TABLE IF NOT EXISTS pipeline_job_failures(job_id TEXT PRIMARY KEY,failures INTEGER NOT NULL,error TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS pipeline_media(batch_id TEXT NOT NULL,source_message_id INTEGER NOT NULL,
                 position INTEGER NOT NULL,sha256 TEXT NOT NULL,mime_type TEXT NOT NULL,body BLOB NOT NULL,
@@ -107,6 +111,8 @@ def initialize(database):
         initialize_recovery(store.conn)
         with store.transaction(immediate=True):
             pending_materials.initialize(store.conn)
+            from ..compat.events import recover_pipeline_corrections
+            recover_pipeline_corrections(store.conn)
             from ..imports import archive_imported_originals
             archive_imported_originals(store.conn)
         from ..image_transcription import initialize_failures
@@ -177,9 +183,13 @@ def rules(role,database):
     with latest.identity_scope(identity(database)):return latest.materialize_agent_rules(role)
 
 
-UNFINISHED="'pending','needs_repair','paused_failure','retry_wait','routing_only'"
+UNFINISHED="'pending','needs_repair','routing_only'"
 SCOPE_HEAD="""NOT EXISTS (SELECT 1 FROM pipeline_batches h WHERE h.scope=b.scope
-    AND h.status IN ("""+UNFINISHED+""") AND
+    AND (h.status IN ("""+UNFINISHED+""") OR
+      (h.status IN ('retry_wait','waiting_materials','paused_failure') AND EXISTS (
+        SELECT 1 FROM json_each(COALESCE(json_extract(h.input_json,'$.messages'),json_extract(h.input_json,'$.routing_messages'))) earlier
+        JOIN json_each(COALESCE(json_extract(b.input_json,'$.messages'),json_extract(b.input_json,'$.routing_messages'))) later
+          ON json_extract(earlier.value,'$.id')=json_extract(later.value,'$.id')))) AND
     (COALESCE(json_extract(h.input_json,'$.queue_order'),h.rowid),COALESCE(json_extract(h.input_json,'$.recovery_path'),''),h.rowid)<
     (COALESCE(json_extract(b.input_json,'$.queue_order'),b.rowid),COALESCE(json_extract(b.input_json,'$.recovery_path'),''),b.rowid))"""
 QUEUE_ORDER="COALESCE(json_extract(b.input_json,'$.queue_order'),b.rowid),COALESCE(json_extract(b.input_json,'$.recovery_path'),''),b.rowid"
@@ -210,8 +220,7 @@ def new_batch(database,include_recent,clock=None,*,retry_repair=False):
     cutoff=watermark-timedelta(minutes=20)
     with Store(database) as store,store.transaction(immediate=True):
         held_scopes={row['scope'] for row in store.conn.execute(
-            "SELECT scope FROM pipeline_batches WHERE status IN ('needs_repair','paused_failure','retry_wait','routing_only')")}
-        held_scopes.update(row[0] for row in store.conn.execute("SELECT scope FROM pipeline_pending_materials WHERE status IN ('open','running') AND kind='unrouted'"))
+            "SELECT scope FROM pipeline_batches WHERE status IN ('needs_repair','routing_only')")}
         if retry_repair:
             old=store.conn.execute("SELECT b.* FROM pipeline_batches b WHERE b.status='needs_repair' AND "+SCOPE_HEAD+" ORDER BY "+QUEUE_ORDER+" LIMIT 1").fetchone()
             if old:return dict(old)
@@ -517,13 +526,12 @@ def save_routing_snapshot(database,batch,data,routed):
 
 def mark_needs_repair(database,batch,error,*,settlement=False):
     detail={'status':'needs_repair','batch_id':batch['id'],'scope':json.loads(batch['input_json'])['scope'],'reason':str(error),
-            'note':('旧 Event 的替换状态或绑定原话已变化，保存被阻止；原话和模型结果保留。请先核对旧 Event；'
-                    '无法恢复原计划时，明确作废本批计划并重新归线。' if settlement else
-                    '归线材料需要修复；原话和已完成步骤保留。修复后点击“重新校验并继续”。')}
+            'note':'原话和模型结果已保留，后台会根据当前材料自动重建未提交的计划。'}
     if settlement:detail['repair_kind']='event_settlement'
     elif (isinstance(error,OverlapRecoveryError) or str(error)=='cached route JSON is invalid'
           or str(error).startswith('invalid cached Track card: ')):
         detail['repair_kind']='cache_only'
+    else:detail['repair_kind']='routing'
     with Store(database) as store,store.transaction(immediate=True):
         store.conn.execute("UPDATE pipeline_batches SET status='needs_repair',result_json=? WHERE id=?",(encode(detail),batch['id']))
         data=json.loads(batch['input_json'])
@@ -640,20 +648,13 @@ def source_key(ref):return (ref['source_system'],ref['session_id'],ref['message_
 
 
 def candidates(database,track_ids,*,overflow_out=None):
-    """Load every active leaf for a Track, or fail closed before reading sources."""
+    """Read the most recent continuation candidates with bounded prompt cost."""
     result=[]
     with Store(database,read_only=True) as store:
         for track in track_ids:
             rows=store.conn.execute("SELECT e.* FROM pipeline_track_events p JOIN fact_events e ON e.item_id=p.event_id "
-                "WHERE p.track_id=? AND e.status='active' ORDER BY julianday(e.created_at),e.item_id",(track,)).fetchall()
-            if len(rows)>EVENT_CURATOR_MAX_ACTIVE_LEAVES_PER_TRACK:
-                overflow={'track_id':track,'eligible_active_leaf_count':len(rows),
-                          'limit':EVENT_CURATOR_MAX_ACTIVE_LEAVES_PER_TRACK,
-                          'event_ids':[row['item_id'] for row in rows]}
-                if overflow_out is None:
-                    raise ValueError('Track component exceeds the bounded active Event leaf limit')
-                overflow_out.append(overflow)
-                continue
+                "WHERE p.track_id=? AND e.status='active' ORDER BY julianday(e.created_at) DESC,e.item_id DESC LIMIT ?",
+                (track,EVENT_CURATOR_MAX_ACTIVE_LEAVES_PER_TRACK)).fetchall()[::-1]
             for row in rows:
                 refs=[dict(ref) for ref in store.conn.execute('SELECT * FROM fact_event_sources WHERE item_id=? ORDER BY id',(row['item_id'],))]
                 # The nonempty predicate lets SQLite use the existing partial
@@ -680,8 +681,12 @@ def candidates(database,track_ids,*,overflow_out=None):
                     and ref.get('content_sha256')==digest(original['content'])
                     for ref,original in zip(refs,originals))
                 blockers=reference_blockers(store.conn,row['item_id'])
-                family=FactEventStore._replacement_family_payload(store.conn,row['item_id']) if blockers else {}
+                family=(FactEventStore._replacement_family_payload(store.conn,row['item_id'])
+                    if store.conn.execute("SELECT 1 FROM sqlite_master WHERE name='fact_event_replacement_edges'").fetchone() else {})
                 family_ids=list(family.get('family_ids') or [])
+                untrusted=[key for key,origin in store.conn.execute('SELECT item_id,origin_id FROM fact_events WHERE item_id IN ('+
+                    ','.join('?' for _ in family_ids)+')',family_ids) if not str(origin or '').startswith('assistant_bridge:')] if family_ids else []
+                corrected=bool(untrusted and Events._append_manual_predecessors_allowed(store.conn,untrusted))
                 trusted=bool(family_ids) and all(str(origin or '').startswith('assistant_bridge:')
                     for origin, in store.conn.execute('SELECT origin_id FROM fact_events WHERE item_id IN ('+
                         ','.join('?' for _ in family_ids)+')',family_ids))
@@ -693,8 +698,9 @@ def candidates(database,track_ids,*,overflow_out=None):
                     'source_activity_roles':details.get('source_activity_roles',{}),'blocked':bool(blockers),
                     'material_snapshot':details.get('material_snapshot') if consistent_sources else None,
                     'protected':bool(blockers),'manual':not str(dict(row).get('origin_id') or '').startswith('assistant_bridge:'),
+                    'corrected':corrected,
                     'blocking_reasons':blockers,
-                    'continuation_allowed':bool(blockers) and trusted and bool(family.get('ok'))
+                    'continuation_allowed':(corrected or (bool(blockers) and trusted)) and bool(family.get('ok'))
                         and bool(family.get('is_exact_active_leaf')) and not bool(family.get('forked'))})
     return result
 
@@ -891,7 +897,7 @@ def pause_repeated_curator_omission(database,batch,component,output):
     prior=max((len(days) for days in rounds.values()),default=0)
     if prior<2:return
     missing=output['_host_curator_omission']['missing_source_message_ids']
-    return {'reason':f'Curator 在同一审阅范围累计三轮漏项，本轮遗漏原话 {missing}。相关材料已暂停，请检查输出后从待办继续。',
+    return {'reason':f'Curator 在同一审阅范围累计三轮漏项，本轮遗漏原话 {missing}。相关材料将单独重试。',
             'failures':prior+1,'job_id':output['_host_curator_omission']['job_id']}
 
 
@@ -1003,7 +1009,8 @@ def request_for(database,batch,role,**fields):
             if pending_directory:prompt+='\n这些 Track 有待处理原话，仅保留短 Track 和待办范围，不自动读取全部原话；不能视为已保存 Event：\n'+encode(pending_directory)
         elif role=='event_curator':
             component={**fields['component']}
-            component.setdefault('pending_materials',pending_materials.catalog(database,component))
+            if 'pending_materials' not in component and not fields.get('transcription_only'):
+                component['pending_materials']=pending_materials.catalog(database,component,batch_id=batch['id'])
             if component.get('curator_summary_first',False):
                 component['curator_read_source_ids']=sorted(latest.curator_reading_ids(component))
             else:
@@ -1209,9 +1216,13 @@ def validate(request,output):
             plan=latest.normalize_event_curator_output(decision(output),component)
             pending_materials.check_adoption(component,plan)
         else:
-            if (request.get('writer_mode')=='append' and output.get('evidence_sufficient')
-                    and len(str(output.get('event_draft') or '').strip())>request['append_remaining_chars']):
-                raise ValueError(f"新增段落超过剩余 {request['append_remaining_chars']} 字符；旧正文与新增段落总计不得超过 1500 字符，请压缩新增段落，不重写或截断旧正文。")
+            if append_overflows(request,output):
+                component=request['component']
+                stable={m['id'] for m in component['messages']}
+                inherited={sid for base in component['base_event_candidates']
+                           if base['event_id'] in request['event']['base_event_ids'] for sid in base['source_message_ids']}
+                if not latest.can_create_followup(request['event']['source_bindings'],stable,inherited):
+                    raise ValueError(f"新增段落与旧版共用来源，请压缩至剩余 {request['append_remaining_chars']} 字符以内。")
             transcriptions:dict[int,list[str]]={}
             for item in request.get('curator_image_transcriptions') or []:
                 if item.get('evidence_role')=='owned' and type(item.get('source_message_id')) is int:
@@ -1222,12 +1233,23 @@ def validate(request,output):
             if errors:raise ValueError('; '.join(errors))
 
 
+def append_overflows(request,output):
+    return (request.get('writer_mode')=='append' and output.get('evidence_sufficient')
+            and len(str(output.get('event_draft') or '').strip())>request['append_remaining_chars'])
+
+
 def record_attempt(database,job_id,output,error='',*,model=None,prompt_chars=None):
+    from ..work_tasks import ensure_current_lease
     if not isinstance(output,str):output=encode(output)
     with Store(database) as store,store.transaction(immediate=True):
-        number=store.conn.execute('SELECT count(*) FROM pipeline_attempts WHERE job_id=?',(job_id,)).fetchone()[0]+1
-        store.conn.execute('INSERT INTO pipeline_attempts(job_id,attempt,created_at,output_text,error,model,prompt_chars) VALUES (?,?,?,?,?,?,?)',
-            (job_id,number,now(),output[:2_000_000],error[:1000],model,prompt_chars))
+        ensure_current_lease(store)
+        _insert_attempt(store.conn,job_id,output,error,model,prompt_chars)
+
+
+def _insert_attempt(conn,job_id,output,error,model,prompt_chars):
+    number=conn.execute('SELECT count(*) FROM pipeline_attempts WHERE job_id=?',(job_id,)).fetchone()[0]+1
+    conn.execute('INSERT INTO pipeline_attempts(job_id,attempt,created_at,output_text,error,model,prompt_chars) VALUES (?,?,?,?,?,?,?)',
+        (job_id,number,now(),output[:2_000_000],error[:1000],model,prompt_chars))
 
 
 def curator_omission_attempts(database,job_id):
@@ -1291,7 +1313,9 @@ def curator_material_repair_scope(request, output, *, component=None):
 
 def accept_curator_omission(database,job_id,error,previous_output,frozen_request):
     # Discard the incomplete decision; only the host may retain its full scope.
+    from ..work_tasks import ensure_current_lease
     with Store(database) as store,store.transaction(immediate=True):
+        ensure_current_lease(store)
         row=store.conn.execute('SELECT j.request_json,j.output_json,b.status FROM pipeline_jobs j JOIN pipeline_batches b ON b.id=j.batch_id WHERE j.id=?',(job_id,)).fetchone()
         if row is None or row['request_json']!=frozen_request or row['status'].startswith('superseded_'):
             raise Conflict('Curator job changed before its omission could be retained')
@@ -1353,9 +1377,16 @@ def _submit(database,job_id,output):
         if request.get('transcription_only') and len(request.get('images',[]))==1:
             from ..image_transcription import record_image_failure, image_failures, FAILURE_LIMIT
             image=request['images'][0]
-            if image_failures(database,image['sha256'])<FAILURE_LIMIT:record_image_failure(database,image,error)
+            record_image_failure(database,image,error)
         raise
+    return _save_accepted(database,job_id,request,frozen_request,encoded_output)
+
+
+def _save_accepted(database,job_id,request,frozen_request,encoded_output,*,attempt=None):
+    # The provider receipt and reusable result must survive a restart together.
+    from ..work_tasks import ensure_current_lease
     with Store(database) as store,store.transaction(immediate=True):
+        ensure_current_lease(store)
         row=store.conn.execute('SELECT j.*,b.status FROM pipeline_jobs j JOIN pipeline_batches b ON b.id=j.batch_id WHERE j.id=?',(job_id,)).fetchone()
         if row is None or row['request_json']!=frozen_request:
             raise Conflict('Pipeline job changed while its result was being validated')
@@ -1365,6 +1396,8 @@ def _submit(database,job_id,output):
             return {'status':'unchanged','job_id':job_id}
         from ..pipeline_source_guard import assert_readable
         assert_readable(store.conn,request)
+        if attempt is not None:
+            _insert_attempt(store.conn,job_id,*attempt)
         store.conn.execute('UPDATE pipeline_jobs SET output_json=? WHERE id=?',(encoded_output,job_id))
     return {'status':'accepted','job_id':job_id}
 
@@ -1394,20 +1427,24 @@ def stage_failures(database,job_id):
 
 
 def fail_stage(database,batch,job_id,error,*,pause_reason=None):
-    from ..work_tasks import failure_reason
+    from ..work_tasks import failure_reason, ensure_current_lease
+    import httpx
     reason=pause_reason or failure_reason(error)
     from ..model_runtime import UpstreamError
     transient = isinstance(error, UpstreamError) and error.response.status_code in (408, 429, 500, 502, 503, 504)
     with Store(database) as store,store.transaction(immediate=True):
+        ensure_current_lease(store)
         store.conn.execute("INSERT INTO pipeline_job_failures VALUES (?,1,?) ON CONFLICT(job_id) DO UPDATE SET failures=failures+1,error=excluded.error",(job_id,reason))
         count=store.conn.execute('SELECT failures FROM pipeline_job_failures WHERE job_id=?',(job_id,)).fetchone()[0]
-        pause=pause_reason is not None or (count>=3 and not transient)
-        if pause:
-            result={'status':'paused','batch_id':batch['id'],'scope':json.loads(batch['input_json'])['scope'],'job_id':job_id,'reason':reason,'failures':count}
-            store.conn.execute("UPDATE pipeline_batches SET status='paused_failure',result_json=? WHERE id=?",(encode(result),batch['id']))
-        elif transient or batch['id'].startswith('route:'):
+        pause=pause_reason is not None or count>=3
+        if pause and not (transient or isinstance(error,(OSError,httpx.TransportError)) or batch['id'].startswith('route:')):
+            detail={'status':'paused_failure','job_id':job_id,'reason':reason,'failures':count}
+            store.conn.execute("UPDATE pipeline_batches SET status='paused_failure',result_json=? WHERE id=?",
+                               (encode(detail),batch['id']))
+        elif pause or transient or batch['id'].startswith('route:'):
             current = datetime.now(timezone.utc)
-            retry = current + timedelta(minutes=min(60, 5 * count))
+            from ..background_retry import retry_delay
+            retry = current + timedelta(seconds=max(300,retry_delay(count)))
             header = error.response.headers.get('Retry-After', '') if transient else ''
             if header:
                 from email.utils import parsedate_to_datetime
@@ -1419,10 +1456,51 @@ def fail_stage(database,batch,job_id,error,*,pause_reason=None):
                     pass  # Invalid server hints must not cancel local backoff.
             retry_at = retry.isoformat()
             result={'status':'retry_wait','batch_id':batch['id'],'scope':json.loads(batch['input_json'])['scope'],
-                    'job_id':job_id,'reason':reason,'failures':count,'next_retry_at':retry_at}
+                    'job_id':job_id,'reason':reason,'failures':count,'next_retry_at':retry_at,
+                    'configuration_signature':recovery_configuration(database)}
             store.conn.execute("UPDATE pipeline_batches SET status='retry_wait',result_json=? WHERE id=?",
                                (encode(result),batch['id']))
+            data=json.loads(batch['input_json'])
+            pending_materials.retain(store.conn,batch,data,[m['id'] for m in data.get('messages',data.get('routing_messages',[]))],
+                reason)
     if pause or transient:raise PausedBatch(reason) from error
+
+
+def recovery_configuration(database):
+    config=snapshot(database,'recovery')
+    return digest(encode({'policy':config['policy'],'models':config['models']}))
+
+
+def _wake_retained_failures(database):
+    """Resume failed stages without clearing their persistent attempt ledger."""
+    signature=recovery_configuration(database)
+    current=datetime.now(timezone.utc)
+    with Store(database) as store,store.transaction(immediate=True):
+        rows=store.conn.execute("SELECT id,status,input_json,result_json,"
+            "julianday(json_extract(result_json,'$.next_retry_at'))>julianday(?) AS sleeping FROM pipeline_batches "
+            "WHERE status IN ('paused_failure','waiting_materials','retry_wait') ORDER BY rowid",(current.isoformat(),)).fetchall()
+        for row in rows:
+            data=json.loads(row['input_json']);detail=json.loads(row['result_json'] or '{}')
+            changed=detail.get('configuration_signature') and detail['configuration_signature']!=signature
+            if row['sleeping'] and not changed:continue
+            if row['status']=='retry_wait':
+                if row['sleeping'] is not None and not changed:continue
+                # The normal scope-head queue consumes due retries.
+                detail['next_retry_at']=current.isoformat()
+                detail['configuration_signature']=signature
+                store.conn.execute('UPDATE pipeline_batches SET result_json=? WHERE id=?',(encode(detail),row['id']))
+                continue
+            if detail.get('automatic_replan') or not runtime_compatible(data):
+                store.conn.execute("UPDATE pipeline_batches SET status='needs_repair' WHERE id=?",(row['id'],))
+            elif data.get('isolated_groups'):
+                store.conn.execute("UPDATE pipeline_batches SET status='pending',result_json=NULL WHERE id=?",(row['id'],))
+            else:
+                store.conn.execute("UPDATE pipeline_jobs SET output_json=NULL WHERE batch_id=? AND "
+                    "json_extract(output_json,'$._host_curator_omission') IS NOT NULL",(row['id'],))
+                store.conn.execute("UPDATE pipeline_batches SET status=?,result_json=NULL WHERE id=?",
+                    ('routing_only' if row['id'].startswith('route:') else 'pending',row['id']))
+            store.conn.execute("UPDATE pipeline_pending_materials SET status='running',updated_at=? "
+                "WHERE batch_id=? AND status='open'",(now(),row['id']))
 
 
 def retry_batch(database,batch_id):
@@ -1535,10 +1613,9 @@ async def job(database,batch,request,key,runner):
     image=request['images'][0] if request.get('transcription_only') and len(request.get('images',[]))==1 else None
     if image:
         from ..image_transcription import image_failures, record_image_failure, FAILURE_LIMIT
-        # An Agent fallback hands the image to the same executor again.
-        if (agent_delivery or not request.get('transcription_fallback')) and image_failures(database,image['sha256'])>=FAILURE_LIMIT:
-            raise ValueError('图片转录已失败三次，等待手动重试')
     if agent_delivery:
+        if image and image_failures(database,image['sha256'])>=FAILURE_LIMIT:
+            raise ValueError('图片转录将单独重试，原文继续处理。')
         task=agent_task(request,identifier,policy['max_prompt_chars'])
         delivery_chars=len(encode(agent_text_task(task)))
         if delivery_chars>policy['max_prompt_chars']:
@@ -1554,7 +1631,7 @@ async def job(database,batch,request,key,runner):
     else:
         from ..model_runtime import UpstreamError, complete
         prompt=request['prompt']
-        attempts=1 if request.get('transcription_fallback') else FAILURE_LIMIT-image_failures(database,image['sha256']) if image else max(1,3-stage_failures(database,identifier))
+        attempts=1 if request.get('transcription_fallback') else max(1,FAILURE_LIMIT-image_failures(database,image['sha256'])) if image else max(1,3-stage_failures(database,identifier))
         for attempt in range(attempts):
             prompt_chars=len(prompt)+len(request['rules'])
             progress(attempt=attempt+1,stage=request['role'],prompt_chars=prompt_chars)
@@ -1590,8 +1667,9 @@ async def job(database,batch,request,key,runner):
                         reason+='，上游报告输出长度已达上限'
                     raise ValueError(reason+'。') from error
                 output=prepare_stage_output(request,decoded)
+                if isinstance(output,dict) and 'claim_groups' in output:
+                    latest.canonicalize_claim_group_ids(output)
                 validate_model_output(request,output)
-                record_attempt(database,identifier,raw,model=model['model'],prompt_chars=prompt_chars)
                 break
             except Exception as error:
                 from ..work_tasks import failure_reason
@@ -1620,13 +1698,14 @@ async def job(database,batch,request,key,runner):
                 room=policy['max_prompt_chars']-len(request['rules'])-len(request['prompt'])-len(correction)-80
                 if room<0:raise PromptLimitError('提示词上限不足以容纳纠错请求，请使用待处理材料中的“按更小材料重新整理”。') from error
                 prompt=request['prompt']+correction+'\n上一份不合格输出（仅用于纠错，可能截断）：\n'+raw[:min(room,10000)]
-        progress(error='')
+        _save_accepted(database,identifier,request,encoded_request,encode(output),
+                       attempt=(raw,'',model['model'],prompt_chars))
+        progress(error='',completed=completed+1)
+        return output
     output=prepare_stage_output(request,output)
     try:
         accepted=submit(database,identifier,output)
     except latest.CuratorCoverageError as error:
-        if runner is None:
-            raise
         retry_request={**request,'prompt':curator_repair_prompt(request,output,error)}
         if len(retry_request['prompt'])+len(request['rules'])>policy['max_prompt_chars']:
             return accept_curator_omission(database,identifier,error,output,encoded_request)['output']
@@ -1806,9 +1885,11 @@ def settle(database,batch,data,routed,plans):
             else:
                 title=written['title'];body=written['event_draft']
                 recall_bases=bases
-                if event.get('capacity_recovery',{}).get('action')=='create':
+                preserved=event.get('capacity_recovery') or event.get('protection_recovery') or {}
+                if preserved.get('action')=='create':
+                    preserved_ids=set(preserved.get('base_event_ids') or [preserved['base_event_id']])
                     recall_bases=[b for b in component['base_event_candidates']
-                                  if b['event_id']==event['capacity_recovery']['base_event_id']]
+                                  if b['event_id'] in preserved_ids]
                 # Evidence is already accepted. Preserve a predecessor's manual
                 # closure; the Writer never chooses surfacing eligibility.
                 recallable=(False if any(b.get('recallable') == 0 for b in recall_bases) else
@@ -1821,6 +1902,7 @@ def settle(database,batch,data,routed,plans):
             if append_only:item['append_only']=True
             items.append(item);details.append({'track_id':event['primary_track_id'],'writer':written,
                 **({'capacity_recovery':event['capacity_recovery']} if event.get('capacity_recovery') else {}),
+                **({'protection_recovery':event['protection_recovery']} if event.get('protection_recovery') else {}),
                 'material_snapshot':pipeline_materials.snapshot_for(event,component['context_messages']),
                 'curator_decision_review':plan.get('decision_review'),
                 'curator_image_transcriptions':written.get('curator_image_transcriptions',[]),
@@ -1852,6 +1934,14 @@ def settle(database,batch,data,routed,plans):
         result['isolation_receipt']={'parent':data['isolation_parent'],'group_id':data['isolation_group_id'],
                                      'source_ids':sorted(m['id'] for m in data['messages'])}
     result['retained_materials']=bool(remaining)
+    if remaining:
+        from .pipeline_admission import dialogue_waits
+        waits=dialogue_waits(plans,remaining)
+        if waits:
+            result.update(waits)
+        else:
+            revisit=min(7*24,6 * 2 ** min(5,data.get('deferred_attempts',0)))
+            result['next_retry_at']=(datetime.now(timezone.utc)+timedelta(hours=revisit)).isoformat()
     compacted_input=encode(data if remaining else compact_batch_snapshot(data))
     with Store(database,read_only=True) as store:
         compacted_jobs=[] if remaining else [(encode(compact_job_request(row['request_json'])),row['id']) for row in
@@ -1921,9 +2011,9 @@ async def advance(database,*,include_recent=False,runner=None,retry_repair=False
     return await execute(database,'pipeline',lambda:_advance(database,include_recent=include_recent,runner=runner,retry_repair=retry_repair))
 
 
-async def _advance(database,*,include_recent=False,runner=None,retry_repair=False):
+async def _advance(database,*,include_recent=False,runner=None,retry_repair=False,scheduled=False):
     with execution(database):
-        result=await _advance_frozen(database,include_recent=include_recent,runner=runner,retry_repair=retry_repair)
+        result=await _advance_frozen(database,include_recent=include_recent,runner=runner,retry_repair=retry_repair,scheduled=scheduled)
     # Progress sampling is best-effort; it must never affect the pipeline.
     from .pipeline_progress import record_sample
     try:
@@ -1976,7 +2066,7 @@ async def transcribe_component(database,batch,component,index,runner,*,key_prefi
         if source.get('image_transcription_status')=='failed' and record.get('fallback_mode')=='presence_only' and record.get('fallback_model')==fallback_model:
             component.setdefault('presence_only_images',[]).append(list(presence_key));continue
         failed_async=source.get('image_transcription_status') in ('failed','retry_requested')
-        use_primary=bool(config['models'].get('image_transcription')) and not failed_async and image_failures(database,image['sha256'])<FAILURE_LIMIT
+        use_primary=bool(config['models'].get('image_transcription')) and not failed_async
         tasks=(['image_transcription'] if use_primary else [])+['track_router']
         for model_task in tasks:
             if model_task=='track_router' and component.get('router_images_unsupported'):break
@@ -2012,6 +2102,8 @@ async def transcribe_component(database,batch,component,index,runner,*,key_prefi
                 'items':[item for item in bound if item['source_message_id']==source_id],
                 'failed_images':[{k:image[k] for k in ('source_message_id','position','sha256')}
                                  for image in images if image['source_message_id']==source_id and image['position'] in missing_positions]})
+            from ..work_tasks import enqueue_image
+            enqueue_image(database,source_id,pipeline_repair=True)
     if failed:
         archive=_archive(database)
         for message_id in {i['source_message_id'] for i in failed}:
@@ -2068,10 +2160,26 @@ async def first_event_writer_pass(database,batch,component,plan,index,runner):
     return results
 
 
-async def _advance_frozen(database,*,include_recent=False,runner=None,retry_repair=False,_isolated_batch=None):
+async def _advance_frozen(database,*,include_recent=False,runner=None,retry_repair=False,_isolated_batch=None,scheduled=False):
     initialize(database)
     batch=_isolated_batch or new_batch(database,include_recent,retry_repair=retry_repair)
-    if not batch:return held_result(database) or {'status':'current','note':'No stable dialogue units are ready.'}
+    if not batch:return held_result(database,include_retained=False) or {'status':'current','note':'No stable dialogue units are ready.'}
+    try:
+        return await _process_frozen(database,batch,runner,scheduled=scheduled)
+    except Exception as error:
+        # An unexpected local failure belongs to the claimed batch. Manual and
+        # file callers retain their own error reporting and retry policies.
+        if not scheduled:
+            raise
+        from ..core.store import is_sqlite_busy
+        import sqlite3
+        if isinstance(error,sqlite3.Error) and is_sqlite_busy(error):
+            raise
+        from ..work_tasks import failure_reason
+        return pending_materials.park(database,batch,failure_reason(error),publish_routes=False)
+
+
+async def _process_frozen(database,batch,runner,*,scheduled=False):
     data=json.loads(batch['input_json']);plans=[]
     from ..pipeline_source_guard import check
     check(database,data)
@@ -2080,7 +2188,7 @@ async def _advance_frozen(database,*,include_recent=False,runner=None,retry_repa
     try:
         from . import pipeline_groups
         if data.get('isolated_groups'):
-            return await pipeline_groups.advance(database,batch,data,runner)
+            return await pipeline_groups.advance(database,batch,data,runner,scheduled=scheduled)
         if batch['id'].startswith('route:'):
             frozen=router_jobs(database,batch)
             if batch['status']=='needs_repair' and (data.get('routing_evidence_error') or not frozen
@@ -2112,7 +2220,7 @@ async def _advance_frozen(database,*,include_recent=False,runner=None,retry_repa
                     components(database,data,routed,include_materials=False)):
                 raise RoutingRecoveryError('frozen components disagree with routing snapshot')
         if pipeline_groups.freeze(database,batch,data):
-            return await pipeline_groups.advance(database,batch,data,runner)
+            return await pipeline_groups.advance(database,batch,data,runner,scheduled=scheduled)
         pause=None
         for index,component in enumerate(data['components']):
             if component.get('base_event_candidate_overflow'):
@@ -2191,6 +2299,10 @@ async def _advance_frozen(database,*,include_recent=False,runner=None,retry_repa
                     request=request_for(database,batch,'event_writer',messages=owned,event=event,component=reading,context_read=True)
                     written=await job(database,batch,request,f'event_writer:{index}:{ordinal}:context',runner)
                 written={key:value for key,value in written.items() if key not in ('result_or_unfinished','no_new_sources')}
+                if append_overflows(request,written):
+                    base=next(b for b in component['base_event_candidates'] if b['event_id'] in event['base_event_ids'])
+                    latest.create_followup(event,[base])
+                    if not str(written.get('title') or '').strip():written['title']=base['title']
                 if request.get('no_new_sources'):written['no_new_sources']=True
                 written['curator_image_transcriptions']=request.get('curator_image_transcriptions',[])
                 event_results.append((event,written))
@@ -2209,7 +2321,8 @@ async def _advance_frozen(database,*,include_recent=False,runner=None,retry_repa
         return pending_materials.park(database,batch,reason,group_local_failure=isinstance(error.__cause__,StageOutputError))
     except AwaitAgent as wait:return wait.task
     except RoutingRecoveryError as error:return mark_needs_repair(database,batch,error)
-    except FactEventSettlementBlockedError as error:return pending_materials.park(database,batch,error)
+    except FactEventSettlementBlockedError as error:
+        return pending_materials.park(database,batch,error,automatic_replan=True)
     except ValueError as error:
         if data.get('isolated_groups'):
             raise  # A global child failure is not a failed parent model output.
@@ -2241,14 +2354,25 @@ async def flush_routes(database):
 
 def scope_holds(database):
     with Store(database,read_only=True) as store:
-        return [{**json.loads(row['result_json'] or '{}'),'batch_id':row['id'],
+        holds=[{**json.loads(row['result_json'] or '{}'),'batch_id':row['id'],
                  'scope':row['scope'],'hold_status':row['status']}
                 for row in store.conn.execute("SELECT * FROM pipeline_batches WHERE status IN "
-                    "('needs_repair','paused_failure','retry_wait','routing_only') ORDER BY rowid")]
+                    "('needs_repair','paused_failure','retry_wait','routing_only') OR "
+                    "(status='waiting_materials' AND json_extract(result_json,'$.next_retry_at') IS NOT NULL) ORDER BY rowid")]
+        holds.extend(dict(row) for row in store.conn.execute("""
+            SELECT pm.batch_id,pm.scope,pm.reason,'waiting_materials' AS hold_status,
+                   json_extract(b.result_json,'$.next_retry_at') AS next_retry_at
+              FROM pipeline_pending_materials pm JOIN pipeline_batches b ON b.id=pm.batch_id
+             WHERE pm.status IN ('open','running') AND b.status='done'
+               AND COALESCE(json_extract(b.result_json,'$.waiting_for_reply'),0)=0
+               AND COALESCE(json_extract(b.result_json,'$.waiting_for_rounds'),0)=0 ORDER BY pm.id"""))
+        return holds
 
 
-def held_result(database):
+def held_result(database,*,include_retained=True):
     holds=scope_holds(database)
+    if not include_retained:
+        holds=[hold for hold in holds if hold['hold_status']!='waiting_materials']
     if not holds:return None
     # Keep the actionable repair result compatible with existing manual clients.
     if len(holds)==1 and holds[0].get('status')=='needs_repair':
@@ -2281,10 +2405,11 @@ async def _flush_routes_frozen(database):
     current=datetime.now(timezone.utc)
     with Store(database,read_only=True) as store:
         held={row['scope'] for row in store.conn.execute("SELECT scope FROM pipeline_batches WHERE status IN "
-              "('pending','needs_repair','paused_failure','retry_wait','routing_only')")}
-        held.update(row[0] for row in store.conn.execute("SELECT scope FROM pipeline_pending_materials WHERE status IN ('open','running') AND kind='unrouted'"))
+              "('pending','needs_repair','routing_only')")}
         frozen=[dict(row) for row in store.conn.execute("SELECT b.* FROM pipeline_batches b WHERE "
-                "b.id LIKE 'route:%' AND b.status IN ('routing_only','retry_wait') AND "+SCOPE_HEAD+" ORDER BY "+QUEUE_ORDER)]
+                "b.id LIKE 'route:%' AND (b.status='routing_only' OR (b.status='retry_wait' AND "
+                "COALESCE(julianday(json_extract(b.result_json,'$.next_retry_at')),0)<=julianday(?))) AND "
+                +SCOPE_HEAD+" ORDER BY "+QUEUE_ORDER,(current.isoformat(),))]
         upload=''
         if store.conn.execute("SELECT 1 FROM sqlite_master WHERE name='file_imports'").fetchone():
             upload=" AND (json_extract(r.metadata_json,'$.import_upload_id') IS NULL OR json_extract(r.metadata_json,'$.import_upload_id') IN (SELECT id FROM file_imports WHERE cursor=COALESCE(json_extract(payload_json,'$.total'),json_array_length(payload_json,'$.entries'))))"
@@ -2294,8 +2419,6 @@ async def _flush_routes_frozen(database):
         rows=[task_message(r) for r in store.conn.execute("SELECT r.* FROM raw_events r WHERE NOT EXISTS (SELECT 1 FROM raw_processing p WHERE p.raw_id=r.id)"+upload+import_boundary+' ORDER BY r.id')]
         cached={row[0] for row in store.conn.execute('SELECT raw_id FROM pipeline_routes UNION SELECT raw_id FROM pipeline_route_provenance')}
     for batch in frozen:
-        detail=json.loads(batch['result_json'] or '{}')
-        if batch['status']=='retry_wait' and current<datetime.fromisoformat(detail['next_retry_at']):continue
         try:await _publish_routes(database,batch,json.loads(batch['input_json']))
         except RoutingRecoveryError as error:mark_needs_repair(database,batch,error)
         except PausedBatch as error:
@@ -2314,10 +2437,11 @@ async def _flush_routes_frozen(database):
         if scope in held:continue
         units=flushable_dialogue_units(messages,now=current)
         if len(units)<5:continue
-        # Only skip wholly cached units. Partial cache is visible repair evidence,
-        # never permission to reroute a suffix using a made-up envelope boundary.
+        # A late reply can extend an already routed exchange. Re-route the
+        # complete unsettled prefix so its envelope and producer stay together.
         partial=any(any(m['id'] in cached for m in u) and not all(m['id'] in cached for m in u) for u in units)
-        units=[u for u in units if not all(m['id'] in cached for m in u)]
+        if not partial:
+            units=[u for u in units if not all(m['id'] in cached for m in u)]
         if not units:continue
         messages=[row for unit in units for row in unit]
         with Store(database) as store:
@@ -2337,9 +2461,6 @@ async def _flush_routes_frozen(database):
         if routing_error:
             mark_needs_repair(database,batch,RoutingRecoveryError(routing_error))
             continue
-        if partial:
-            mark_needs_repair(database,batch,RoutingRecoveryError('Partially cached dialogue unit; review the complete frozen envelope.'))
-            continue
         try:await _publish_routes(database,batch,data)
         except RoutingRecoveryError as error:mark_needs_repair(database,batch,error)
         except PausedBatch as error:
@@ -2357,58 +2478,64 @@ async def scheduled_advance(database):
     if not read_settings(database)['pipeline']['auto_enabled']:
         return {'status':'auto_paused'}
     from ..work_tasks import execute
-    return await execute(database,'pipeline',lambda:_scheduled_advance(database),scheduled=True)
+    result=await execute(database,'pipeline',lambda:_scheduled_advance(database),scheduled=True)
+    if result['status'] not in ('busy','paused','auto_paused'):
+        try:
+            pending_materials.record_delays(database,datetime.now(TZ))
+        except Exception:
+            import logging
+            logging.getLogger(__name__).exception('Could not refresh pipeline delay report')
+    return result
 
 
 def _recover_bad_cache(database):
-    """One scheduled rebuild per unchanged set of originals, never a history reset."""
-    from ..pipeline_source_guard import assert_readable
-    from .pipeline_recovery import _rebuild, _recovery_scope
+    """Rebuild uncommitted plans from current originals on the background tick."""
+    from .pipeline_recovery import _rebuild
     with Store(database, read_only=True) as store:
         candidates = list(store.conn.execute(
             "SELECT b.id FROM pipeline_batches b WHERE b.status='needs_repair' AND " + SCOPE_HEAD +
-            " AND json_extract(b.result_json,'$.repair_kind')='cache_only' ORDER BY " + QUEUE_ORDER))
+            " ORDER BY " + QUEUE_ORDER))
     for row in candidates:
-        batch_id = row['id']
         try:
-            with Store(database) as store, store.transaction(immediate=True):
-                batch, data, routing, stable = _recovery_scope(store,batch_id)
-                detail = json.loads(batch['result_json'] or '{}')
-                if (batch['status']!='needs_repair' or detail.get('repair_kind')!='cache_only'
-                        or not runtime_compatible(data) or data['scope']!=batch['scope']
-                        or any(k in data for k in ('components','routing_result','rebuild_of',
-                            'routing_evidence_error','isolation_parent','isolated_groups','recovery_downgrade'))
-                        or store.conn.execute('SELECT 1 FROM pipeline_jobs WHERE batch_id=?',(batch_id,)).fetchone()):
-                    continue
-                assert_readable(store.conn, data)
-                if len(routing)!=len(stable) or routing!=stable:
-                    continue
-                key='auto_cache_repair:'+digest(encode([data['scope'], sorted(m['id'] for m in stable)]))
-                claim=store.conn.execute('INSERT OR IGNORE INTO background_state VALUES (?,?)',
-                                         (key,encode({'batch_id':batch_id,'at':now()})))
-                if not claim.rowcount:continue
-            return _rebuild(database,batch_id,auto_cache=True)
-        except (ValueError,TypeError,KeyError,IndexError):
-            continue  # Keep the existing visible hold for manual review.
+            return _rebuild(database,row['id'],auto_cache=True)
+        except (ValueError,TypeError,KeyError,IndexError) as error:
+            with Store(database) as store,store.transaction(immediate=True):
+                batch=store.conn.execute("SELECT * FROM pipeline_batches WHERE id=? AND status='needs_repair'",(row['id'],)).fetchone()
+                if batch is None:continue
+                detail=json.loads(batch['result_json'] or '{}')
+                from ..background_retry import retry_delay
+                attempts=int(detail.get('recovery_failures',0))+1
+                detail.update(automatic_replan=True,recovery_failures=attempts,
+                    next_retry_at=(datetime.now(timezone.utc)+timedelta(seconds=retry_delay(attempts))).isoformat(),
+                    configuration_signature=recovery_configuration(database),recovery_reason=str(error)[:1000])
+                # Reserve this material alone. Later independent exchanges in
+                # this same window remain eligible while it is rechecked.
+                store.conn.execute("UPDATE pipeline_batches SET status='waiting_materials',result_json=? WHERE id=?",(encode(detail),row['id']))
+            continue
 
 
 async def _scheduled_advance(database):
     if not read_settings(database)['pipeline']['auto_enabled']:
         return {'status':'auto_paused'}
     initialize(database)
+    _wake_retained_failures(database)
     _recover_bad_cache(database)
     await flush_routes(database)
     current=datetime.now(TZ);day=current.date().isoformat()
     if current.hour<3:return {'status':'waiting_settlement_window'}
     with Store(database,read_only=True) as store:
         row=store.conn.execute('SELECT completed FROM pipeline_schedule WHERE day=?',(day,)).fetchone()
+    result=await _advance(database,scheduled=True)
+    if result['status'] in ('current','blocked','processed'):
+        # Queue one due deferral even under continuous intake. A productive
+        # pass returns its own receipt and the next tick runs the queued cut.
+        resumed=pending_materials.resume_due(database,current)
+        if resumed and result['status']!='processed':
+            result=await _advance(database,scheduled=True)
     held=held_result(database)
-    if held:
-        with Store(database) as store:store.conn.execute('INSERT OR REPLACE INTO pipeline_schedule VALUES (?,0)',(day,))
-    result=await _advance(database)
-    if result['status']=='current' and not held_result(database):
+    if result['status']=='current' and not held:
         with Store(database) as store:store.conn.execute('INSERT OR REPLACE INTO pipeline_schedule VALUES (?,1)',(day,))
         if row and row[0]:return {'status':'settled_today'}
-    elif row and row[0]:
+    elif held or (row and row[0]):
         with Store(database) as store:store.conn.execute('INSERT OR REPLACE INTO pipeline_schedule VALUES (?,0)',(day,))
     return result

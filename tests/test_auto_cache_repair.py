@@ -21,13 +21,20 @@ def test_repair_after_validation(settings,damage):
         if damage=='missing_proof':store.conn.execute("UPDATE pipeline_batches SET result_json='{}' WHERE id=?",(batch['id'],))
         if damage=='revoked':store.conn.execute("UPDATE raw_events SET metadata_json='{\"discarded\":true}' WHERE id=?",(key,))
     result=p._recover_bad_cache(db)
-    if damage=='none':
+    if damage in ('none','missing_proof'):
         assert result['status']=='rebuilt'
         assert p._recover_bad_cache(db) is None
         assert asyncio.run(p.advance(db,include_recent=True,runner=synthetic_runner))['events']>=1
     else:
         assert result is None
-        with Store(db) as store:assert store.conn.execute('SELECT status FROM pipeline_batches WHERE id=?',(batch['id'],)).fetchone()[0]=='needs_repair'
+        with Store(db) as store:
+            held=store.conn.execute('SELECT status,result_json FROM pipeline_batches WHERE id=?',(batch['id'],)).fetchone()
+            assert held['status']=='waiting_materials'
+            assert json.loads(held['result_json'])['next_retry_at']
+            assert store.conn.execute('SELECT count(*) FROM pipeline_batches').fetchone()[0]==1
+            assert store.conn.execute('SELECT count(*) FROM raw_processing').fetchone()[0]==int(damage=='settled')
+        hold,=p.scope_holds(db)
+        assert hold['batch_id']==batch['id'] and hold['next_retry_at']
 
 
 def test_split_producer_replans_only_with_proof(settings,monkeypatch):

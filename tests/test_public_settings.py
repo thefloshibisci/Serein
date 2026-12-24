@@ -250,7 +250,9 @@ def test_names_models_and_secret_persistence(deployment):
     assert task_model(settings.database,'chat')['api_key']==''
     assert client.patch('/v1/settings',json={'upstreams':[]}).status_code==400
     assert client.patch('/v1/settings',json={'identity':{'user_name':' ','ai_name':'AI'}}).status_code==422
-    assert client.patch('/v1/settings',json={'upstream':{'memory_enabled':True}}).status_code==409
+    response=client.patch('/v1/settings',json={'upstream':{'memory_enabled':True}})
+    assert response.is_success and response.json()['upstream']['memory_enabled']
+    assert not response.json()['memory_ready']
 
 
 def test_introductions_persist_independently_of_names(deployment):
@@ -566,7 +568,8 @@ def test_selected_embedding_prepares_separate_index(deployment,monkeypatch):
     upstream['models'][0]['upstream_model']='different-model'
     assert client.patch('/v1/settings',json={'models':[],'upstreams':[upstream]}).is_success
     assert client.get('/v1/settings').json()['memory_ready'] is False
-    assert client.get('/v1/settings').json()['upstream']['memory_enabled'] is False
+    # Rebuilding the selected model must not overwrite a saved preference.
+    assert client.get('/v1/settings').json()['upstream']['memory_enabled'] is True
     assert prepared.index.is_file()
 
 

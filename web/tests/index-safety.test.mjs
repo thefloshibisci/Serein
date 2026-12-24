@@ -4,12 +4,13 @@ import {indexSafetySummary,resumeIndex,readIndexStatus} from '../src/memoryPrepa
 import {Readable} from 'node:stream';
 import config from '../vite.config.mjs';
 
-test('paused status explains attempts, pending work and recovery',()=>{
-  const message=indexSafetySummary({status:'paused',attempts:3,max_attempts:3,pending:12,reason:'transient_provider_error'});
-  assert.match(message,/已暂停/);
-  assert.match(message,/3 \/ 3/);
+test('retry status gives the next automatic action without requiring recovery',()=>{
+  const message=indexSafetySummary({status:'backoff',attempts:4,max_attempts:3,pending:12,reason:'transient_provider_error',retry_at:2000000000});
+  assert.match(message,/自动重试/);
+  assert.match(message,/已尝试 4 次/);
   assert.match(message,/待处理 12/);
   assert.match(message,/已有向量/);
+  assert.doesNotMatch(message,/明确恢复|上限|先核对提供方用量/);
 });
 
 test('index feedback distinguishes a missing selection from an upstream denial',()=>{

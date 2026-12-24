@@ -13,7 +13,7 @@ from pathlib import Path
 from ..core.store import encode
 from ..deployment import task_model
 from ..file_lock import exclusive_lock
-from ..work_tasks import progress, status
+from ..work_tasks import SHUTDOWN, progress, status
 from .scan import scan, unpack
 from .workflow import Migration,MigrationPaused,migration_options
 
@@ -143,6 +143,7 @@ def run(settings,identifier):
     from .vectors import reuse_legacy
     key='legacy:'+identifier
     def checkpoint(stage):
+        if (shutdown:=SHUTDOWN.get()) and shutdown.is_set():raise MigrationPaused()
         progress(stage=stage)
         return status(settings.database,key).get('stop_requested',False)
     with exclusive_lock(settings.database.parent/'migrations'/'operation.lock'):
@@ -157,16 +158,13 @@ def run(settings,identifier):
         migration=Migration(settings,plan,options)
         try:
             migration.backup();migration.freeze_configuration()
-            if checkpoint('history'):return {'status':'paused'}
-            migration.import_history()
-            if checkpoint('companion'):return {'status':'paused'}
-            migration.import_companion()
+            failed_supplements=migration.import_supplements(checkpoint)
             if checkpoint('bodies'):return {'status':'paused'}
-            migration.import_bodies()
+            failed_bodies=migration.import_bodies()
             if checkpoint('tagging'):return {'status':'paused'}
-            asyncio.run(migration.tag_all())
+            failed_tags=asyncio.run(migration.tag_all())
             if checkpoint('edges'):return {'status':'paused'}
-            asyncio.run(migration.edges())
+            failed_edges=asyncio.run(migration.edges())
             if checkpoint('vectors'):return {'status':'paused'}
             migration.freeze_configuration()
             if not migration.done('all','vectors'):
@@ -177,8 +175,10 @@ def run(settings,identifier):
             if checkpoint('cue_bindings'):return {'status':'paused'}
             migration.freeze_configuration()
             report=asyncio.run(refresh(effective_settings(settings), retry_failed=True))
-            if report['cues'].get('failed_scenes'):raise ValueError('部分 cue passage 绑定失败，可继续重试')
-            migration.mark('all','cue_bindings','done',report)
+            incomplete=report['cues'].get('failed_scenes')
+            migration.mark('all','cue_bindings','failed' if incomplete else 'done',report)
+            if failed_supplements or failed_bodies or failed_tags or failed_edges or incomplete:
+                raise ValueError('部分旧库材料尚未处理完。已完成的结果保留，后台会自动接续。')
             return {'status':'completed','stages':migration.report()}
         except MigrationPaused:
             return {'status':'paused','stages':migration.report()}

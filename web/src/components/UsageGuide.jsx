@@ -112,7 +112,7 @@ export function UsageGuide({ onOpenSettingsTab, initialPage }) {
       <ol>
         <li>在<SettingsLink tab="appearance" onOpen={onOpenSettingsTab}>外观设置</SettingsLink>填写你和 AI 的名字。</li>
         <li>在<SettingsLink tab="models" onOpen={onOpenSettingsTab}>模型</SettingsLink>添加上游地址、密钥和模型名，再到<SettingsLink tab="configuration" onOpen={onOpenSettingsTab}>配置</SettingsLink>为打标、嵌入、重排等任务选择模型。通过 HTTP 地址访问网页时，也可以添加上游和模型；旧版按钮无反应时，升级并刷新页面后重试。</li>
-        <li>首次配置或更换 Embedding 后，先保存，再点击“建立 / 补齐检索索引”，完成后开启自动记忆。日常存记忆不用每次按；重复点击仍会重新计算路由向量并扫描索引，有模型调用和服务器开销。详见“长文分段”页的按钮说明。</li>
+        <li>选好 Embedding 和 Reranker 并保存，后台会自动准备检索索引。“聊天时自动带入记忆”可以随时打开。索引还没准备好或检索暂时出错时，本轮先正常聊天，恢复后自动尝试召回。</li>
         <li>在<SettingsLink tab="features" onOpen={onOpenSettingsTab}>功能</SettingsLink>按需开启各项能力；“日记与功能”页说明哪些内容只保存、哪些会进入候选，以及哪些会明确带入聊天。当前日期时间默认使用 Asia/Shanghai，也可另选时区。聊天记录与 Operit 备份在<SettingsLink tab="imports" onOpen={onOpenSettingsTab}>对话导入</SettingsLink>处理；Ombre 旧库到<SettingsLink tab="migration" onOpen={onOpenSettingsTab}>旧库迁移</SettingsLink>。</li>
       </ol>
       <h4>主窗口保存 Scene</h4>
@@ -122,7 +122,7 @@ export function UsageGuide({ onOpenSettingsTab, initialPage }) {
       <h4>把 Event 写成自己的 Scene</h4>
       <p>Event 生成后直接来到沉淀，你只需“选入”或“跳过”，也可以批量选择。选入后，主窗口用 <code>list_event_mailbox</code> 看候选列表，需要时用 <code>read_event_mailbox</code> 查看正文与原话。也可以直接调用 <code>promote_event_to_scene</code>，传入 <code>candidate_id、title、body、cues</code>，把 AI 重写正文和召回入口一起保存成 Scene。原话绑定自动保留，无需手动编辑或补绑定。关闭功能会停用写操作，已有选择保留。</p>
       <h4>Arc 的修订提醒</h4>
-      <p>修订箱每天凌晨四点后由程序检查已有 Arc 的关联材料是否比卷的发布时间更新，不用为修订箱选模型。旧版模型生成的待处理成卷候选会在下次扫描时退出队列，历史内容保留。要开启新主题，在叙事卷页输入主题手动找材料；这一步才使用<SettingsLink tab="configuration" onOpen={onOpenSettingsTab}>配置页</SettingsLink>里的“叙事卷找材料”模型。</p>
+      <p>修订箱每天凌晨四点后检查已有 Arc 的关联材料是否有更新，这一步由程序完成。手动找材料或开启“夜间整理叙事卷”时，会用到<SettingsLink tab="configuration" onOpen={onOpenSettingsTab}>配置页</SettingsLink>里的“叙事卷找材料”模型。夜间整理只添加材料或建立空白叙事线，保留已有正文。暂时失败时后台会自动重试。</p>
     </section>
     <section className="settings-group usage-guide__page" {...page(1)}>
       <div className="settings-group__heading"><h3>日记、暗房与可选功能</h3><p>这些内容的保存、候选和注入边界彼此独立。</p></div>
@@ -134,7 +134,7 @@ export function UsageGuide({ onOpenSettingsTab, initialPage }) {
       <p>新窗口使用独立的 <code>X-Serein-Window-ID</code>，在经过 Serein 网关的聊天中发送 <code>/resume</code> 后，只把勾选内容明确带入；不会整库注入，也不会额外运行语义召回。仅连接 MCP 不处理这条指令。</p>
       <h4>备忘、梦境、心绪与防撤退</h4>
       <p>备忘是“留给未来的话”，可按日期、轮次、早晚和次数限制在符合条件的聊天里带入；它不是主动通知，也不写成 Scene／Event。梦境在<SettingsLink tab="configuration" onOpen={onOpenSettingsTab}>配置页</SettingsLink>选择模型，可设置每日概率和“梦境 · 主模型 Prompt”；凌晨四点后按日尝试，优先读取最近 48 小时新建的最多五条 Event／Scene，没有时才读新日记。</p>
-      <p>心绪和防撤退共用所选模型，但开关独立。心绪按窗口保存状态和变化，只在心绪页展示，不注入后续聊天；防撤退在完整回复后异步判断，命中后按六轮且至少十分钟的冷却，在下一轮带入一次提示。</p>
+      <p>心绪和防撤退共用所选模型，但开关独立。同一实例的各聊天窗口共用心绪状态，只在心绪页展示，不注入后续聊天；防撤退在完整回复后异步判断，命中后按六轮且至少十分钟的冷却，在下一轮带入一次提示。</p>
       <h4>联想、收藏工具与原话查阅</h4>
       <p>联想沿已确认的 Scene 关系最多补一条候选，仍参加同一次重排并通过最终门槛，不会直接注入。页面收藏不依赖工具开关；开启“收藏工具”后，AI 才能读取、收藏或取消收藏 Event／Scene。开启“原话查阅”后，AI 才能按文字、日期、说话者搜索原话，再按 ID 读取全文和同会话前后文；显式读取不等于已经注入聊天。</p>
       <h4>其余独立开关</h4>
@@ -170,7 +170,7 @@ export function UsageGuide({ onOpenSettingsTab, initialPage }) {
       <p>如果聊天界面、后端和换窗动作都由你自己管理，可让后端请求 Serein 的结构化续接资料，再通过 Codex App Server 新建 thread，预装最新窗影、Scene、Event 和所选原话。示例目录：<code>{codexExamplePath}</code>。</p>
       <p>原话保持原来的 user / assistant 角色，正文前会带上可供 Serein 精确读回的原文 ID（如 <code>raw:42</code>）；来源另有上游消息 ID 时，也保留 <code>source_message_id</code>。Gateway Key 只放在后端。完整流程见 <a className="settings-link" href="https://github.com/Yinglianchun/Serein/blob/main/docs/codex-continuity-packet.md" target="_blank" rel="noreferrer">Codex 换窗包接入说明</a>。</p>
       <h4>已有聊天宿主：用 Hook 找前情</h4>
-      <p>如果模型调用由你自己的服务或 Agent 管理，先在<SettingsLink tab="configuration" onOpen={onOpenSettingsTab}>配置页</SettingsLink>建立 / 补齐检索索引。宿主在新的用户轮用 Gateway Key 请求 <code>POST /api/hook/recall</code>，把返回的 <code>additional_context</code> 实际放进模型输入；返回的 <code>recalled_ids</code> 只是备选，<code>injected: false</code> 表示 Serein 尚未替宿主注入。</p>
+      <p>如果模型调用由你自己的服务或 Agent 管理，在<SettingsLink tab="configuration" onOpen={onOpenSettingsTab}>配置页</SettingsLink>保存检索模型，后台会自动准备索引。检索就绪后，宿主在新的用户轮用 Gateway Key 请求 <code>POST /api/hook/recall</code>，把返回的 <code>additional_context</code> 实际放进模型输入；返回的 <code>recalled_ids</code> 只是备选，<code>injected: false</code> 表示 Serein 尚未替宿主注入。</p>
       <p>示例文件：<code>{hookExamplePath}</code>。在安装目录运行宿主代码，服务端设置 <code>SEREIN_BASE_URL</code> 为实例根地址、<code>SEREIN_GATEWAY_KEY</code> 为 Gateway Key。下面的 <code>existing_model_call</code> 要换成你自己的模型调用。</p>
       <div className="usage-guide__markdown"><ReactMarkdown remarkPlugins={[remarkGfm]}>{hookSnippet}</ReactMarkdown></div>
       <p>模型完整成功后才用 <code>POST /v1/host/deliveries</code> 登记实际交付的 ID；失败或中断不登记。工具续轮沿用本轮上下文，不再次查找或记账；同一会话保持同一个窗口 ID，示例会读取最近五次成功交付的 ID 避免连轮重复。Hook 不会自动归档聊天原话。完整请求格式见 <a className="settings-link" href="https://github.com/Yinglianchun/Serein/blob/main/docs/hook-integration.md" target="_blank" rel="noreferrer">Hook 接入说明</a>。</p>
@@ -201,7 +201,7 @@ export function UsageGuide({ onOpenSettingsTab, initialPage }) {
       <p>旧“自我锚点”区的正文直接丢弃，不恢复独立的“自我”分类，也不挂成梦境身份锚点。现在的自我由持续更新的窗影表达；心绪状态和备忘仍照旧迁入。做梦只读近期新建的 Event／Scene，最多五条；两者都没有才读新日记，不取召回或修改记录。做梦概率在<SettingsLink tab="configuration" onOpen={onOpenSettingsTab}>配置页</SettingsLink>设置，凌晨四点后检查，与三点的 Event 结算错开。</p>
       <p>旧库中的 Persona 心绪状态、关系状态、变化历史和照顾备忘会一同迁入；备忘保留完成／归档状态、期限、提醒次数与轮次。扫描会列出找到的状态库，缺失会明确提示。旧默认会话映射为 <code>main</code>；其他会话标识保留。迁入后按需开启心绪和备忘，已有新状态不会被覆盖。</p>
       <p>重新提取的 cues 不包含你们的名字。打标、实体、cues、向量准备会调用模型；旧边由程序转换，不调用模型；旧向量只在输入和模型配置能够核对一致时复用。</p>
-      <p>中断后可从同一来源继续，已完成的条目不会重复导入。备份、ID 映射和处理报告保存在 <code>deploy/runtime/migrations</code>。确认迁移结果前保留原库。</p>
+      <p>网页迁移遇到单条失败会先处理其他条目，稍后自动重试。服务重启后自动接续，保留已经迁入的正文和你改过的内容。主动暂停后可从同一来源继续。备份、ID 映射和处理报告保存在 <code>deploy/runtime/migrations</code>。确认迁移结果前保留原库。</p>
     </section>
     <section className="settings-group usage-guide__page" {...page(7)}>
       <div className="settings-group__heading"><h3>Passage：找回长记忆里的具体细节</h3><p>长文分段是可选的辅助检索，当前用于 Event / Scene；独立日记和叙事卷暂不使用这条通道。</p></div>
@@ -212,29 +212,28 @@ export function UsageGuide({ onOpenSettingsTab, initialPage }) {
       <h4>500 字是什么意思</h4>
       <p>默认正文<strong>超过 500 字</strong>才开始分段，正好 500 字不会切；汉字、字母和标点按字符计。这里设置的是“多长的正文需要切”，不是每段 500 字。可填写 1–100000 的整数，保存后对新增或正文修改的记忆生效，已有分段不会因此全库重切。</p>
       <h4>什么时候处理，会增加什么开销</h4>
-      <p>开启后，保存或首次导入记忆时预先切段并存好；后台为新增、修改的片段补向量。切段本身不调用模型，生成分段向量会使用已配置的 Embedding，增加模型调用量、处理时间和索引占用。</p>
-      <p>聊天请求只读已准备的索引，不现场全量切段或补向量；缺失时仍走可用的整篇检索。首次给旧记忆启用时，可明确点击“建立 / 补齐检索索引”补齐缺失分段，已有分段继续复用。新实例默认关闭；升级保留原有设置。</p>
-      <h4>“建立 / 补齐检索索引”：什么时候按，再按会重建吗</h4>
-      <p>首次配置、更换 Embedding，或页面提示检索规则需要重新准备时使用。先保存配置；按钮读取已保存的模型与 Passage 设置。日常新增、修改记忆由后台处理，不需要每次手动准备。</p>
-      <p>同一模型下再按，会复用当前有效的正文向量、已有分段及分段向量，只补缺失项，不重写记忆、不全库重切。但仍会重新探测维度、计算路由例句向量、扫描记忆并更新实体索引，有模型调用和服务器开销，不是无成本的刷新。</p>
-      <p>更换 Embedding 会使用新模型的独立索引，重新生成正文及分段向量。已保存的共享布局可以复用；历史分段尚未迁入共享布局时不保证复用。修改起切字数不改变旧布局，包括原来无需分段的空布局；重复准备也不会让这些旧短文自动重切。</p>
-      <p>首次给旧记忆开启 Passage，或确认有缺失向量时，可显式准备补齐；当前后台尚不能独立捡起空队列之外的历史缺口。准备期间会暂时撤下检索就绪标记，失败需重试完成。平时检索正常，不必反复点击。</p>
-      <p><strong>迁移后显示索引已暂停，Embedding 尚未准备好怎么办？</strong> 在<SettingsLink tab="configuration" onOpen={onOpenSettingsTab}>配置页</SettingsLink>先点“修正后恢复索引”，再点“建立 / 补齐检索索引”。后台会保留队列，等模型准备好再继续处理，无需重新导入记忆。如果再次暂停，点“刷新索引状态”查看这次失败的原因。</p>
+      <p>开启并保存后，已有的 Event 和 Scene 会自动排队补齐缺少的分段。之后新增或修改正文时也会自动处理。切段本身不调用模型，生成分段向量会使用已配置的 Embedding，增加调用量、处理时间和索引占用。</p>
+      <p>聊天只读取已经准备好的索引。分段尚未补齐时，仍可用兼容的整篇索引检索。新实例默认关闭长文分段，升级后保留原有设置。</p>
+      <h4>什么时候用“建立 / 补齐检索索引”</h4>
+      <p>需要立即补齐时，可以在<SettingsLink tab="configuration" onOpen={onOpenSettingsTab}>配置页</SettingsLink>点击这个按钮。首次配置、更换 Embedding、开启长文分段以及日常编辑，后台都会自动处理。</p>
+      <p>同一模型下会复用有效的正文向量、分段和分段向量。手动补齐仍会探测维度、计算路由例句向量、扫描记忆并更新实体索引，可能产生模型费用。</p>
+      <p>更换 Embedding 会为新模型建立独立索引。已有的正文分段位置可以复用。调整起切字数后，已经处理过的旧正文保留原有分段方式，包括当时未达到起切字数的短文。</p>
+      <p>补齐时，现有的兼容索引继续提供检索。上游暂时不可用时，后台会保留成功批次并自动重试。配置页可以查看原因和下次重试时间。更正了模型地址或密钥后保存即可，无需重新导入记忆。</p>
     </section>
     <section className="settings-group usage-guide__page" {...page(8)}>
-      <div className="settings-group__heading"><h3>自动 Event 会调用哪些模型</h3><p>开关允许后台处理后续新聊天，不等于打开时立刻调用，也不是每轮固定三次。</p></div>
-      <p>聊天完整成功后，用户和助手原话先进入档案；这一步不调用整理模型。文件导入和旧库迁移的历史原话默认只归档；聊天文件导入完成后可选择“摘要”，无需开启自动摘要；或选择“跳过”，只跳过这份导入。不会因打开自动摘要自动补跑。</p>
+      <div className="settings-group__heading"><h3>自动 Event 会调用哪些模型</h3><p>开启后，后台会在归线和结算时间处理符合条件的新聊天。</p></div>
+      <p>聊天完整成功后，用户和助手原话先进入档案；这一步不调用整理模型。文件导入和旧库迁移的历史原话默认只归档；聊天文件导入完成后可选择“仅整理此文件”，无需开启自动摘要；或选择“跳过”，只跳过这份导入。不会因打开自动摘要自动补跑。</p>
       <ol>
         <li><strong>归线（Track Router）</strong>：白天同一会话累计至少五个已完成回复包，并有二十分钟停顿后，按批调用归线模型；只记录话题归属，不写 Event。若白天未归线，凌晨结算时仍可能先调用它。</li>
-        <li><strong>切分（Curator）</strong>：上海时间凌晨三点后，判断 Track 材料中哪些经历构成 Event、哪些跳过或暂缓。图片先通过独立任务逐张转录；未选图片模型时用切分模型转录，仍需视觉能力。</li>
+        <li><strong>切分（Curator）</strong>在上海时间凌晨三点后判断各条话题线中的哪些经历适合写成 Event，哪些跳过或暂缓。图片会逐张转录，优先使用专用图片模型。没有选择专用模型或转录失败时，可由支持视觉的归线模型接手。</li>
         <li><strong>Event Writer</strong>：每条拟写的 Event 分别调用写作模型，结合原话、必要前情和已有 Event 生成正文；跳过或暂缓的材料不写。<strong>建议给 Event Writer 选理解上下文和写作能力较强的模型</strong>，它要处理人物归属、因果、修订与细节取舍，不只是压缩摘要。</li>
       </ol>
-      <p>调用次数随批次、审阅范围、Event 和图片变化。Curator 与 Writer 各可补读一次。HTTP 408、429、500、502、503、504 会保留当前任务，按累计失败次数每次增加五分钟等待，单次本地等待最多六十分钟，并遵守更长的 Retry-After。到期自动续跑，复用成功步骤，这类错误没有三次暂停上限。其他文字模型或校验失败仍累计三次后暂停，HTTP 400 首次暂停。成功结果保留。其他聊天继续，同一聊天的后续材料等待恢复。检查原因后，在原话整理页点“重试此批次”，从失败步骤继续，不从头重跑。Agent 等待、日间只归线和调用前参数错误不适用这项预算。</p>
-      <p>图片下载或转录失败时，自动摘要继续整理文字，保留其他图片的有效转录。缺少可用转录的图片只记录张数。需要补转录时，可在“原话整理”展开“图片转录记录”，点“重试”重新开放调用机会。</p>
-      <p>归线材料“待修复”与模型失败暂停不同：先重新校验，无法恢复时明确确认作废本批计划并重新归线；不会自动跳过。</p>
+      <p>调用次数取决于材料多少、图片数量和最终写成的 Event 数量。Curator 与 Writer 各可补读一次。超时、限流或模型返回格式有误时，后台会保留成功步骤，稍后自动重试。出错的原话单独保留，同一聊天中后续独立的内容仍可继续整理。</p>
+      <p>图片暂时读不到时，先整理文字和其他图片的有效转录。缺少转录的图片只记录张数。转录失败的图片由后台单独补录，已写好的 Event 保持原样。</p>
+      <p>服务重启后，后台会接着处理。旧计划无法沿用时，程序会按当前原话重新安排未完成的部分。你修改过的 Event 会保留修正版，后续内容可以追加，或单独写成同一话题下的新 Event。</p>
       <p>在<SettingsLink tab="summary" onOpen={onOpenSettingsTab}>自动摘要管理</SettingsLink>可调整默认三天的 Track 回看、Writer 首轮并发数及四个默认关闭的开关：跨线联合审阅、逐条材料取舍、普通交流轮次门槛、受保护 Event 后续追加。联合审阅核对同一聊天中由明确跨线消息连接的最多三条话题线；轮次门槛要求至少两轮完整交流；受保护追加原样保留旧正文，只添加新段。保存后用于新批次，不改已有记忆或已冻结任务。</p>
       <p>在<SettingsLink tab="summary" onOpen={onOpenSettingsTab}>自动摘要管理</SettingsLink>选择 API 时，由 Serein 向各阶段所选上游发请求；选 Agent 时，由已认证的外部执行器领取任务，实际模型调用和费用取决于它的实现。生成 Event 后，若启用了打标或检索索引，后台还可能分别调用打标模型或 Embedding；它们不属于上述三阶段。关闭自动摘要会停止定时整理调用，但原话仍保存，手动“继续”和其他独立功能仍可能调用各自模型。</p>
-      <p>模型结果可能有遗漏或误解；重要 Event 请对照绑定原话核对。三阶段选择、执行方式及模型超时在<SettingsLink tab="configuration" onOpen={onOpenSettingsTab}>配置页</SettingsLink>，上游地址与密钥在<SettingsLink tab="models" onOpen={onOpenSettingsTab}>模型页</SettingsLink>。</p>
+      <p>模型结果可能有遗漏或误解；重要 Event 请对照绑定原话核对。三阶段选择、执行方式及模型超时在<SettingsLink tab="summary" onOpen={onOpenSettingsTab}>自动摘要管理</SettingsLink>，上游地址与密钥在<SettingsLink tab="models" onOpen={onOpenSettingsTab}>模型页</SettingsLink>。</p>
     </section>
     </div>
   </div>;

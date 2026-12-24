@@ -198,7 +198,7 @@ class Application:
             self.contributions.tools.update(tools_for(settings))
         if self.services.source is not None:
             self.contributions.tools.update(source_messages=self.services.source.list, source_read=self.services.source.read)
-        if settings.writable and settings.index:
+        if settings.writable:
             from .lifecycle import index_job
             self.contributions.jobs['index'] = lambda: index_job(settings)
         from .extensions.builtin import FACTORIES

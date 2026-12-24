@@ -68,9 +68,9 @@ test('incomplete per-kind counts are unknown rather than zero', () => {
   assert.match(memoryPreparationSummary(data), /Event 整篇向量覆盖情况未知/);
 });
 
-test('route readiness help explicitly distinguishes config from vector coverage', () => {
-  assert.match(memoryAvailabilitySummary({memory_ready: true}), /不代表每条记忆已有向量/);
-  assert.match(memoryAvailabilitySummary({memory_ready: false}), /尚未通过检查/);
+test('readiness help explains background preparation and updates', () => {
+  assert.match(memoryAvailabilitySummary({memory_ready: true}), /后台自动更新/);
+  assert.match(memoryAvailabilitySummary({memory_ready: false}), /后台会自动准备/);
 });
 
 test('request uses saved settings without enabling Passage or changing limits', async () => {
@@ -97,9 +97,9 @@ for (const failure of ['http', 'network', 'json']) {
     }, loadSettings: async () => {refreshes++; return {memory_ready: false};}});
     assert.equal(refreshes, 1);
     assert.equal(result.config.memory_ready, false);
-    assert.match(result.message, /准备失败或结果未能确认/);
-    assert.match(result.message, /不能确认本次计划、成功和失败条数/);
-    assert.match(result.message, /已完成的向量批次可能已保留/);
+    assert.match(result.message, /索引准备请求未能完成/);
+    assert.match(result.message, /后台会自动接续/);
+    assert.match(result.message, /已完成的向量批次保留/);
     assert.doesNotMatch(result.message, /private upstream detail|已准备好/);
   });
 }
@@ -114,11 +114,11 @@ test('refresh failure preserves successful coverage receipt', async () => {
   assert.match(result.message, /最新配置读取失败/);
 });
 
-test('component wires summaries and clears stale readiness during preparation', async () => {
+test('component keeps existing readiness until the server reports a change', async () => {
   const source = await readFile(new URL('../src/components/ModelSettings.jsx', import.meta.url), 'utf8');
   assert.match(source, /memoryAvailabilitySummary\(config\)/);
   assert.match(source, /prepareMemoryIndex\(\{loadSettings:instanceSettings,reuseExistingVectors\}\)/);
-  assert.match(source, /setConfig\(current=>\(\{\.\.\.current,memory_ready:false\}\)\)/);
+  assert.doesNotMatch(source, /setConfig\(current=>\(\{\.\.\.current,memory_ready:false\}\)\)/);
   assert.match(source, /if\(result.config\)setConfig\(result.config\)/);
   assert.doesNotMatch(source, /记忆检索已准备好|检索已就绪。/);
 });

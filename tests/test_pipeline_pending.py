@@ -193,7 +193,7 @@ def test_independent_failure_settles_sibling_and_explicit_resume(settings, faile
     assert calls == after
 
 
-def test_isolated_failure_still_holds_later_material_in_the_same_chat(settings):
+def test_isolated_failure_allows_later_material_in_the_same_chat(settings):
     isolation_inputs(settings)
     calls=[]
     async def run(role,request):
@@ -205,11 +205,12 @@ def test_isolated_failure_still_holds_later_material_in_the_same_chat(settings):
     for _ in range(3):asyncio.run(p.advance(settings.database,include_recent=True,runner=run))
     ingest(settings,3)
     before=list(calls)
-    assert asyncio.run(p.advance(settings.database,include_recent=True,runner=run))['status']=='blocked'
+    result=asyncio.run(p.advance(settings.database,include_recent=True,runner=synthetic_runner))
+    assert result['status']=='processed' and result['processed_originals']==2
     assert before==calls
     with Store(settings.database,read_only=True) as store:
-        assert store.conn.execute('SELECT count(*) FROM pipeline_batches').fetchone()[0]==3
-        assert not store.conn.execute('SELECT 1 FROM raw_processing WHERE raw_id IN (5,6)').fetchone()
+        assert store.conn.execute('SELECT count(*) FROM pipeline_batches').fetchone()[0]==4
+        assert {row[0] for row in store.conn.execute('SELECT raw_id FROM raw_processing')}=={3,4,5,6}
 
 
 def test_isolated_event_and_source_receipt_rollback_together(settings,monkeypatch):
@@ -280,6 +281,7 @@ def test_unchanged_deferred_cut_does_not_create_another_batch(settings):
         return output
     result=asyncio.run(p.advance(settings.database,include_recent=True,runner=one_round))
     assert result['pending']==2 and result['events']==0
+    assert result['waiting_for_rounds'] and not result.get('waiting_for_reply')
     with Store(settings.database) as store:
         item=pending.entries(store.conn)[0]
         assert '当前 1 轮完整交流，需要 2 轮' in item['reason']
@@ -290,6 +292,75 @@ def test_unchanged_deferred_cut_does_not_create_another_batch(settings):
         assert pending.entries(store.conn)[0]['resume_requires_replan']
         assert store.conn.execute('SELECT count(*) FROM pipeline_batches').fetchone()[0]==before
     assert pending.resume(settings.database,item['id'],replan=True)['status']=='resumed'
+
+
+def test_catalog_rotation_survives_repeated_reads_and_other_topics(settings):
+    items=[{'pending_material_id':i} for i in range(1,20)]
+    def page(topic,first):
+        return pending._catalog_page(settings.database,'curator',{topic},first,items)
+    first=page('books',100)
+    assert first==items[:8] and page('books',100)==first
+    assert page('sports',105)==first
+    second=page('books',110)
+    assert second==items[8:16] and page('books',110)==second
+    assert page('books',120)==items[16:]+items[:5]
+
+
+def test_short_rounds_rotate_into_new_dialogue_without_idle_model_retries(settings):
+    from datetime import datetime, timedelta
+    from serein.compat.raw_archive import raw_archive
+    save_settings(settings.database,{'models':[{'id':'stub','model':'synthetic','base_url':'https://synthetic.invalid/v1'}],
+        'assignments':{role:'stub' for role in p.ROLES},'pipeline':{'round_gate_enabled':True}})
+    def add(number):
+        raw_archive(settings).ingest([{'source_event_id':f'{number}-{role}','session_id':'books',
+            'role':role,'text':f'Book club plan {number} {role}',
+            'created_at':f'2025-01-01T00:{number*2+offset:02}:00Z'}
+            for offset,role in enumerate(('user','assistant'))],source='test')
+    pages=[];seen_by_router=[];writers=[]
+    async def run(role,request):
+        if role=='track_router' and request['messages'][0]['id']>=19:
+            directory=json.loads(request['prompt'].split('不能视为已保存 Event：\n',1)[1])
+            seen_by_router.append([item['pending_material_id'] for item in directory])
+        if role=='event_curator':
+            component=request['component']
+            if not request.get('context_read'):
+                page=[item['pending_material_id'] for item in component['pending_materials']]
+                assert len(page)<=8 and len(page)==len(set(page))
+                pages.append(page)
+                if 9 in page:
+                    return {'context_request':{'pending_material_id':9,'reason':'continue_pending'}}
+        output=output_for(role,request)
+        if role=='event_curator':
+            output['decision_review']['events'][0]['admission']={'closed_by':None}
+            if request.get('context_read'):
+                output['adopt_pending_material_ids']=[9]
+                output['events'][0]['owned_unit_roots']=[u['unit_root_message_id'] for u in component['memberships']]
+        if role=='event_writer':
+            writers.append({message['id'] for message in request['messages']})
+        return output
+    for number in range(1,10):
+        add(number)
+        result=asyncio.run(p.advance(settings.database,include_recent=True,runner=run))
+        assert result['events']==0 and result['pending']==2
+    future=datetime.now(p.TZ)+timedelta(days=90)
+    assert not pending.resume_due(settings.database,future)
+    assert not p.scope_holds(settings.database)
+    pending.record_delays(settings.database,future)
+    with Store(settings.database,read_only=True) as store:
+        assert not pending.recovery_report(store.conn)['issues']
+    for number in (10,11):
+        add(number)
+        result=asyncio.run(p.advance(settings.database,include_recent=True,runner=run))
+        if result['events']:break
+    assert any(9 in page for page in seen_by_router)
+    assert any(9 in page for page in pages)
+    assert result['events']==1 and result['processed_originals']==4
+    assert writers==[{17,18,number*2-1,number*2}]
+    with Store(settings.database,read_only=True) as store:
+        assert {row[0] for row in store.conn.execute('SELECT raw_id FROM raw_processing')}==writers[0]
+        assert store.conn.execute("SELECT status FROM pipeline_pending_materials WHERE id=9").fetchone()[0]=='resolved'
+    save_settings(settings.database,{'pipeline':{'round_gate_enabled':False}})
+    assert pending.resume_due(settings.database,future)
 
 
 @pytest.mark.parametrize(('content','finish','diagnosis'),[
@@ -381,7 +452,12 @@ def same_target_pending(settings):
     ingest(settings,2)
     assert asyncio.run(p.advance(settings.database,include_recent=True,runner=insufficient))['pending']==2
     ingest(settings,3)
-    blocked=asyncio.run(p.advance(settings.database,include_recent=True,runner=synthetic_runner))
+    # Reproduce a legacy saved plan, created before the Curator could see
+    # competing reservations. The final settlement still checks live claims.
+    catalog=pending.catalog
+    with pytest.MonkeyPatch.context() as legacy:
+        legacy.setattr(pending,'catalog',lambda database,component,**kw:catalog(database,component))
+        blocked=asyncio.run(p.advance(settings.database,include_recent=True,runner=synthetic_runner))
     with Store(settings.database,read_only=True) as store:
         later,earlier=pending.entries(store.conn)
     assert blocked['status']=='retained' and str(earlier['id']) in blocked['reason']
@@ -411,7 +487,7 @@ def test_same_event_pending_resume_then_replan_on_current_leaf(settings,monkeypa
     assert resume(later)['events']==0
     if upgrade:
         with Store(settings.database) as store:
-            store.conn.execute("""UPDATE pipeline_batches SET input_json=json_set(input_json,'$.runtime_revision','old')
+            store.conn.execute("""UPDATE pipeline_batches SET input_json=json_set(input_json,'$.contract','old')
                 WHERE id IN (SELECT batch_id FROM pipeline_pending_materials)""")
         assert client.post('/v1/pipeline/resume-pending',json={'pending_id':earlier['id']}).is_client_error
     assert resume(earlier,replan=upgrade)['events']==1
@@ -438,19 +514,20 @@ def test_same_event_pending_resume_then_replan_on_current_leaf(settings,monkeypa
         assert all(item['status']=='resolved' for item in pending.entries(store.conn))
 
 
-def test_new_work_cannot_overtake_pending_on_replaced_event(settings):
+def test_new_work_on_replaced_event_is_independent_of_pending(settings):
     earlier,later=same_target_pending(settings)
     pending.resume(settings.database,earlier['id'])
     assert asyncio.run(p.advance(settings.database,include_recent=True,runner=synthetic_runner))['events']==1
     ingest(settings,4)
-    blocked=asyncio.run(p.advance(settings.database,include_recent=True,runner=synthetic_runner))
-    assert blocked['status']=='retained' and str(later['id']) in blocked['reason']
+    completed=asyncio.run(p.advance(settings.database,include_recent=True,runner=synthetic_runner))
+    assert completed['status']=='processed' and completed['events']==1
     with Store(settings.database,read_only=True) as store:
-        assert not store.conn.execute('SELECT 1 FROM raw_processing WHERE raw_id>=5').fetchone()
+        assert {row[0] for row in store.conn.execute('SELECT raw_id FROM raw_processing WHERE raw_id>=5')}=={7,8}
+        assert store.conn.execute("SELECT count(*) FROM fact_events WHERE status='active'").fetchone()[0]==2
     pending.resume(settings.database,later['id'],replan=True)
     assert asyncio.run(p.advance(settings.database,include_recent=True,runner=synthetic_runner))['events']==1
     with Store(settings.database,read_only=True) as store:
-        assert [r[0] for r in store.conn.execute('SELECT raw_id FROM raw_processing ORDER BY raw_id')]==[1,2,3,4,5,6]
+        assert [r[0] for r in store.conn.execute('SELECT raw_id FROM raw_processing ORDER BY raw_id')]==[1,2,3,4,5,6,7,8]
 
 
 @pytest.mark.parametrize('other',['running','replanning','overlapping'])
@@ -504,12 +581,13 @@ def test_distinct_targets_on_one_track_do_not_give_priority_on_switch(settings,s
         with Store(settings.database,read_only=True) as store:
             later,earlier=pending.entries(store.conn)
         pending.resume(settings.database,earlier['id'],replan=True)
-        blocked=advance(3)
-        assert blocked['status']=='retained' and str(later['id']) in blocked['reason']
+        saved=advance(3)
+        assert saved['status']=='processed' and saved['events']==1
+        assert pending.detail(settings.database,later['id'])['status']=='open'
     else:
         assert result['events']==1
     with Store(settings.database,read_only=True) as store:
-        assert not store.conn.execute('SELECT 1 FROM raw_processing WHERE raw_id IN (5,6)').fetchone()
+        assert store.conn.execute('SELECT count(*) FROM raw_processing WHERE raw_id IN (5,6)').fetchone()[0]==(2 if switch_target else 0)
 
 
 def test_settled_update_in_mixed_batch_does_not_reserve_its_successor(settings):
@@ -789,7 +867,7 @@ def stale_adoption(settings):
         assert closed['status']=='resolved' and len(closed['resolved_event_ids'])==1
         # Simulate an old open row. Keep the actual later settlement and all receipts.
         store.conn.execute("UPDATE pipeline_pending_materials SET status='open',resolved_event_ids_json='[]'")
-        store.conn.execute("UPDATE pipeline_batches SET input_json=json_set(input_json,'$.runtime_revision','old') WHERE id=?",
+        store.conn.execute("UPDATE pipeline_batches SET input_json=json_set(input_json,'$.contract','old') WHERE id=?",
                            (item['batch_id'],))
     return closed
 

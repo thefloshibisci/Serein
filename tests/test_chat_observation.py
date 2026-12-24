@@ -102,12 +102,37 @@ def test_upstream_failure_does_not_claim_injection_or_advance_cooldown(deploymen
     assert recent_deliveries(settings.database,'main')==[]
 
 
-def test_not_ready_is_recorded_without_claiming_delivery(deployment):
-    _,client=deployment;configure(client)
-    r=client.post('/v1/chat/completions',json={'messages':[{'role':'user','content':'Not ready'}],'serein':{'memory':True}})
-    assert r.status_code==409
-    assert history(client)[0]['payload']['request_status']=='failed'
-    assert client.get('/v1/host/deliveries').json()['items']==[]
+@pytest.mark.parametrize('failure', ['not_ready','timeout'])
+def test_unavailable_recall_keeps_chat_and_originals_then_recovers(deployment,monkeypatch,failure):
+    settings,client=deployment
+    configure(client)
+    ok = [False]
+    monkeypatch.setattr('serein.configured_models.memory_ready',lambda _: ok[0] or failure=='timeout')
+    def recall(*args,**kwargs):
+        if not ok[0]:
+            raise httpx.ReadTimeout('secret synthetic body')
+        return {'selected_refs':['scene:restored'],'context':'Restored context'}
+    monkeypatch.setattr('serein.application.Services.recall',recall)
+    sent=[]
+    async def complete(model,payload,**kwargs):
+        sent.append(payload['messages'])
+        return answer()
+    monkeypatch.setattr('serein.api.chat.complete',complete)
+    for available in (False, True):
+        ok[0]=available
+        r=client.post('/v1/chat/completions',json={'messages':[{'role':'user','content':'Next question' if available else 'First question'}],'serein':{'memory':True}})
+        assert r.status_code==200
+        if not available:
+            assert r.headers['X-Serein-Memory']=='unavailable'
+            assert r.headers['X-Serein-Receipt-Id']==''
+            assert history(client)[0]['payload']['recall_state']=='unavailable'
+            assert client.get('/v1/host/deliveries').json()['items']==[]
+            assert 'secret synthetic body' not in json.dumps(history(client))
+        else:
+            assert history(client)[0]['payload']['injected_bucket_ids']==['scene:restored']
+    assert 'Restored context' not in str(sent[0]) and 'Restored context' in str(sent[1])
+    with Store(settings.database,read_only=True) as store:
+        assert store.conn.execute('SELECT count(*) FROM raw_events').fetchone()[0]==4
 
 
 @pytest.mark.parametrize('ending,expected',[('', False),('data: [DONE]\n\n',True),('data: {"error":{"message":"private upstream detail"}}\n\n',False)])

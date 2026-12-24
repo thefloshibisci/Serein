@@ -13,11 +13,11 @@ _resources = Path(__file__).parent / 'resources'
 
 
 class EmbeddingPreparationRequired(ValueError):
-    """The selected model needs explicit preparation before indexing."""
+    """The selected model needs preparation before indexing."""
 
 
 def recall_resource_version():
-    """Changing published examples or gates requires explicit re-preparation."""
+    """Changing published examples or gates triggers re-preparation."""
     return _recall_resource_versions()[0]
 
 
@@ -52,9 +52,14 @@ def effective_settings(settings, *, preparing=False, saved=None):
     if embedding:
         root=model_index(settings,embedding)
         if not preparing:
-            ready=json.loads((root/'ready.json').read_text('utf-8')) if (root/'ready.json').is_file() else {}
-            if ready.get('recall_resources') not in _recall_resource_versions() or not (root/'scope.sqlite').is_file() or not (root/'policy.json').is_file():
-                raise EmbeddingPreparationRequired('Prepare the selected embedding model in Settings before recall or indexing')
+            try:
+                ready=json.loads((root/'ready.json').read_text('utf-8'))
+            except (FileNotFoundError, ValueError):
+                ready={}
+            files=('index.sqlite','routes.json','scope.sqlite','policy.json')
+            if (not isinstance(ready,dict) or ready.get('recall_resources') not in _recall_resource_versions()
+                    or not all((root/name).is_file() for name in files)):
+                raise EmbeddingPreparationRequired('The selected embedding model is being prepared')
         changes.update(index=root/'index.sqlite',
             embedding={'endpoint':embedding['base_url']+'/embeddings','api_key':embedding.get('api_key',''),
                        **({'tokenizer':embedding['tokenizer']} if embedding.get('tokenizer') else {})},
@@ -113,7 +118,7 @@ def _reuse_candidates(settings, saved, model):
 
 
 @guarded_index
-def prepare_selected(settings, *, before_fill=None, reuse_existing_vectors=False):
+def prepare_selected(settings, *, before_fill=None, reuse_existing_vectors=False, queue_documents=False):
     import httpx
     from .recall.index import build_index
     from .recall.vectors import fill_vectors
@@ -124,12 +129,12 @@ def prepare_selected(settings, *, before_fill=None, reuse_existing_vectors=False
     saved=read_settings(settings.database)
     model=task_model_from_settings(saved,'embedding')
     if not model:raise EmbeddingSetupError('embedding_not_selected')
-    if model.get('protocol')!='openai':raise EmbeddingSetupError('embedding_protocol_mismatch')
+    if model.get('protocol', 'openai')!='openai':raise EmbeddingSetupError('embedding_protocol_mismatch')
     with _prepare_lock:
         effective=effective_settings(settings,preparing=True,saved=saved)
         root=effective.index.parent;root.mkdir(parents=True,exist_ok=True)
-        (root/'ready.json').unlink(missing_ok=True)
-        # Discovery is explicit: clicking Prepare authorizes this provider request.
+        # A refill leaves the existing compatible retrieval configuration usable.
+        # Manual and background preparation share the same model and OS lock.
         with httpx.Client(timeout=30,follow_redirects=False) as client:
             response=client.post(model['base_url']+'/embeddings',json={'model':model['model'],'input':'dimension probe','encoding_format':'float'},
                 headers={'Authorization':'Bearer '+model['api_key']} if model.get('api_key') else {})
@@ -153,8 +158,17 @@ def prepare_selected(settings, *, before_fill=None, reuse_existing_vectors=False
             source = compatible_index(effective, _reuse_candidates(settings, saved, model),
                                       {key:value for key,value in profile.items() if key != 'dimension'}, dimension)
         reused_whole = copy_vectors(effective, source)
-        whole=fill_vectors(effective)
-        passages=fill_passages(effective, reuse_index=source) if source else fill_passages(effective)
+        if queue_documents:
+            # Publish the routing configuration independently of any one body.
+            # Queue first so a restart cannot leave unindexed documents behind.
+            from .core.store import Store
+            from .deployment import enqueue_index_history
+            with Store(settings.database) as store, store.transaction(immediate=True):
+                enqueue_index_history(store.conn)
+            whole=passages={'status':'queued'}
+        else:
+            whole=fill_vectors(effective)
+            passages=fill_passages(effective, reuse_index=source) if source else fill_passages(effective)
         policy=json.loads((_resources/'recall-policy.json').read_text('utf-8'))
         policy['entity_database']='scope.sqlite'
         (root/'policy.json').write_text(json.dumps(policy,ensure_ascii=False),'utf-8')

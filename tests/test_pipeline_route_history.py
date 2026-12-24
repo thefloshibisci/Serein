@@ -606,16 +606,12 @@ def test_upgrade_rebuild_freezes_current_revision_and_preserves_old_producer(set
                 old['input_policy']['curator_summary_first'] = old_summary_first
             store.conn.execute('UPDATE pipeline_batches SET input_json=? WHERE id=?', (encode(old), key))
         producer = store.conn.execute("SELECT input_json FROM pipeline_batches WHERE id='route:synthetic'").fetchone()[0]
-    held = asyncio.run(p.advance(settings.database, include_recent=True, runner=synthetic_runner))
-    assert held['status'] == 'needs_repair' and held['repair_kind'] == 'runtime_contract'
-    rebuilt = asyncio.run(recovery.rebuild(settings.database, batch['id'], 'REBUILD_PIPELINE_BATCH'))
+    result = asyncio.run(p.advance(settings.database, include_recent=True, runner=synthetic_runner))
+    assert result['status'] == 'processed' and result['processed_originals'] == 2
     with Store(settings.database, read_only=True) as store:
-        fresh = json.loads(store.conn.execute('SELECT input_json FROM pipeline_batches WHERE id=?',
-                                             (rebuilt['batch_id'],)).fetchone()[0])
-        assert fresh['contract'] == p.CONTRACT
-        assert fresh['runtime_revision'] == p.runtime_revision() != old_revision
-        assert fresh['input_policy']['curator_summary_first'] is True
         assert store.conn.execute("SELECT input_json FROM pipeline_batches WHERE id='route:synthetic'").fetchone()[0] == producer
+        assert store.conn.execute('SELECT count(*) FROM raw_processing').fetchone()[0] == 2
+
 
 
 @pytest.mark.parametrize('status', ['routed', 'done', 'superseded_input_budget'])
@@ -728,10 +724,10 @@ def test_confirmed_history_reset_survives_retained_downstream_failure(settings, 
     for _ in range(2):
         with pytest.raises(OSError, match='Synthetic downstream'):
             asyncio.run(p.advance(settings.database, include_recent=True, runner=broken_curator))
-    assert asyncio.run(p.advance(settings.database, include_recent=True, runner=broken_curator))['status'] == 'retained'
+    assert asyncio.run(p.advance(settings.database, include_recent=True, runner=broken_curator))['status'] == 'retry_wait'
     with Store(settings.database, read_only=True) as store:
         row = store.conn.execute('SELECT * FROM pipeline_batches WHERE id=?', (rebuilt['batch_id'],)).fetchone()
-        assert row['status'] == 'waiting_materials'
+        assert row['status'] == 'retry_wait'
         assert json.loads(row['input_json'])['routing_result']['assignments']
         assert store.conn.execute('SELECT count(*) FROM pipeline_route_provenance WHERE batch_id=?',
                                   (rebuilt['batch_id'],)).fetchone()[0] == 2

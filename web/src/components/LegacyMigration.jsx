@@ -75,7 +75,7 @@ export function LegacyMigration(){
     <div className="settings-group__heading"><h3>旧记忆库迁移</h3><p>输入旧库位置或上传备份，先预览再转换。支持 JSONL 旧边及 SQLite 关系表。</p></div>
     <p>保留清理后的正文；reflection、affect_anchor 整段删除，其他三级标题删除但保留内容。feel / whisper 转为日记，日印象不导入。旧“自我锚点”正文直接丢弃，不恢复独立“自我”区；持续更新的窗影承接现在的自我。旧心绪状态与备忘照旧迁入，已有新状态不覆盖。</p>
     <p>旧公开版的梦境与暗房 JSONL 一并迁入，暗房按房间保留当前正文、历史修订及锁定状态，已归档或撤回的内容不会自动公开。无需 diary.db；如备份另含正式日记库或窗影库，也会保留导入。早期已迁过的实例可在安装菜单 10 单独补漏，不需要重新打标或生成向量。</p>
-    <p>旧边由程序转换，不调用模型。updates 转为 continues 并调整方向；无法确定的旧边保留原记录并报告。主域和实体打标、向量准备会调用“配置”页选定的模型；是否同时生成 cues 可选，打标失败不自动重试。</p>
+    <p>旧边由程序转换，不调用模型。updates 转为 continues 并调整方向，无法确定的旧边保留原记录并报告。打标和向量准备会调用“配置”页选定的模型，可以选择同时生成 cues。单条失败时先处理其余条目，后台会自动重试未完成的部分。</p>
     <p>旧原文库一并归档，可搜索并手动绑定到 Scene，不会自动重新整理或调用模型；不凭正文猜测旧绑定。记忆日期优先用旧 date，没有有效 date 时取 created 或 created_at。旧记忆 comments／年轮作为独立注脚迁入，保留内容、作者和时间。已迁入的实例可用菜单 10 补旧原文、缺失日期和记忆注脚，不重复导入正文。</p>
     <label className="settings-field"><span>旧库位置（运行 Serein 的机器上的绝对路径）</span>
       <input value={sourcePath} disabled={busy} placeholder="/srv/old-memory 或 /home/user/Ombre-Brain/buckets"
@@ -91,7 +91,7 @@ export function LegacyMigration(){
     </label>
     {['user_name','ai_name','aliases'].map(key=><label className="settings-field" key={key}><span>{{user_name:'旧记忆里的用户名字',ai_name:'旧记忆里的 AI 名字',aliases:'旧称／别名（逗号分隔，可留空）'}[key]}</span><input value={names[key]} maxLength={key==='aliases'?1000:64} onChange={event=>setNames({...names,[key]:event.target.value})}/></label>)}
     <label className="settings-toggle"><span><strong>新迁移：打标时生成召回线索 cues</strong><small>默认开启。关闭后仅打主域和实体标签；没有 cues 仍可按正文检索，向量准备照常进行。</small></span><input type="checkbox" role="switch" checked={generateCues} disabled={busy} onChange={event=>setGenerateCues(event.target.checked)}/></label>
-    <label className="settings-toggle"><span><strong>确认转换规则与模型费用</strong><small>使用停止写入后的完整备份；转换期间避免编辑本批导入的内容。导入前自动备份当前数据库。</small></span><input type="checkbox" role="switch" checked={confirmed} onChange={event=>setConfirmed(event.target.checked)}/></label>
+    <label className="settings-toggle"><span><strong>确认转换规则与模型费用</strong><small>使用停止写入后的完整备份。导入前自动备份当前数据库，续跑时保留你对已迁入正文的修改。</small></span><input type="checkbox" role="switch" checked={confirmed} onChange={event=>setConfirmed(event.target.checked)}/></label>
     {items.map(item=>{const task=item.task||{},active=['queued','running'].includes(task.status);return <section className="legacy-migration-task" key={item.id}>
       <p><strong>{item.source_path?'路径':'备份'} {item.id.slice(0,8)}</strong> · Scene {item.summary.scenes} · 日记 {item.summary.diaries} · 旧边 {item.summary.old_edges}{item.summary.self_anchors_discarded?` · 丢弃旧自我锚点 ${item.summary.self_anchors_discarded}`:''}</p>
       {item.summary.history?<><p>历史数据：梦境 {item.summary.history.dreams || 0} · 窗影 {item.summary.history.shadows || 0} · 正式日记 {item.summary.history.diaries || 0} · 暗房 {item.summary.history.darkroom || 0} · 日记评论 {item.summary.history.comments || 0} · 修订 {item.summary.history.revisions || 0}</p>{item.summary.history.warnings?.map((warning,index)=><p key={index}>{warning}</p>)}</>:<p>这是旧版本预览，请重新预览同一备份以检查梦境、日记和暗房。</p>}

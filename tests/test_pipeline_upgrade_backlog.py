@@ -14,7 +14,7 @@ from serein.deployment import save_settings
 from serein.extensions import pipeline as p, pipeline_recovery as recovery
 
 
-def legacy_backlog(settings, *, contract=None, failed=False):
+def legacy_backlog(settings, *, contract='public-event-message-tracks-v7', failed=False):
     save_settings(settings.database, {'pipeline': {'max_input_chars': 100000}})
     raw_archive(settings).ingest([
         {'source_event_id':str(i),'session_id':'upgrade-backlog','role':'user' if i%2==0 else 'assistant',
@@ -86,7 +86,7 @@ def test_pending_reroute_retires_unverifiable_cache(settings):
 
 
 def test_pre_retry_runtime_waiting_batch_resumes_after_scheduler_deadline(settings):
-    batch_id = legacy_backlog(settings)
+    batch_id = legacy_backlog(settings,contract=p.CONTRACT)
     with Store(settings.database) as store:
         data = json.loads(store.conn.execute(
             'SELECT input_json FROM pipeline_batches WHERE id=?', (batch_id,)).fetchone()[0])
@@ -97,8 +97,8 @@ def test_pre_retry_runtime_waiting_batch_resumes_after_scheduler_deadline(settin
     with Store(settings.database, read_only=True) as store:
         row = store.conn.execute('SELECT status FROM pipeline_batches WHERE id=?', (batch_id,)).fetchone()
         assert row['status'] == 'retry_wait'
-        assert store.conn.execute('SELECT count(*) FROM pipeline_pending_materials WHERE batch_id=?',
-                                  (batch_id,)).fetchone()[0] == 0
+        assert store.conn.execute('SELECT status FROM pipeline_pending_materials WHERE batch_id=?',
+                                  (batch_id,)).fetchone()[0] == 'open'
     result = asyncio.run(p.advance(settings.database, include_recent=True, runner=short_runner))
     assert result['status'] == 'processed', result
     assert len(rows(settings, 'raw_processing')) == 10
@@ -112,7 +112,7 @@ def test_existing_open_item_stays_open_and_can_resume_on_the_new_runtime(setting
     from serein.extensions import pipeline_pending as pending
     # Earlier builds include a revision in both the batch and its frozen jobs.
     with monkeypatch.context() as old:
-        old.setattr(p, 'runtime_revision', lambda: p.PRE_RETRY_RUNTIME)
+        old.setattr(p, 'runtime_revision', lambda: 'same-contract-minor-edit')
         item = retained(settings)
     p.initialize(settings.database)
     with Store(settings.database, read_only=True) as store:

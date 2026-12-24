@@ -355,13 +355,19 @@ def test_protected_append_requires_explicit_opt_in_and_new_stable_source(setting
                                         'reason': 'Unrelated synthetic turns',
                                         'parked_source_message_ids': []}]}}
     without_opt_in = latest.normalize_event_curator_output(proposal, component)
-    assert without_opt_in['events'] == []
-    assert 4 in without_opt_in['defer_source_message_ids']
+    followup, = without_opt_in['events']
+    assert followup['action'] == 'create' and followup['base_event_ids'] == []
+    assert followup['source_message_ids'] == [4] and not followup.get('append_only')
+    assert followup['protection_recovery']['base_event_id'] == 'earlier-notebook'
+    assert not without_opt_in['defer_source_message_ids']
     component['append_protected'] = True
     with_opt_in = latest.normalize_event_curator_output(proposal, component)
     assert len(with_opt_in['events']) == 1
     assert with_opt_in['events'][0]['append_only'] is True
     assert set(with_opt_in['events'][0]['source_message_ids']) == {4, 10}
+    component['base_event_candidates'][0]['source_message_ids'] = [4, 10]
+    no_new_source = latest.normalize_event_curator_output(proposal, component)
+    assert not no_new_source['events'] and no_new_source['defer_source_message_ids'] == [4]
 
 
 def test_foreign_corridor_skip_cannot_settle_bridge_when_primary_writer_is_insufficient(settings):

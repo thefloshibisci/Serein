@@ -6,6 +6,7 @@ import json
 import math
 import os
 import sqlite3
+import time
 from contextlib import closing
 from datetime import datetime, timezone
 from typing import Any, Iterable, Protocol
@@ -16,6 +17,7 @@ def AsyncOpenAI(**kwargs):
     return client(**kwargs)
 
 from ..utils import normalize_scene_cues
+from ....background_retry import retry_delay
 
 
 CUE_PASSAGE_SCHEMA_VERSION = 1
@@ -197,6 +199,11 @@ class CuePassageShadowIndex:
                 );
                 """
             )
+            columns = {row[1] for row in conn.execute('PRAGMA table_info(memory_cue_passage_attempts)')}
+            for name, declaration in (('failures', 'INTEGER NOT NULL DEFAULT 0'), ('retry_at', 'REAL NOT NULL DEFAULT 0')):
+                if name not in columns:
+                    conn.execute(f'ALTER TABLE memory_cue_passage_attempts ADD COLUMN {name} {declaration}')
+            conn.commit()
 
     def _source_hash(
         self,
@@ -327,6 +334,8 @@ class CuePassageShadowIndex:
         retry_failed: bool = False,
     ) -> dict[str, Any]:
         normalized = self._normalize_scenes(scenes, passages_by_owner)
+        if not dry_run:
+            self._init_db()
         existing: dict[str, sqlite3.Row] = {}
         attempts: dict[str, sqlite3.Row] = {}
         if os.path.exists(self.db_path):
@@ -349,7 +358,7 @@ class CuePassageShadowIndex:
             previous = attempts.get(str(scene["scene_id"]))
             paused = bool(previous) and not (refresh_all or retry_failed) and (
                 str(previous["source_hash"]) == source_hash
-            ) and not reusable
+            ) and not reusable and ('retry_at' in previous.keys() and previous['retry_at'] > time.time())
             plans.append((scene, source_hash, reusable, paused))
         if dry_run:
             return {
@@ -365,25 +374,28 @@ class CuePassageShadowIndex:
             raise RuntimeError("embedding_engine_disabled")
 
         self._init_db()
-        # Claim before a provider request. Competing workers and restarts must
-        # not turn an unknown billing outcome into another automatic call.
+        # Persist a lease before the provider request. Expired claims are retried.
         claimed = []
+        claims = {}
         with closing(self._connect()) as conn:
             conn.execute("BEGIN IMMEDIATE")
             for scene, source_hash, reusable, paused in plans:
                 if reusable or paused:
                     continue
-                old = conn.execute("SELECT source_hash FROM memory_cue_passage_attempts WHERE scene_id=?",
+                old = conn.execute("SELECT * FROM memory_cue_passage_attempts WHERE scene_id=?",
                                    (scene["scene_id"],)).fetchone()
-                if old and old[0] == source_hash and not (refresh_all or retry_failed):
+                if (old and old['source_hash'] == source_hash and old['retry_at'] > time.time()
+                        and not (refresh_all or retry_failed)):
                     continue
-                conn.execute("INSERT INTO memory_cue_passage_attempts(scene_id,source_hash,error,attempted_at) "
-                             "VALUES (?,?,?,?) ON CONFLICT(scene_id) DO UPDATE SET "
-                             "source_hash=excluded.source_hash,error=excluded.error,attempted_at=excluded.attempted_at",
-                             (scene["scene_id"], source_hash, "interrupted", _now()))
+                stamp = _now()
+                count = old['failures'] if old and old['source_hash'] == source_hash else 0
+                conn.execute("INSERT OR REPLACE INTO memory_cue_passage_attempts(scene_id,source_hash,error,attempted_at,failures,retry_at) "
+                             "VALUES (?,?,?,?,?,?)", (scene['scene_id'],source_hash,'interrupted',stamp,count,time.time()+600))
+                claims[scene['scene_id']] = (stamp,count)
                 claimed.append((scene, source_hash))
             conn.commit()
         semaphore = asyncio.Semaphore(self.concurrency)
+        retry_delays = {}
 
         async def build_scene(
             scene: dict[str, Any], source_hash: str
@@ -416,6 +428,7 @@ class CuePassageShadowIndex:
                     binding["embedding"] = vector
                 return str(scene["scene_id"]), source_hash, bindings, invalid, None
             except Exception as exc:
+                retry_delays[str(scene['scene_id'])] = retry_delay(claims[scene['scene_id']][1]+1,exc)
                 return (
                     str(scene["scene_id"]),
                     source_hash,
@@ -440,9 +453,9 @@ class CuePassageShadowIndex:
                 if reusable or paused or scene["scene_id"] not in by_scene:
                     continue
                 scene_id = str(scene["scene_id"])
-                claim = conn.execute("SELECT source_hash FROM memory_cue_passage_attempts WHERE scene_id=?",
+                claim = conn.execute("SELECT source_hash,attempted_at FROM memory_cue_passage_attempts WHERE scene_id=?",
                                      (scene_id,)).fetchone()
-                if not claim or claim[0] != source_hash:
+                if not claim or claim[0] != source_hash or claim[1] != claims[scene_id][0]:
                     continue  # A newer source claimed this Scene while the model was running.
                 _id, _hash, bindings, binding_invalid, error = by_scene[scene_id]
                 conn.execute(
@@ -454,8 +467,8 @@ class CuePassageShadowIndex:
                     (scene_id,),
                 )
                 if error:
-                    conn.execute("UPDATE memory_cue_passage_attempts SET error=?,attempted_at=? WHERE scene_id=?",
-                                 (error, _now(), scene_id))
+                    conn.execute("UPDATE memory_cue_passage_attempts SET error=?,attempted_at=?,failures=failures+1,retry_at=? WHERE scene_id=?",
+                                 (error, _now(), time.time()+retry_delays[scene_id], scene_id))
                     failed.append(f"{scene_id}:{error}")
                     continue
                 conn.execute("DELETE FROM memory_cue_passage_attempts WHERE scene_id=?", (scene_id,))

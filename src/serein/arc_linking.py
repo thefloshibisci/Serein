@@ -13,6 +13,8 @@ from .compat.events import project_events
 from .compat.narratives import Narratives
 from .core.store import Store, encode, now
 from .deployment import task_model
+from . import background_retry
+import time
 
 
 SYSTEM_PROMPT = """你只判断一条已经正式落库的 Event 是否属于某条已有 Arc。
@@ -28,6 +30,7 @@ Arc 是长期主题、作品、项目或里程碑的材料目录，不是 Event 
 
 def initialize(database):
     with Store(database) as store:
+        background_retry.initialize(store.conn)
         store.conn.executescript("""
             CREATE TABLE IF NOT EXISTS pipeline_arc_links (
                 event_id TEXT PRIMARY KEY,
@@ -116,7 +119,8 @@ def _finish(database,row,candidates,decision):
         queued=store.conn.execute('SELECT * FROM pipeline_arc_links WHERE event_id=?',(row['event_id'],)).fetchone()
         fact=store.conn.execute("SELECT fingerprint,status,item_type FROM fact_events WHERE item_id=?",(row['event_id'],)).fetchone()
         current=store.read(row['event_id'])
-        if (not queued or queued['status']!='pending'
+        if (not background_retry.owns(store.conn, 'arc:' + row['event_id'], row['claim'])
+                or not queued or queued['status']!='pending'
                 or queued['event_fingerprint']!=row['event_fingerprint']):
             return {'status':'unchanged','event_id':row['event_id']}
         if (not fact or fact['item_type']!='event' or fact['status']!='active' or fact['fingerprint']!=row['event_fingerprint']
@@ -144,31 +148,43 @@ def _finish(database,row,candidates,decision):
             if decision['action']=='attach':status='linked'
         store.conn.execute('UPDATE pipeline_arc_links SET status=?,attempts=attempts+1,candidate_json=?,decision_json=?,error=?,updated_at=? WHERE event_id=?',
             (status,encode(candidates),encode(decision),'',now(),row['event_id']))
+        background_retry.succeeded(store.conn, 'arc:' + row['event_id'], row['event_fingerprint'])
         return {'status':status,'event_id':row['event_id'],'arc_key':decision.get('arc_key','')}
 
 
 async def process(settings, *, invoke_model=None):
     initialize(settings.database)
-    with Store(settings.database,read_only=True) as store:
-        row=store.conn.execute("SELECT * FROM pipeline_arc_links WHERE status='pending' ORDER BY created_at,event_id LIMIT 1").fetchone()
+    with Store(settings.database) as store, store.transaction(immediate=True):
+        row=store.conn.execute("SELECT * FROM pipeline_arc_links l WHERE status IN ('pending','error') "
+            "AND NOT EXISTS (SELECT 1 FROM background_retries r WHERE r.task_key='arc:'||l.event_id "
+            "AND r.signature=l.event_fingerprint AND r.retry_at>?) ORDER BY created_at,event_id LIMIT 1", (time.time(),)).fetchone()
         if not row:return {'status':'waiting','processed':0}
-        event=store.read(row['event_id'])
-        if not event:
-            candidates=[];decision={'action':'unassigned','arc_key':'','reason':'Event 不存在'}
-        else:
-            candidates=candidate_arcs(store,event)
-            decision=({'action':'unassigned','arc_key':'','reason':'没有命中已有 Arc 的检索词'} if not candidates
-                      else await _model_decision(settings,event,candidates,invoke_model))
-    return {**_finish(settings.database,dict(row),candidates,decision),'processed':1}
+        row = dict(row)
+        key = 'arc:' + row['event_id']
+        row['claim'] = background_retry.claim(store.conn, key, row['event_fingerprint'])
+        if not row['claim']:
+            return {'status':'waiting','processed':0}
+        store.conn.execute("UPDATE pipeline_arc_links SET status='pending' WHERE event_id=?", (row['event_id'],))
+    try:
+        with Store(settings.database, read_only=True) as store:
+            event=store.read(row['event_id'])
+            candidates=candidate_arcs(store,event) if event else []
+        decision=({'action':'unassigned','arc_key':'','reason':'没有命中已有 Arc 的检索词'} if not candidates
+                  else await _model_decision(settings,event,candidates,invoke_model))
+        return {**_finish(settings.database,row,candidates,decision),'processed':1}
+    except Exception as error:
+        with Store(settings.database) as store, store.transaction(immediate=True):
+            if not background_retry.owns(store.conn,key,row['claim']):
+                return {'status':'unchanged','event_id':row['event_id'],'processed':0}
+            changed = store.conn.execute("UPDATE pipeline_arc_links SET status='error',attempts=attempts+1,error=?,updated_at=? "
+                "WHERE event_id=? AND event_fingerprint=?", (type(error).__name__,now(),row['event_id'],row['event_fingerprint'])).rowcount
+            retry_at = background_retry.failed(store.conn,key,row['event_fingerprint'],error) if changed else None
+        return {'status':'retry_wait','event_id':row['event_id'],'processed':0,'next_retry_at':retry_at}
 
 
 async def run(settings):
     while True:
         try:await process(settings)
         except Exception as error:
-            logging.getLogger(__name__).exception('Arc linking failed; Event remains unbound')
-            with Store(settings.database) as store:
-                row=store.conn.execute("SELECT event_id FROM pipeline_arc_links WHERE status='pending' ORDER BY created_at,event_id LIMIT 1").fetchone()
-                if row:store.conn.execute("UPDATE pipeline_arc_links SET status='error',attempts=attempts+1,error=?,updated_at=? WHERE event_id=?",
-                    (str(error)[:500],now(),row[0]))
+            logging.getLogger(__name__).warning('Arc linking will resume on the next background tick (%s)',type(error).__name__)
         await asyncio.sleep(15)

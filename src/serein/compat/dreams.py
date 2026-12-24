@@ -2,6 +2,7 @@
 
 import json
 import logging
+import time
 from contextlib import ExitStack
 from pathlib import Path
 from datetime import datetime, timezone
@@ -45,28 +46,35 @@ class Dreams(DreamEngine):
         return await super().run_due(bucket_mgr, embedding_engine, now, raw_event_store)
 
     async def generate(self, bucket_mgr, embedding_engine=None, now=None, force=False, raw_event_store=None):
-        # The OS releases this lock on exit, including after a crash.
+        from .. import background_retry as retry
+        date_key = self._now(now).date().isoformat()
+        key = 'dream:'+date_key
         with ExitStack() as stack:
             try:
                 stack.enter_context(exclusive_lock(self.database.with_suffix('.dream.lock')))
             except RuntimeError:
                 return {'status': 'skipped', 'reason': 'dream_in_progress'}
+            with Store(self.database) as store:
+                retry.initialize(store.conn)
+                if not force and not retry.ready(store.conn,key):
+                    row=store.conn.execute('SELECT retry_at FROM background_retries WHERE task_key=?',(key,)).fetchone()
+                    return {'status':'retry_wait','next_attempt_at':row[0],'date':date_key}
             try:
-                return await super().generate(bucket_mgr, embedding_engine, now, force, raw_event_store)
-            except Exception:
-                # Empty responses, timeouts and request failures all get one
-                # immediate second attempt. A process interruption is retried
-                # by run_due after restart instead of suppressing cancellation.
+                result=await super().generate(bucket_mgr,embedding_engine,now,force,raw_event_store)
+                if result.get('status') in ('created','exists'):
+                    with Store(self.database) as store:
+                        retry.succeeded(store.conn,key)
+                return result
+            except Exception as error:
                 with Store(self.database, read_only=True) as store:
                     row = store.conn.execute("SELECT name FROM background_state WHERE name GLOB 'dream-draft:*' ORDER BY name LIMIT 1").fetchone()
                 if row is not None:
                     record = self._finish_draft(row['name'])
                     if record is not None:
-                        return {'status': 'created', 'id': record.dream_id, 'date': record.metadata['local_date']}
-                date_key = self._now(now).date().isoformat()
-                if self._daily_decision_for_date(date_key) != 'retry':
-                    raise
-                return await super().generate(bucket_mgr, embedding_engine, now, force, raw_event_store)
+                        return {'status':'created','id':record.dream_id,'date':record.metadata['local_date']}
+                with Store(self.database) as store:
+                    retry.failed(store.conn,key,error=error)
+                raise
 
     def __init__(self, settings):
         self.database = settings.database
@@ -87,10 +95,8 @@ class Dreams(DreamEngine):
                 (date_key,)).fetchone():
             return 'generated'
         started = events.count('generation_started')
-        if started == 1:
-            return 'retry'
         if started:
-            return 'attempted'
+            return 'retry'
         return 'probability_miss' if 'probability_skipped' in events else ''
 
     def _daily_decision_for_date(self, date_key):
@@ -101,6 +107,13 @@ class Dreams(DreamEngine):
         with Store(self.database) as store, store.transaction(immediate=True):
             if not force and self._attempt_state(store, date_key) not in ('', 'retry'):
                 return False
+            from .. import background_retry as retry
+            retry.initialize(store.conn)
+            if not force and not retry.claim(store.conn,'dream:'+date_key):
+                return False
+            if force:
+                store.conn.execute('DELETE FROM background_retries WHERE task_key=?',('dream:'+date_key,))
+                retry.claim(store.conn,'dream:'+date_key)
             self.log_event(store, 'generation_started', {
                 'local_date': date_key, 'started_at': now(), 'manual': force})
         return True
@@ -122,6 +135,9 @@ class Dreams(DreamEngine):
             record = self.save_record(store, metadata, draft['body'])
             self.log_event(store, 'generated', {k: metadata[k] for k in ('dream_id', 'generated_at', 'local_date', 'ai_name')})
             store.conn.execute('DELETE FROM background_state WHERE name=?', (key,))
+            from .. import background_retry as retry
+            retry.initialize(store.conn)
+            retry.succeeded(store.conn,'dream:'+metadata['local_date'])
             return record
 
     @staticmethod
