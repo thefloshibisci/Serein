@@ -58,12 +58,22 @@ except ImportError:
     _vector_json = None
 
 
+try:
+    import numpy as _np
+except ImportError:
+    _np = None
+
+
 @lru_cache(maxsize=4096)
-def _document_stamp(identifier, kind, revision, title, body_md, metadata_json):
-    """Cache only a pure digest, keyed by every exact canonical input value."""
-    return content_stamp({'id': identifier, 'kind': kind, 'revision': revision,
-                          'title': title, 'body_md': body_md,
-                          'metadata': json.loads(metadata_json)})
+def _document_view(identifier, kind, revision, title, body_md, metadata_json):
+    """Reuse pure projections only. Access, lifecycle and scope stay request-local."""
+    metadata = json.loads(metadata_json)
+    doc = dict(id=identifier, kind=kind, revision=revision, title=title,
+               body_md=body_md, metadata=metadata)
+    body = scene.evidence_text(doc) if kind == 'scene' else body_md
+    lexical = (lexical_hash({**metadata, 'item_id': identifier, 'item_type': 'event',
+                             'title': title, 'body': body_md}) if kind == 'event' else None)
+    return content_stamp(doc), metadata, body, lexical
 
 
 def _document_payloads(conn, identifiers):
@@ -332,6 +342,23 @@ def _score(query, stored):
     return round(_dot(query, stored), 4)
 
 
+def _scorer(vector):
+    """One native query array. Index arrays are borrowed, never stacked or copied."""
+    if _np is None or len(vector) < 128:
+        return lambda stored: _score(vector, stored)
+    query = _np.asarray(vector, dtype=_np.float64)
+
+    def score(stored):
+        values = _np.frombuffer(stored, dtype=_np.float64)
+        value = float(query.dot(values))
+        # Same four-decimal decision as the scalar path, including ties.
+        if abs(value) <= 1.001 and abs(value*10000 - round(value*10000)) < .49999:
+            return round(value, 4)
+        return _score(vector, stored)
+
+    return score
+
+
 class Snapshot:
     def __init__(self, search, query, policy, embedding, cutoff, use_passages, settings):
         self.search, self.query = search, query
@@ -357,11 +384,13 @@ class Snapshot:
         documents = {row['id']: dict(row) for row in current_rows}
         payload_ids = [key for key, doc in documents.items()
                        if key in indexed and doc['lifecycle'] == 'active' and doc['manual_surface'] == 1]
-        raw_metadata = {}
+        projections = {}
         for row in _document_payloads(canonical, payload_ids):
             doc = dict(row)
-            raw_metadata[doc['id']] = doc.pop('metadata_json')
-            doc['metadata'] = json.loads(raw_metadata[doc['id']])
+            view = _document_view(doc['id'], doc['kind'], doc['revision'], doc['title'],
+                                  doc['body_md'], doc.pop('metadata_json'))
+            projections[doc['id']] = view
+            doc['metadata'] = view[1]
             documents[doc['id']] = doc
         mark('documents')
         source_sets = {}
@@ -400,7 +429,7 @@ class Snapshot:
             if doc['manual_surface'] != 1:
                 self.suppressed['manual_surface_not_enabled'] += 1
                 continue
-            if document_id not in raw_metadata:
+            if document_id not in projections:
                 self.suppressed['missing_or_deleted'] += 1
                 continue
             if doc['metadata'].get('memory_role') == 'feel':
@@ -420,8 +449,7 @@ class Snapshot:
             if scene.domain_rejection(doc, query, policy):
                 self.suppressed[doc['kind'] + '_domain_rejected'] += 1
                 continue
-            if _document_stamp(doc['id'], doc['kind'], doc['revision'], doc['title'],
-                               doc['body_md'], raw_metadata[document_id]) != indexed_row['stamp']:
+            if projections[document_id][0] != indexed_row['stamp']:
                 self.suppressed['stale_content_rebuild_required'] += 1
                 continue
             obj = {'kind': doc['kind'], 'id': doc['id'], 'status': doc['lifecycle'], 'readable': True,
@@ -429,7 +457,7 @@ class Snapshot:
                    'surface_state': {'document_id': doc['id'], 'can_surface': True, 'reasons': [], 'covering_scene_ids': []}}
             self.objects[doc['id']] = obj
             stamps[doc['id']] = indexed_row['stamp']
-            body = scene.evidence_text(doc) if doc['kind'] == 'scene' else doc['body_md']
+            body = projections[document_id][2]
             meta=doc['metadata']
             day=(meta.get('local_date') or meta.get('source_started_at') or '') if doc['kind']=='event' else (
                 meta.get('date') or meta.get('created') or doc['created_at'] or meta.get('updated_at') or '')
@@ -437,18 +465,20 @@ class Snapshot:
                 'memory_date': str(day), 'recallable': obj['surface_state']['can_surface']}
         whole, parts = _vector_rows(search.conn, stamps, bool(use_passages and search.has_passages))
         mark('vector_load')
+        score_vector = _scorer(vector)
         for key, stored_vector in whole:
             if stored_vector is None:
                 self.suppressed['invalid_whole_vector'] += 1
             elif len(stored_vector) == len(vector):
-                self.whole[key] = _score(vector, stored_vector)
+                self.whole[key] = score_vector(stored_vector)
         for key, part, stored_vector in parts:
             if stored_vector is None:
                 self.suppressed['invalid_passage_vector'] += 1
             elif len(stored_vector) == len(vector):
-                self.passages.setdefault(key, []).append({**part, 'score': _score(vector, stored_vector)})
+                self.passages.setdefault(key, []).append({**part, 'score': score_vector(stored_vector)})
         for rows in self.passages.values():
             rows.sort(key=lambda row:(-row['score'],row['ordinal']))
+        mark('vector_scoring')
         self.cue_allowed=set()
         if Path(self.cues.db_path).is_file():
             with closing(self.cues._connect()) as db:
@@ -464,8 +494,7 @@ class Snapshot:
                 states={r['item_id']:r['source_hash'] for r in db.execute('SELECT item_id,source_hash FROM lexical_documents')}
             for key,obj in self.objects.items():
                 doc=obj['document']
-                if doc['kind']=='event' and states.get(key)==lexical_hash({**doc['metadata'],'item_id':key,
-                        'item_type':'event','title':doc['title'],'body':doc['body_md']}):
+                if doc['kind']=='event' and states.get(key)==projections[key][3]:
                     self.lexical_allowed.add(key)
 
     def whole_search(self, kind, allowed, limit):
@@ -794,7 +823,7 @@ def run(engine, query, result, gate, decision, embedding, *, cutoff, limit, use_
     with Search(engine.settings.database,engine.settings.index) as search:
         association_enabled=read_from_store(search.reader.store)['features']['association']
         snapshot=Snapshot(search,query,engine.policy,embedding,cutoff,use_passages,engine.settings)
-        mark('scoring_and_cues')
+        mark('projection_hashes')
         if deadline_at is not None and time.monotonic() >= deadline_at:
             return {**result,'status':'skipped','reason':'hook_deadline_after_snapshot'}
         upstream=CandidateGateway()

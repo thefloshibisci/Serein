@@ -341,3 +341,35 @@ def test_warmup_deadline_interrupts_a_large_vector_scan_without_harming_reads(tr
     assert len(decoded)==5 and not db.in_transaction
     fetch(len(stamps),'full')
     fetch(0,'hit')
+
+
+def test_native_scores_match_reference_across_queries_and_rounding(monkeypatch):
+    import random
+    import math
+    rng = random.Random(32011)
+    query = [rng.uniform(-1, 1) for _ in range(4096)]
+    norm = math.hypot(*query)
+    query = [x / norm for x in query]
+    vectors = [t.array('d', (rng.uniform(-.02, .02) for _ in query)) for _ in range(28)]
+    vectors.extend([t.array('d', query), t.array('d', [-v for v in query])])
+    reference = [round(t._dot(query, vector), 4) for vector in vectors]
+    score = t._scorer(query)
+    assert [score(v) for v in vectors] == reference
+    assert [score(v) for v in reversed(vectors)] == reference[::-1]
+    edge = t._scorer([1.] + [0.] * 4095)
+    for v in (.12345, -.12345, .00005, .12344999999999999, .88885):
+        assert edge(t.array('d', [v] + [0.] * 4095)) == round(v, 4)
+    monkeypatch.setattr(t, '_np', None)
+    portable = t._scorer(query)
+    assert [portable(v) for v in vectors] == reference
+
+
+def test_reuse_document_work_only_for_exact_content():
+    args = ('a', 'event', 1, 'original', 'body')
+    first = t._document_view(*args, '{"atomic_question":"first"}')
+    assert t._document_view(*args, '{"atomic_question":"first"}') is first
+    changed = t._document_view(*args, '{"atomic_question":"changed"}')
+    assert changed[0] != first[0] and changed[3] != first[3]
+    assert changed[1]['atomic_question'] == 'changed'
+    assert t._document_view(*args[:-1], 'different', '{}')[2] == 'different'
+    assert t._document_view('s','scene',1,'title','main\n## comment\nprivate', '{}')[2] == 'main'

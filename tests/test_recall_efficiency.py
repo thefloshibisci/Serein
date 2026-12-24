@@ -202,3 +202,39 @@ def test_explicit_domain_keeps_exact_id_boundaries_and_cue_matching():
         assert domain_rejection(doc,Query(text),policy) is None
     for text in ('其他内容', 'demo.1234', 'x:demo.123', 'demox123', 'demo.123-more'):
         assert domain_rejection(doc,Query(text),policy) == 'domain_explicit_only'
+
+
+def test_native_scoring_matches_complete_recall_and_live_edits(birthday_recall,monkeypatch):
+    import json
+    import sqlite3
+    from contextlib import closing
+    from serein.adapters.embedding import EmbeddingClient
+    from serein.recall import typed_surface as t
+    engine, _, _ = birthday_recall
+    original = EmbeddingClient.query
+    def query(self, text, **kwargs):
+        result = original(self, text, **kwargs)
+        result['embedding'] += [0.] * 4094
+        return result
+    monkeypatch.setattr(EmbeddingClient, 'query', query)
+    with closing(sqlite3.connect(engine.settings.index)) as db, db:
+        db.execute("UPDATE settings SET value='4096' WHERE key='embedding_dimension'")
+        for key, raw in db.execute('SELECT id,embedding FROM vectors').fetchall():
+            db.execute('UPDATE vectors SET embedding=?, dimension=4096 WHERE id=?',
+                       (json.dumps(json.loads(raw) + [0.] * 4094), key))
+    def recall(**kwargs):
+        return engine.run('还记得你的生日吗？', method='semantic', min_cosine=.5,
+                          user_utterance=True, **kwargs)
+    result = recall()
+    assert result['selected_refs'] == ['scene:assistant_birthday']
+    with monkeypatch.context() as context:
+        context.setattr(t, '_np', None)
+        scalar = recall()
+        for key in ('candidate_scores','cards','selected_refs','context'):
+            assert scalar[key] == result[key]
+    assert not recall(delivered_ids=['scene:assistant_birthday'])['selected_refs']
+    assert not recall(exclude_ids=['assistant_birthday'])['selected_refs']
+    assert recall()['selected_refs'] == result['selected_refs']
+    with Store(engine.settings.database) as store:
+        store.set_lifecycle('assistant_birthday','deleted')
+    assert not recall()['selected_refs']

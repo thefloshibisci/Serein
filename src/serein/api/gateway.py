@@ -137,10 +137,11 @@ def routes(services,auth):
             _hook_clock.reset(token)
             if not simulation:
                 logging.getLogger('uvicorn.error.serein_recall').info(
-                    'hook_ms=%d stages=%s cards=%d budget_skip=%s rerank_error=%s failed=%s vector_mode=%s owners_read=%d',
+                    'hook_ms=%d stages=%s cards=%d budget_skip=%s rerank_error=%s failed=%s vector_mode=%s owners_read=%d rerank_reason=%s',
                     round((time.monotonic()-start)*1000),trace['ms'],len(result.get('cards',[])),
                     str(result.get('reason','')).startswith('hook_deadline'),bool(result.get('reranker_error')),not result,
-                    trace.get('vector_mode','none'),trace.get('owners_read',0))
+                    trace.get('vector_mode','none'),trace.get('owners_read',0),
+                    result.get('reranker_error') or 'none')
         if skip:
             result.update(status='skipped', reason=skip, routing={'action':'skip','route':skip,'reason':skip})
         if not maximum or skip=='present_reaction':

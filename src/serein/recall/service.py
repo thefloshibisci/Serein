@@ -91,6 +91,7 @@ class Recall:
             from ..deployment import identity
             names = identity(self.settings.database)
             gate = load_gate(self.policy.germany_policy_file, names['user_name'], names['ai_name'])
+            mark('routing')
             result["routing"] = decision
             result["pre_candidate_gate"] = gate.before_candidates(text, decision, user_utterance=user_utterance)
             if result["pre_candidate_gate"]["applied"]:

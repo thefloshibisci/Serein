@@ -172,7 +172,7 @@ def prepare(settings, *, budget_seconds=30.0):
             if len(owners) >= 100:
                 for row in typed_surface._document_payloads(canonical, stamps):
                     _check_deadline(deadline)
-                    typed_surface._document_stamp(row['id'], row['kind'], row['revision'],
+                    typed_surface._document_view(row['id'], row['kind'], row['revision'],
                         row['title'], row['body_md'], row['metadata_json'])
                 # Warm hot evidence pages without retaining any access decision.
                 for _ in canonical.execute('SELECT document_id,source_id FROM evidence_bindings WHERE active=1'):
