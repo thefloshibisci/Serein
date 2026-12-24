@@ -579,11 +579,13 @@ def test_replacement_schema_and_single_mcp_payload(setup):
         server = create_server(Application(settings))
         tools = {t.name: t for t in await server.list_tools()}
         expected = {'browse_event_titles': {'date', 'limit', 'cursor'},
-                    'inspect_pending_event': {'event_ids', 'date', 'cursor'}, 'decide_pending_event': {'decisions'}}
+                    'inspect_pending_event': {'event_ids', 'date', 'cursor', 'max_chars'}, 'decide_pending_event': {'decisions'}}
         for name, fields in expected.items():
             assert set(tools[name].inputSchema['properties']) == fields
             assert not tools[name].inputSchema['additionalProperties']
             assert not tools[name].outputSchema
+        limit = tools['inspect_pending_event'].inputSchema['properties']['max_chars']
+        assert limit['default'] == 14000 and limit['maximum'] == 14000
         with pytest.raises(ValueError, match='refresh'):
             await server.call_tool('decide_pending_event', {**request(key), 'decision': 'skip'})
         result = await server.call_tool('inspect_pending_event', {'event_ids': [key]})
@@ -1094,3 +1096,55 @@ def test_selected_pages_reject_malformed_cursor(setup, cursor):
     select(services, key)
     with pytest.raises(ValueError, match='cursor'):
         tools_for(settings)['read_event_mailbox'](key, cursor=cursor)
+
+
+@pytest.mark.parametrize('day', ['', '2025-01-01'])
+def test_inspect_short_pages_fit_wire_budget_and_resume_without_loss(setup, day):
+    import asyncio
+    from serein.api.mcp import create_server
+    settings, services, key = setup
+    read = autonomous(settings)['inspect_pending_event']
+    meta = {'local_date': '2025-01-01'}
+    tail = add_event(services, 'tail', **meta)
+    body = '段落🍊\n\t\\"\x00' * 600
+    with Store(settings.database) as store:
+        store.revise(key, expected_revision=1, title='Long', body_md=body, metadata=meta)
+    keys = [key, 'missing', tail]
+    full = read(keys, date=day)
+    assert full == read(keys, date=day, max_chars=14000)
+    assert not full['has_more']
+
+    async def check():
+        server = create_server(Application(settings))
+        args = {'event_ids': keys, 'date': day, 'max_chars': 2000}
+        pieces, others = [], []
+        for _ in range(15):
+            blocks = await server.call_tool('inspect_pending_event', args)
+            assert len(blocks) == 1 and len(blocks[0].text) <= args['max_chars']
+            page = json.loads(blocks[0].text)
+            assert page['items']
+            for item in page['items']:
+                if item['event_id'] == key:
+                    assert item['body_offset'] == sum(map(len, pieces))
+                    pieces.append(item['body'])
+                else:
+                    others.append(item)
+            if not page['has_more']:
+                break
+            assert page['next_cursor'] != args.get('cursor')
+            args.update(cursor=page['next_cursor'], max_chars=1800)
+        assert not page['has_more'] and len(pieces) > 1
+        assert ''.join(pieces) == body and others == full['items'][1:]
+    asyncio.run(check())
+    assert read(keys, date=day) == full
+
+
+def test_inspect_small_budget_never_returns_a_stuck_cursor(setup):
+    settings, _, key = setup
+    read = autonomous(settings)['inspect_pending_event']
+    for value in (True, 0, -1, 14001, '2000', 2000.0):
+        with pytest.raises(ValueError, match='max_chars'):
+            read([key], max_chars=value)
+    for keys in ([key], ['missing']):
+        with pytest.raises(ValueError, match='response budget'):
+            read(keys, max_chars=1)

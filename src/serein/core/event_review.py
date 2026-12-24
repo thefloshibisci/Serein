@@ -150,10 +150,10 @@ def _review_page(items, cursor):
     return {'items': items, 'has_more': cursor is not None, 'next_cursor': cursor}
 
 
-def _fits(items, cursor):
+def _fits(items, cursor, max_chars):
     # Budget the actual single MCP JSON representation, including the cursor,
     # escaping and indentation, not raw body length.
-    return len(json.dumps(_review_page(items, cursor), ensure_ascii=False, indent=2)) <= REVIEW_CHARS
+    return len(json.dumps(_review_page(items, cursor), ensure_ascii=False, indent=2)) <= max_chars
 
 
 def _segment_stamp(scope, position, offset, doc, queue):
@@ -162,10 +162,10 @@ def _segment_stamp(scope, position, offset, doc, queue):
                           doc['body_sha256'], doc['title'], queue]))[:24]
 
 
-def _split_page(item, body, offset, scope, position, doc, queue):
+def _split_page(item, body, offset, scope, position, doc, queue, max_chars):
     # Only called on an empty page when even the final form doesn't fit.
     # A partial page must leave at least one character for the final segment.
-    lo, hi = 1, min(REVIEW_CHARS, len(body) - offset - 1)
+    lo, hi = 1, min(max_chars, len(body) - offset - 1)
     best = None
     while lo <= hi:
         count = (lo + hi) // 2
@@ -174,7 +174,7 @@ def _split_page(item, body, offset, scope, position, doc, queue):
         cursor = _page_token(scope, position, end, stamp)
         part = {**item, 'body': body[offset:end], 'body_offset': offset,
                 'body_chars': len(body), 'body_complete': False}
-        if _fits([part], cursor):
+        if _fits([part], cursor, max_chars):
             best = _review_page([part], cursor)
             lo = count + 1
         else:
@@ -184,7 +184,9 @@ def _split_page(item, body, offset, scope, position, doc, queue):
     return best
 
 
-def inspect_batch(database, event_ids, *, day='', cursor=None):
+def inspect_batch(database, event_ids, *, day='', cursor=None, max_chars=REVIEW_CHARS):
+    if type(max_chars) is not int or not 1 <= max_chars <= REVIEW_CHARS:
+        raise ValueError(f'Expected max_chars in 1..{REVIEW_CHARS}')
     if not isinstance(day, str) or day and not _day(day):
         raise ValueError('Expected a local date YYYY-MM-DD')
     if (not isinstance(event_ids, list) or not 1 <= len(event_ids) <= MAX_BATCH
@@ -210,7 +212,9 @@ def inspect_batch(database, event_ids, *, day='', cursor=None):
                 eligible = not day or start <= day <= end
             if not eligible:
                 missing = {'event_id': key, 'status': 'unavailable'}
-                if not _fits([*items, missing], following):
+                if not _fits([*items, missing], following, max_chars):
+                    if not items:
+                        raise ValueError('Event metadata exceeds the response budget')
                     return _review_page(items, _page_token(scope, position, 0, ''))
                 items.append(missing)
                 offset = 0
@@ -232,17 +236,17 @@ def inspect_batch(database, event_ids, *, day='', cursor=None):
                 item['end_date'] = end
             # Prefer an intact Event on the next page over chopping it into
             # the space left by earlier Events. Do not serialize a giant tail.
-            if len(body) - offset <= REVIEW_CHARS:
+            if len(body) - offset <= max_chars:
                 final = {**item, 'body': body[offset:]}
                 if offset:
                     final.update(body_offset=offset, body_chars=len(body), body_complete=True)
-                if _fits([*items, final], following):
+                if _fits([*items, final], following, max_chars):
                     items.append(final)
                     offset = 0
                     continue
             if items:
                 return _review_page(items, _page_token(scope, position, 0, ''))
-            return _split_page(item, body, offset, scope, position, doc, queue)
+            return _split_page(item, body, offset, scope, position, doc, queue, max_chars)
         return _review_page(items, None)
 
 
