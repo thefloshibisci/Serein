@@ -118,6 +118,14 @@ def routes(services,auth):
                 use_passages=body.get('use_passages'),body_char_limit=char_limit,
                 delivered_menu_keys=body.get('delivered_menu_keys',[]),recall_ablation=ablation,
                 deadline_at=deadline, **({'threshold_override':threshold} if threshold is not None else {})) if maximum and not skip else {'cards':[],'context':'','selected_refs':[]}
+        except Exception as error:
+            if body.get('companion') is not True or simulation:
+                raise
+            result={'status':'unavailable','reason':'recall_unavailable','cards':[],
+                    'context':'','selected_refs':[],
+                    'routing':{'action':'skip','route':'recall_unavailable','reason':'recall_unavailable'}}
+            logging.getLogger('uvicorn.error.serein_recall').warning(
+                'hook_recall_unavailable; companion context will continue (%s)', type(error).__name__)
         finally:
             mark('finish')
             _hook_clock.reset(token)
@@ -156,69 +164,67 @@ def routes(services,auth):
         if body.get('companion') is True and not simulation:
             if not isinstance(body.get('session_id'), str) or not body['session_id'].strip():
                 raise HTTPException(400, 'Stable session_id required')
-            prepare_features(database, response, persona_via_upload=body.get('persona_via_upload') is True)
+            prepare_features(database, response, persona_via_upload=body.get('persona_via_upload') is True,
+                             companion_evaluation=body.get('companion_evaluation') is True)
         return response
 
     return router
 
 
-COMPANION_KEYS = ('memos', 'dream_morning', 'persona', 'anti_retreat')
-RECEIPT_TTL = 86400
-
-
-
-def prepare_features(database, response, *, persona_via_upload=False):
-    from ..chat_features import prepare_context
-    from ..core.store import digest
+def prepare_features(database, response, *, persona_via_upload=False, companion_evaluation=False):
+    from ..chat_features import prepare_context, next_persona_round, evaluation_enabled, persona_due
+    from ..core.store import Store, digest
     from ..deployment import read_settings
-    from ..hook_companion import new_receipt_id, save_receipt
+    from ..hook_companion import (new_receipt_id, save_receipt, utf16_units, ensure_companion_tables,
+                                  release_claims_in_transaction)
     from .chat import current_time_context
     state = read_settings(database)
     flags = state['features']
-    parts = []
-    ambient = ''
-    if response.get('additional_context'):
-        parts.append(response['additional_context'])
-    if flags['current_time']:
-        ambient = current_time_context(state['clock']['timezone'])
-        parts.append(ambient)
-    keys = ('memos', 'dream_morning', 'persona', 'anti_retreat')
-    enabled = {key: bool(flags.get(key)) for key in keys}
-    if persona_via_upload:
-        enabled['persona'] = False
-    needs_receipt = any(enabled.values())
-    receipt_id = new_receipt_id() if needs_receipt else ''
+    ambient = current_time_context(state['clock']['timezone']) if flags['current_time'] else ''
+    ambient = ambient.encode('utf-16-le')[:8000].decode('utf-16-le', errors='ignore')
+    memory = response['memory_context']
+    if utf16_units(memory) + utf16_units(ambient) > 12000:
+        # Never attach delivery IDs to a partial memory block.
+        memory = response['memory_context'] = ''
+        response['recalled_ids'] = []
+    remaining = 12000 - utf16_units(memory) - utf16_units(ambient)
+
+    enabled = {k: flags[k] for k in ('memos', 'dream_morning', 'persona', 'anti_retreat')}
+    can_evaluate = companion_evaluation and evaluation_enabled(state)
+    enabled['persona'] = enabled['persona'] and can_evaluate and not persona_via_upload
     window = response['session_id']
-    receipt = {'memo_ids': [], 'companion_ids': [], 'round': 0, 'features': enabled,
-               'selected': response.get('recalled_ids', []) if response.get('additional_context') else [],
-               'query_hash': digest(response['query'])}
-    feature_text = ''
-    if needs_receipt:
-        feature_text, prepared = prepare_context(database, window, response['query'], state,
-                                                 companion_receipt_id=receipt_id)
-        receipt.update(prepared)
-        receipt.pop('user_query', None)
-        receipt['features'] = enabled
-        receipt['selected'] = response.get('recalled_ids', []) if response.get('additional_context') else []
-        receipt['query_hash'] = digest(response['query'])
-        save_receipt(database, receipt_id, window, receipt)
-    if feature_text:
-        parts.append(feature_text)
-    combined = '\n\n'.join(part for part in parts if part)
-    # Android bounds the whole source-material block. Fail closed rather than
-    # acknowledging a block that the host may truncate before model dispatch.
-    if len(combined) > 11500:
-        if feature_text:
-            parts = [part for part in parts if part != feature_text]
-            combined = '\n\n'.join(part for part in parts if part)
-            # Release the claims by recording a failed, empty ACK internally.
-            from ..hook_companion import acknowledge
-            acknowledge(database, receipt_id, window, [], success=False)
-            receipt_id = ''
-            feature_text = ''
-    response['additional_context'] = combined
-    response['companion_context'] = feature_text
-    response['ambient_context'] = ambient
-    response['companion_ids'] = receipt.get('companion_ids', []) if receipt_id else []
-    response['companion_receipt_id'] = receipt_id
-    response['companion_ids'] = receipt.get('companion_ids', []) if receipt_id else []
+    receipt_id, text, ids = '', '', []
+    if any(enabled.values()):
+        receipt_id = new_receipt_id()
+        try:
+            text, receipt = prepare_context(database, window, response['query'], {**state, 'features':enabled},
+                                            companion_receipt_id=receipt_id, budget=remaining)
+            need_persona = False
+            if enabled['persona']:
+                with Store(database, read_only=True) as store:
+                    need_persona = persona_due(store.conn, next_persona_round(store.conn))
+            evaluation = {'persona':need_persona, 'anti_retreat':can_evaluate and receipt.pop('retreat_due', False)}
+            receipt.update(features=enabled, evaluation=evaluation, evaluation_required=any(evaluation.values()),
+                           selected=response['recalled_ids'] if memory else [], query_hash=digest(response['query']))
+            ttl = receipt.pop('companion_ttl_seconds', 900)
+            prefix = receipt.pop('anti_retreat_start_utf16', None)
+            save_receipt(database, receipt_id, window, receipt)
+            response['companion_ttl_seconds'] = ttl
+            if prefix is not None:
+                response['anti_retreat_start_utf16'] = prefix
+            ids = receipt['companion_ids']
+            if receipt['evaluation_required']:
+                response['evaluation_required'] = True
+        except Exception as error:
+            import logging
+            logging.getLogger(__name__).warning('Hook context unavailable: %s', type(error).__name__)
+            try:
+                with Store(database) as store, store.transaction(immediate=True):
+                    ensure_companion_tables(store.conn)
+                    release_claims_in_transaction(store.conn, receipt_id)
+            except sqlite3.Error:
+                logging.getLogger(__name__).warning('Hook claims will expire automatically')
+            receipt_id, text = '', ''
+    response.update(additional_context='\n\n'.join(part for part in (memory, ambient, text) if part),
+                    companion_context=text, ambient_context=ambient, companion_ids=ids,
+                    companion_receipt_id=receipt_id)

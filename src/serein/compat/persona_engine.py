@@ -101,6 +101,9 @@ CLIENT_CONTEXT_BLOCK_TITLES = {
 GATEWAY_PERSONA_SESSION = 'gateway-shared'
 
 
+DEFAULT_EVALUATION_INTERVAL = 3
+
+
 class PersonaStateEngine:
     """
     Maintains a global relationship state plus per-session affect.
@@ -172,7 +175,7 @@ class PersonaStateEngine:
         )
         self.evaluation_interval_rounds = max(
             1,
-            int(self.persona_cfg.get("evaluation_interval_rounds", 3)),
+            int(self.persona_cfg.get("evaluation_interval_rounds", DEFAULT_EVALUATION_INTERVAL)),
         )
         self.state_change_window_rounds = max(
             self.evaluation_interval_rounds,

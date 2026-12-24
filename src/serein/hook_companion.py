@@ -3,9 +3,10 @@ from __future__ import annotations
 
 import json
 import time
+from types import SimpleNamespace
 from uuid import uuid4
 
-from .core.store import Store, encode, digest
+from .core.store import Conflict, Store, encode, digest
 
 COMPANION_PREFIXES = ("memo:", "dream:", "anti_retreat:")
 RECEIPT_TTL = 24 * 60 * 60
@@ -21,9 +22,16 @@ def ensure_companion_tables(conn) -> None:
         ack_hash TEXT NOT NULL DEFAULT ''
     )""")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_hook_companion_created ON hook_companion_receipts(created_at)")
+    conn.execute("""CREATE TABLE IF NOT EXISTS companion_reminder_claims (
+        reminder_id TEXT PRIMARY KEY, receipt_id TEXT NOT NULL, expires_at INTEGER NOT NULL
+    )""")
     conn.execute("""CREATE TABLE IF NOT EXISTS companion_dream_claims (
         dream_id TEXT PRIMARY KEY, receipt_id TEXT NOT NULL, expires_at INTEGER NOT NULL
     )""")
+
+
+def utf16_units(text: str) -> int:
+    return len(text.encode('utf-16-le', 'surrogatepass')) // 2
 
 
 def new_receipt_id() -> str:
@@ -61,82 +69,80 @@ def release_claims_in_transaction(conn, receipt_id: str) -> None:
     conn.execute("DELETE FROM companion_dream_claims WHERE receipt_id=?", (str(receipt_id),))
 
 
-def validate_companion_delivery(conn, receipt: dict, receipt_id: str, window_id: str, ids: list[str]) -> bool:
-    """Check every block before mutating any of them, keeping stale ACKs atomic."""
-    from .core.store import digest, encode
-    memo_versions = receipt.get("memo_versions", {})
-    for item in ids:
-        if item.startswith("memo:"):
-            key = item[5:]
-            row = conn.execute("SELECT * FROM reminders WHERE id=?", (key,)).fetchone()
-            if not row:
-                return False
-            from .compat.memo_store import ReminderStore
-            current = ReminderStore._row_to_dict(row)
-            if current.get("status") != "active" or digest(encode(current)) != memo_versions.get(key):
-                return False
-        elif item.startswith("dream:"):
-            row = conn.execute("SELECT receipt_id FROM companion_dream_claims WHERE dream_id=?", (item[6:],)).fetchone()
-            if not row or row[0] != receipt_id:
-                return False
-        elif item.startswith("anti_retreat:"):
-            row = conn.execute("SELECT value_json FROM background_state WHERE name=?", ("anti_retreat:" + window_id,)).fetchone()
-            if not row:
-                # The receipt's window is supplied by the caller in its wrapper.
-                return False
-    return True
-
 def acknowledge_in_transaction(conn, receipt_id: str, window_id: str, delivered_ids: list[str], *, success: bool,
-                              query: str = '', reply: str = '', history: list[dict] | None = None,
-                              database_path: str = '') -> dict:
+                              query: str | None = None, query_hash: str = '', reply: str | None = None,
+                              history: list[dict] | None = None, database_path: str = '') -> dict:
     """Apply a host ACK while the host-delivery transaction is held."""
     if not isinstance(receipt_id, str) or not receipt_id.startswith("companion:"):
         return {"status": "absent"}
-    ids = [str(item) for item in delivered_ids]
-    if len(ids) != len(set(ids)) or any(not item.startswith(COMPANION_PREFIXES) for item in ids):
+    ids = set(delivered_ids)
+    if len(ids) != len(delivered_ids) or any(not item.startswith(COMPANION_PREFIXES) for item in ids):
         raise ValueError("invalid companion delivery IDs")
-    from .core.store import digest
-    fingerprint = digest(encode([window_id, ids, bool(success), query, reply, history or []]))
     ensure_companion_tables(conn)
-    row = conn.execute(
-        "SELECT * FROM hook_companion_receipts WHERE receipt_id=? AND window_id=? AND created_at>?",
-        (receipt_id, window_id, int(time.time()) - RECEIPT_TTL),
-    ).fetchone()
+    row = conn.execute("SELECT * FROM hook_companion_receipts WHERE receipt_id=?", (receipt_id,)).fetchone()
     if not row:
         return {"status": "expired"}
+    if row["window_id"] != window_id:
+        raise Conflict("companion receipt belongs to a different window")
+    if row["created_at"] <= int(time.time()) - RECEIPT_TTL:
+        release_claims_in_transaction(conn, receipt_id)
+        conn.execute("DELETE FROM hook_companion_receipts WHERE receipt_id=?", (receipt_id,))
+        return {"status": "expired"}
+
+    if success and query is not None:
+        supplied = digest(query.strip())
+        if query_hash and supplied != query_hash:
+            raise Conflict("companion query hash does not match query")
+        query_hash = supplied
+    # A retry may omit previously authorized text. Its delivery is unchanged.
+    fingerprint = digest(encode([window_id, sorted(ids), success, query_hash if success else '']))
     if row["status"] != "pending":
         if row["ack_hash"] == fingerprint:
             return {"status": "duplicate"}
-        raise ValueError("companion receipt already acknowledged differently")
+        raise Conflict("companion receipt already acknowledged differently")
     receipt = json.loads(row["payload_json"])
-    allowed = set(receipt.get("companion_ids", []))
-    if not set(ids) <= allowed:
+    if not ids <= set(receipt.get("companion_ids", [])):
         raise ValueError("companion delivery IDs were not issued for this turn")
+
+    result = {"status": "released"}
     if success:
-        expected_query_hash = receipt.get("query_hash", "")
-        if expected_query_hash and digest(query) != expected_query_hash:
-            raise ValueError("companion query does not match prepared turn")
-        if not isinstance(reply, str) or not reply.strip() or len(reply) > 20000:
-            raise ValueError("companion success requires bounded final reply")
-        if not isinstance(history, list) or len(history) > 16:
-            raise ValueError("companion history is not bounded")
-        if not validate_companion_delivery(conn, receipt, receipt_id, window_id, ids):
-            release_claims_in_transaction(conn, receipt_id)
+        if not query_hash or query_hash != receipt.get("query_hash"):
+            raise Conflict("companion query hash does not match prepared turn")
+        from .chat_features import apply_delivery, evaluation_enabled, persona_due
+        from .deployment import read_from_store
+        store = SimpleNamespace(conn=conn, path=database_path)
+        state = read_from_store(store)
+        features = {key: bool(value and state['features'].get(key))
+                    for key, value in receipt["features"].items()}
+        receipt['companion_receipt_id'] = receipt_id
+        # A stale block rolls back only this ACK. Other turns and the host's
+        # independent delivery observation can still settle.
+        conn.execute("SAVEPOINT companion_delivery")
+        consumed = apply_delivery(store, window_id, receipt, features, delivered_ids=ids)
+        if consumed != ids:
+            conn.execute("ROLLBACK TO companion_delivery")
             result = {"status": "stale"}
         else:
-            from types import SimpleNamespace
-            from .chat_features import apply_delivery
-            consumed = apply_delivery(SimpleNamespace(conn=conn, path=database_path), window_id, receipt,
-                                      receipt.get("features", {}), delivered_ids=ids)
-            missing = set(ids) - set(consumed or ())
-            result = {"status": "stale" if missing else "acknowledged"}
-        if result["status"] == "acknowledged" and (receipt.get("features", {}).get("persona") or receipt.get("features", {}).get("anti_retreat")):
-            result["after_reply"] = {"query": query, "reply": reply, "history": history,
-                                      "round": receipt.get("round"), "recalled_ids": receipt.get("selected", []),
-                                      "persona_round": receipt.get("persona_round")}
-    else:
-        release_claims_in_transaction(conn, receipt_id)
-        result = {"status": "released"}
+            result = {"status": "acknowledged"}
+        conn.execute("RELEASE companion_delivery")
+        if result["status"] == "acknowledged":
+            text_available = bool(receipt.get("evaluation_required") and query and reply
+                                  and reply.strip() and evaluation_enabled(state))
+            requested = receipt.get('evaluation', features)
+            allowed = {'persona':False, 'anti_retreat':bool(features.get('anti_retreat')
+                                                           and requested.get('anti_retreat'))}
+            if features.get('persona') and persona_due(conn, receipt['persona_round']):
+                if text_available and requested.get('persona'):
+                    allowed['persona'] = True
+                    conn.execute("DELETE FROM background_state WHERE name='persona_gateway_pending'")
+                else:
+                    # Overlapping prepares can both predict a non-evaluation turn.
+                    # Keep only a due bit. The next authorized exchange supplies fresh text.
+                    conn.execute("INSERT OR REPLACE INTO background_state VALUES ('persona_gateway_pending','1')")
+            if text_available and any(allowed.values()):
+                result["after_reply"] = {"query": query, "reply": reply, "history": history or [],
+                                         "round": receipt["round"], "recalled_ids": receipt.get("selected", []),
+                                         "persona_round": receipt.get("persona_round"), "allowed": allowed}
     release_claims_in_transaction(conn, receipt_id)
     conn.execute("UPDATE hook_companion_receipts SET status=?,ack_hash=?,payload_json='' WHERE receipt_id=?",
                  (result["status"], fingerprint, receipt_id))
@@ -144,8 +150,10 @@ def acknowledge_in_transaction(conn, receipt_id: str, window_id: str, delivered_
 
 
 def acknowledge(database, receipt_id: str, window_id: str, delivered_ids: list[str], *, success: bool,
-                query: str = '', reply: str = '', history: list[dict] | None = None) -> str:
+                query: str | None = None, query_hash: str = '', reply: str | None = None,
+                history: list[dict] | None = None) -> str:
     with Store(database) as store, store.transaction(immediate=True):
         return acknowledge_in_transaction(store.conn, receipt_id, window_id, delivered_ids,
-                                          success=success, query=query, reply=reply, history=history,
+                                          success=success, query=query, query_hash=query_hash,
+                                          reply=reply, history=history,
                                           database_path=str(database))["status"]

@@ -4,6 +4,7 @@ from fastapi import APIRouter, BackgroundTasks, HTTPException, Query
 from ..core.store import Store, encode, Conflict
 from ..compat.raw_archive import raw_archive
 from .host_observation import observation, project_observation
+from ..hook_companion import acknowledge_in_transaction, utf16_units
 
 
 def routes(settings, auth):
@@ -21,27 +22,31 @@ def routes(settings, auth):
         metadata=observation(body)
         companion_result = None
         companion_ack = body.get('companion_ack')
+        request_status = metadata['request_status'] if metadata else 'completed'
+        if request_status == 'incomplete':
+            companion_ack = None  # Tool continuation still owns the prepared receipt.
         if companion_ack is not None:
-            if not isinstance(companion_ack, dict):
+            if not isinstance(companion_ack, dict) or type(companion_ack.get('success')) is not bool:
                 raise HTTPException(400, 'Invalid companion acknowledgement')
-            from ..hook_companion import acknowledge_in_transaction
-            try:
-                ack_ids = companion_ack.get('delivered_ids', [])
-                success = companion_ack.get('success') is True
-                if not isinstance(ack_ids, list) or len(ack_ids) > 8 or any(not isinstance(item, str) for item in ack_ids):
-                    raise ValueError('Invalid companion IDs')
-                query = companion_ack.get('query', '')
-                reply = companion_ack.get('reply', '')
-                history = companion_ack.get('history', [])
-                if not all(isinstance(value, str) for value in (query, reply)) or not isinstance(history, list):
-                    raise ValueError('Invalid companion text')
-                if len(query) > 20000 or len(reply) > 20000 or len(history) > 16 or any(
-                    not isinstance(item, dict) or set(item) != {'role', 'content'} or
-                    item['role'] not in ('user', 'assistant') or not isinstance(item['content'], str) or
-                    len(item['content']) > 4096 for item in history):
-                    raise ValueError('Invalid companion history')
-            except ValueError as error:
-                raise HTTPException(400, str(error)) from None
+            success = companion_ack['success'] and request_status == 'completed'
+            ack_ids = companion_ack.get('delivered_ids', [])
+            companion_id = companion_ack.get('receipt_id')
+            if (not isinstance(companion_id, str) or not companion_id.startswith('companion:')
+                    or not isinstance(ack_ids, list) or len(ack_ids) > 8
+                    or any(not isinstance(item, str) for item in ack_ids)):
+                raise HTTPException(400, 'Invalid companion IDs')
+            query = companion_ack.get('query')
+            query_hash = companion_ack.get('query_hash', '')
+            reply = companion_ack.get('reply')
+            history = companion_ack.get('history', [])
+            if (not isinstance(query_hash, str)
+                    or any(value is not None and (not isinstance(value, str) or utf16_units(value) > 20000)
+                           for value in (query, reply))
+                    or not isinstance(history, list) or len(history) > 16 or any(
+                        not isinstance(item, dict) or set(item) != {'role', 'content'} or
+                        item['role'] not in ('user', 'assistant') or not isinstance(item['content'], str) or
+                        utf16_units(item['content']) > 4096 for item in history)):
+                raise HTTPException(400, 'Invalid companion text or history')
         fields={k:body[k] for k in ('receipt_id','window_id','delivered_ids')}
         if metadata is not None:
             fields['observation']=metadata
@@ -59,13 +64,13 @@ def routes(settings, auth):
                 else:
                     raise Conflict('Delivery receipt already records a different acknowledgement')
             if companion_ack is not None:
-                from ..hook_companion import acknowledge_in_transaction
                 try:
                     companion_result = acknowledge_in_transaction(
-                        store.conn, companion_ack.get('receipt_id', ''), body['window_id'],
-                        companion_ack.get('delivered_ids', []), success=companion_ack.get('success') is True,
-                        query=companion_ack.get('query', ''), reply=companion_ack.get('reply', ''),
-                        history=companion_ack.get('history', []), database_path=str(settings.database))
+                        store.conn, companion_id, body['window_id'], ack_ids, success=success,
+                        query=query, query_hash=query_hash, reply=reply, history=history,
+                        database_path=str(settings.database))
+                except Conflict as error:
+                    raise HTTPException(409, str(error)) from None
                 except ValueError as error:
                     raise HTTPException(400, str(error)) from None
             store.conn.execute('INSERT OR IGNORE INTO host_deliveries(receipt_id,payload) VALUES (?,?)',(body['receipt_id'],payload))
@@ -75,7 +80,7 @@ def routes(settings, auth):
             background_tasks.add_task(after_reply, settings.database, body['window_id'], after['query'],
                                       after['reply'], after['history'], round_id=after.get('round'),
                                       recalled_ids=after.get('recalled_ids', []),
-                                      persona_round=after.get('persona_round'))
+                                      persona_round=after.get('persona_round'), allowed=after.get('allowed'))
         return {'status':'recorded','reported_by':'host','delivered_ids':body['delivered_ids'],
                 'receipt_id':body['receipt_id'], **({'observation_version':1} if metadata is not None else {}),
                 **({'companion_status': companion_result.get('status')} if companion_result else {})}

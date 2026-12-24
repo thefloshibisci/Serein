@@ -1,7 +1,10 @@
 """Bounded, host-reported diagnostics; never infer delivery from prepared candidates."""
 from datetime import datetime
+import re
 import math
 from fastapi import HTTPException
+from ..core.store import digest
+from ..hook_companion import utf16_units
 
 
 def observation(body):
@@ -15,7 +18,7 @@ def observation(body):
     require(all(isinstance(body.get(k), str) and 0 < len(body[k]) <= 250 for k in ('receipt_id','window_id')))
     def text(key, limit):
         value = raw.get(key, '')
-        require(isinstance(value, str) and len(value) <= limit)
+        require(isinstance(value, str) and utf16_units(value) <= limit)
         return value
     status = text('request_status', 32)
     require(status in ('completed', 'failed', 'interrupted', 'incomplete'))
@@ -47,8 +50,12 @@ def observation(body):
         raise HTTPException(400, 'Invalid observation timestamp')
     elapsed = raw.get('elapsed_ms', 0)
     require(type(elapsed) is int and 0 <= elapsed <= 86400000)
+    query = text('query', 2000)
+    query_hash = text('query_hash', 64)
+    require(not query_hash or re.fullmatch(r'[0-9a-f]{64}', query_hash) is not None)
+    require(not (query and query_hash) or digest(query.strip()) == query_hash)
     return {'version':1, 'client':'orangechat', 'request_status':status, 'recall_status':recall,
-            'created_at':timestamp, 'elapsed_ms':elapsed, 'query':text('query',2000),
+            'created_at':timestamp, 'elapsed_ms':elapsed, 'query':query, **({'query_hash':query_hash} if query_hash else {}),
             'route':text('route',120), 'reason':text('reason',240), 'candidates':prepared}
 
 
@@ -61,7 +68,7 @@ def project_observation(payload):
                or meta['recall_status'] not in ('ready','empty') else
                'injected' if ids else 'no_match' if meta['recall_status'] == 'empty' else 'skip')
     return {'observation_version':1, 'reported_by':'orangechat',
-            'created_at':meta['created_at'], 'query':meta['query'],
+            'created_at':meta['created_at'], 'query':meta['query'], 'query_hash':meta.get('query_hash', ''),
             'request_status':meta['request_status'], 'recall_status':meta['recall_status'],
             'elapsed_ms':meta['elapsed_ms'], 'gateway_memory_route':meta['route'],
             'gateway_memory_trigger':meta['reason'] or meta['recall_status'],

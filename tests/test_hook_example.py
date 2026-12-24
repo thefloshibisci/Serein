@@ -1,5 +1,6 @@
 """The public Hook example must distinguish prepared cards from actual delivery."""
 import io
+import hashlib
 import json
 import pytest
 
@@ -65,6 +66,52 @@ def test_example_prepares_once_and_acknowledges_only_after_host_success(monkeypa
     assert client.record_success(turn)["status"] == "recorded"
     assert calls[2][2] == {"receipt_id": turn.receipt_id, "window_id": "chat-001",
                            "delivered_ids": ["event:new"]}
+
+
+def test_companion_example_defaults_to_hash_only_ack_and_keeps_empty_memory_context(monkeypatch):
+    calls = []
+
+    def request(method, path, body=None):
+        calls.append((method, path, body))
+        if path == '/api/hook/recall':
+            return {'ok': True, 'memory_context': '', 'additional_context': 'combined fallback',
+                    'companion_context': 'Companion source', 'ambient_context': 'Time source',
+                    'companion_ids': ['memo:synthetic'], 'companion_receipt_id': 'companion:synthetic'}
+        return {'status': 'recorded'}
+
+    hook = SereinHook('https://serein.example', 'synthetic')
+    monkeypatch.setattr(hook, '_json', request)
+    turn = hook.prepare('chat', [{'role': 'user', 'content': ' question '}], companion=True, delivered_ids=[])
+    assert 'combined fallback' not in turn.messages[-1]['content']
+    assert turn.messages[-1]['content'].count('Companion source') == 1
+    assert 'companion_evaluation' not in calls[0][2]
+    hook.record_server_success(turn, reply='reply should remain local', history=[{'role': 'user', 'content': 'question'}])
+    ack = calls[-1][2]['companion_ack']
+    assert ack == {'receipt_id': 'companion:synthetic', 'success': True,
+                   'delivered_ids': ['memo:synthetic'],
+                   'query_hash': hashlib.sha256(b'question').hexdigest()}
+
+
+def test_companion_example_sends_evaluation_text_only_after_explicit_opt_in(monkeypatch):
+    calls = []
+
+    def request(method, path, body=None):
+        calls.append((method, path, body))
+        if path == '/api/hook/recall':
+            return {'ok': True, 'companion_receipt_id': 'companion:evaluate',
+                    'companion_ids': [], 'evaluation_required': True}
+        return {'status': 'recorded'}
+
+    hook = SereinHook('https://serein.example', 'synthetic')
+    monkeypatch.setattr(hook, '_json', request)
+    turn = hook.prepare('chat', [{'role': 'user', 'content': 'question'}],
+                        companion=True, companion_evaluation=True, delivered_ids=[])
+    assert calls[0][2]['companion_evaluation'] is True
+    hook.record_server_success(turn, reply='synthetic reply', history=[
+        {'role': 'user', 'content': 'question'}, {'role': 'assistant', 'content': 'synthetic reply'}])
+    ack = calls[-1][2]['companion_ack']
+    assert ack['query'] == 'question' and ack['reply'] == 'synthetic reply'
+    assert len(ack['history']) == 2 and ack['query_hash'] == turn.query_hash
 
 
 @pytest.mark.parametrize('success', [False, True])
@@ -161,3 +208,22 @@ def test_local_receipts_survive_restart_without_serein_history(hook_api, tmp_pat
         reopened.record_success(empty)
         reopened.record_success(empty)
     assert LocalDeliveries(path).recent_delivered_ids('chat-001') == []
+
+
+def test_companion_example_respects_local_consent_and_releases_terminal_failures(monkeypatch):
+    calls = []
+    def request(method, path, body=None):
+        calls.append(body)
+        if path == '/api/hook/recall':
+            return {'ok': True, 'companion_receipt_id': 'companion:test', 'evaluation_required': True}
+        return {'status':'recorded'}
+    hook = SereinHook('https://serein.example', 'synthetic')
+    monkeypatch.setattr(hook, '_json', request)
+    turn = hook.prepare('w', [{'role':'user', 'content':'query'}], companion=True,
+                        persona_via_upload=True, delivered_ids=[])
+    assert calls[0]['persona_via_upload'] is True
+    assert not turn.evaluation_required
+    hook.record_server_success(turn, finish_reason='tool_calls')
+    assert len(calls) == 1
+    hook.record_server_success(turn, finish_reason='interrupted')
+    assert calls[-1]['companion_ack'] == {'receipt_id':'companion:test','success':False,'delivered_ids':[]}

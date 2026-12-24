@@ -1,4 +1,5 @@
 import copy
+import hashlib
 import pytest
 from fastapi.testclient import TestClient
 from serein.api.http import create_app
@@ -82,6 +83,34 @@ def test_unapproved_fields_are_not_stored(client):
     payload['observation']['candidates'][0]['body']='secret'
     assert client.post('/v1/host/deliveries', json=payload).status_code == 200
     assert 'secret' not in client.get('/v1/host/deliveries').text
+
+
+def test_hash_only_observation_is_durable_without_raw_query(client):
+    raw_query = 'Synthetic private query'
+    query_hash = hashlib.sha256(raw_query.encode('utf-8')).hexdigest()
+    payload = receipt()
+    payload['observation']['query'] = ''
+    payload['observation']['query_hash'] = query_hash
+    assert client.post('/v1/host/deliveries', json=payload).status_code == 200
+    response = client.get('/v1/host/deliveries')
+    assert response.status_code == 200
+    assert response.json()['items'][0]['query'] == ''
+    assert response.json()['items'][0]['query_hash'] == query_hash
+    assert raw_query not in response.text
+
+
+@pytest.mark.parametrize('query_hash', ['x' * 64, 'A' * 64, '0' * 63])
+def test_invalid_observation_query_hash_is_rejected(client, query_hash):
+    payload = receipt()
+    payload['observation']['query'] = ''
+    payload['observation']['query_hash'] = query_hash
+    assert client.post('/v1/host/deliveries', json=payload).status_code == 400
+
+
+def test_observation_query_and_hash_must_match_when_both_are_sent(client):
+    payload = receipt()
+    payload['observation']['query_hash'] = hashlib.sha256(b'different').hexdigest()
+    assert client.post('/v1/host/deliveries', json=payload).status_code == 400
 
 
 @pytest.mark.parametrize('journal_mode', ['delete', 'wal'])

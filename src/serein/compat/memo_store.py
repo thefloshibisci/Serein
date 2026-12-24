@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import sqlite3
+import time
 import uuid
 from datetime import datetime, timedelta
 from typing import Any
@@ -206,6 +207,7 @@ class ReminderStore:
         round_id: int = 0,
         now: datetime | str | None = None,
         limit: int = 2,
+        fits=None,
     ) -> list[dict]:
         safe_now = self._coerce_now(now)
         self.archive_expired(now=safe_now)
@@ -217,16 +219,26 @@ class ReminderStore:
             for item in (channels or [safe_channel])
             if str(item or "").strip()
         ] or [safe_channel]
-        rows = self.list(status="active", limit=200, archive=False)
-        due_rows = [
-            row
-            for row in rows
-            if any(
-                self._row_is_due(row, session_id=safe_session, channel=item, round_id=safe_round, now=safe_now)
-                for item in safe_channels
-            )
-        ]
-        return due_rows[: max(0, min(10, int(limit or 2)))]
+        conn = self._connect()
+        try:
+            rows = conn.execute("""
+                SELECT * FROM reminders r WHERE status='active' AND (session_id='' OR session_id IS NULL OR session_id=?)
+                AND NOT EXISTS (SELECT 1 FROM companion_reminder_claims c
+                                WHERE c.reminder_id=r.id AND c.expires_at>?)
+                ORDER BY COALESCE(next_due_at, updated_at, created_at), created_at""", (safe_session, time.time()))
+            due = []
+            maximum = max(0, min(10, int(limit or 2)))
+            for row in rows:
+                if len(due) >= maximum:
+                    break
+                item = self._row_to_dict(row)
+                if any(self._row_is_due(item, session_id=safe_session, channel=channel,
+                                        round_id=safe_round, now=safe_now) for channel in safe_channels):
+                    if fits is None or fits(due, item):
+                        due.append(item)
+            return due
+        finally:
+            conn.close()
 
     def set_status(self, reminder_id: str, status: str, *, resolved_at: str | None = None) -> dict | None:
         safe_status = str(status or "").strip().lower()
@@ -327,7 +339,7 @@ class ReminderStore:
 
     def claim_due(self, items: list[dict], receipt_id: str, *, ttl_seconds: int = 900) -> list[dict]:
         """Atomically reserve due reminders for one Hook turn before rendering them."""
-        now = int(__import__("time").time())
+        now = int(time.time())
         conn = self._connect()
         try:
             with conn:
@@ -363,7 +375,8 @@ class ReminderStore:
         finally:
             conn.close()
 
-    def mark_in_transaction(self, conn, reminder_id, round_id, reminded_at=None, *, expected_version=None):
+    def mark_in_transaction(self, conn, reminder_id, round_id, reminded_at=None, *, expected_version=None,
+                            expected_claim_receipt_id=None):
         """Use the caller's transaction so delivery and memo counts commit together."""
         now = reminded_at or now_iso()
         now_dt = self._coerce_now(now)
@@ -371,6 +384,13 @@ class ReminderStore:
         if not row:
             return None
         item = self._row_to_dict(row)
+        if expected_claim_receipt_id is not None:
+            claim = conn.execute(
+                "SELECT receipt_id,expires_at FROM companion_reminder_claims WHERE reminder_id=?",
+                (str(reminder_id or ""),),
+            ).fetchone()
+            if not claim or claim["receipt_id"] != str(expected_claim_receipt_id) or claim["expires_at"] <= int(time.time()):
+                return None
         if expected_version is not None:
             from ..core.store import digest, encode
             if item.get("status") != "active" or digest(encode(item)) != expected_version:
@@ -382,7 +402,11 @@ class ReminderStore:
         next_status, resolved_at = "active", None
         if self._should_archive_after_reminder(item, next_count=next_count, next_due=next_due, now=now_dt):
             next_status, resolved_at = "archived", now
-        conn.execute("DELETE FROM companion_reminder_claims WHERE reminder_id=?", (str(reminder_id or ""),))
+        if expected_claim_receipt_id is None:
+            conn.execute("DELETE FROM companion_reminder_claims WHERE reminder_id=?", (str(reminder_id or ""),))
+        else:
+            conn.execute("DELETE FROM companion_reminder_claims WHERE reminder_id=? AND receipt_id=?",
+                         (str(reminder_id or ""), str(expected_claim_receipt_id)))
         conn.execute("""UPDATE reminders SET last_reminded_at=?, last_reminded_round=?,
             reminder_count=reminder_count+1, daily_reminder_date=?, daily_reminder_count=?,
             next_due_at=?, status=?, resolved_at=?, updated_at=? WHERE id=?""",
