@@ -515,7 +515,9 @@ def test_window_fallback_memory_and_optional_feature_rounds(deployment, monkeypa
     monkeypatch.setattr('serein.application.Services.recall', lambda *args, **kwargs:
         {'context': 'Synthetic source', 'selected_refs': ['scene:fixture']})
     observed = []
-    async def prepare(database, window_id, query, messages):
+    async def prepare(database, window_id, query, messages, *, turn_id):
+        from serein.chat_archive import prepare_turn
+        assert turn_id == prepare_turn(expected, messages)['key']
         observed.append(window_id)
         return '', {'round': current_round(database, window_id) + 1, 'memo_ids': []}
     async def after_reply(*args, **kwargs):

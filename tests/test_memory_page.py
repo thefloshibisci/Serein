@@ -83,7 +83,8 @@ def test_filtered_scene_keeps_related_navigation(live):
 
 def test_same_day_scenes_use_recorded_time_before_paging(live):
     settings, client = live
-    with Store(settings.database) as store, store.transaction():
+    # The live fixture runs background writers while this batch is seeded.
+    with Store(settings.database) as store, store.transaction(immediate=True):
         for n in range(51):
             store.create(f'scene_{50-n:03}', 'scene', 'Time', 'Synthetic',
                          metadata={'date': '2026-01-02', 'created': f'2026-01-02T04:{n:02}:00Z'})
