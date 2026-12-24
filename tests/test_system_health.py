@@ -175,3 +175,15 @@ def test_health_only_on_live_mcp_and_obeys_allowlist(database, writable, selecte
     if not allowed:
         with pytest.raises(Exception, match='Unknown tool'):
             asyncio.run(server.call_tool('system_health', {}))
+
+
+def test_health_distinguishes_a_missed_day_from_a_first_run(database):
+    with Store(database) as store:
+        store.conn.execute("INSERT INTO pipeline_schedule VALUES ('2026-12-22',1)")
+    assert system_health(database, now=MORNING) == 'Serein · 需关注 · 昨日和今日均无结算记录（逾期≥24h）'
+    with Store(database) as store:
+        _save(store.conn, 'work:pipeline', status='awaiting_agent', updated_at=CUTOFF.timestamp())
+    assert system_health(database, now=MORNING) == 'Serein · 需关注 · 等待 Agent（逾期≥24h）'
+    with Store(database) as store:
+        _save(store.conn, 'work:pipeline', status='paused', updated_at=CUTOFF.timestamp())
+    assert system_health(database, now=MORNING) == 'Serein · 整理已暂停'
