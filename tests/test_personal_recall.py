@@ -87,20 +87,21 @@ def birthday_recall(tmp_path, monkeypatch):
         conn.execute("INSERT INTO vectors VALUES ('user_birthday','[1,0]',2)")
     embedded, ranked = [], []
 
-    class Embedding:
-        def __init__(self, *args, **kwargs):
-            pass
+    from serein.adapters.embedding import EmbeddingClient
 
-        def query(self, text, *, client=None):
-            embedded.append(text)
-            return {'query': text, 'profile': profile, 'embedding': [1, 0]}
+    def fake_query(self, text, *, client=None):
+        embedded.append(text)
+        return {'query': text, 'profile': profile, 'embedding': [1, 0]}
 
     def rank(query, documents):
         ranked.append((query, documents))
         target = 'assistant_birthday' if any(term in query for term in ('Orion的生日', 'Orion生日')) else 'user_birthday'
         return {row['ref']: .9 if row['ref'] == 'scene:' + target else .1 for row in documents}
 
-    monkeypatch.setattr('serein.adapters.embedding.EmbeddingClient', Embedding)
+    # Publication can import the class during this test. Patch methods on
+    # the original class so previously imported references are restored too.
+    monkeypatch.setattr(EmbeddingClient, '__init__', lambda self, *args, **kwargs: None)
+    monkeypatch.setattr(EmbeddingClient, 'query', fake_query)
     monkeypatch.setattr('serein.recall.routing.route_query', lambda *args, **kwargs: {
         'route': 'present_chitchat', 'action': 'recall', 'reason': 'uncertain_route',
         'scores': [{'name': 'present_chitchat', 'action': 'skip', 'score': .47, 'threshold': .6}],
