@@ -20,9 +20,10 @@ MORNING_EVENING_SLOTS = ((6, 0), (20, 0))
 class ReminderStore:
     """Standalone active reminders, separate from memory buckets and embeddings."""
 
-    def __init__(self, config):
+    def __init__(self, config, *, initialize=True):
         self.db_path = str(config['serein_database'])
-        self._init_db()
+        if initialize:
+            self._init_db()
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.db_path, timeout=5.0)
@@ -74,6 +75,9 @@ class ReminderStore:
         )
         conn.execute("CREATE INDEX IF NOT EXISTS idx_reminders_status_due ON reminders(status, next_due_at)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_reminders_scope ON reminders(channel, session_id)")
+        conn.execute("""CREATE TABLE IF NOT EXISTS companion_reminder_claims (
+            reminder_id TEXT PRIMARY KEY, receipt_id TEXT NOT NULL, expires_at INTEGER NOT NULL
+        )""")
         conn.commit()
         conn.close()
 
@@ -321,6 +325,30 @@ class ReminderStore:
         finally:
             conn.close()
 
+    def claim_due(self, items: list[dict], receipt_id: str, *, ttl_seconds: int = 900) -> list[dict]:
+        """Atomically reserve due reminders for one Hook turn before rendering them."""
+        now = int(__import__("time").time())
+        conn = self._connect()
+        try:
+            with conn:
+                selected = []
+                for item in items:
+                    key = str(item.get("id") or "")
+                    conn.execute("DELETE FROM companion_reminder_claims WHERE reminder_id=? AND expires_at<=?", (key, now))
+                    inserted = conn.execute(
+                        "INSERT OR IGNORE INTO companion_reminder_claims(reminder_id,receipt_id,expires_at) VALUES (?,?,?)",
+                        (key, receipt_id, now + max(60, int(ttl_seconds))),
+                    ).rowcount
+                    if inserted:
+                        selected.append(item)
+                return selected
+        finally:
+            conn.close()
+
+    @staticmethod
+    def release_claims_in_transaction(conn, receipt_id: str) -> None:
+        conn.execute("DELETE FROM companion_reminder_claims WHERE receipt_id=?", (str(receipt_id),))
+
     def mark_reminded(
         self,
         reminder_id: str,
@@ -328,55 +356,40 @@ class ReminderStore:
         round_id: int = 0,
         reminded_at: str | None = None,
     ) -> dict | None:
-        item = self.get(reminder_id)
-        if not item:
-            return None
-        now = reminded_at or now_iso()
-        now_dt = self._coerce_now(now)
-        next_due = self._next_due_after_reminder(item, now)
-        next_count = int(item.get("reminder_count") or 0) + 1
-        day_key = now_dt.date().isoformat()
-        if str(item.get("daily_reminder_date") or "") == day_key:
-            daily_count = int(item.get("daily_reminder_count") or 0) + 1
-        else:
-            daily_count = 1
-        next_status = "active"
-        resolved_at = None
-        if self._should_archive_after_reminder(item, next_count=next_count, next_due=next_due, now=now_dt):
-            next_status = "archived"
-            resolved_at = now
         conn = self._connect()
         try:
             with conn:
-                conn.execute(
-                    """
-                    UPDATE reminders
-                    SET last_reminded_at = ?,
-                        last_reminded_round = ?,
-                        reminder_count = reminder_count + 1,
-                        daily_reminder_date = ?,
-                        daily_reminder_count = ?,
-                        next_due_at = ?,
-                        status = ?,
-                        resolved_at = ?,
-                        updated_at = ?
-                    WHERE id = ?
-                    """,
-                    (
-                        now,
-                        max(0, int(round_id or 0)),
-                        day_key,
-                        daily_count,
-                        next_due,
-                        next_status,
-                        resolved_at,
-                        now,
-                        str(reminder_id or ""),
-                    ),
-                )
-            return self.get(reminder_id)
+                return self.mark_in_transaction(conn, reminder_id, round_id, reminded_at)
         finally:
             conn.close()
+
+    def mark_in_transaction(self, conn, reminder_id, round_id, reminded_at=None, *, expected_version=None):
+        """Use the caller's transaction so delivery and memo counts commit together."""
+        now = reminded_at or now_iso()
+        now_dt = self._coerce_now(now)
+        row = conn.execute("SELECT * FROM reminders WHERE id=?", (str(reminder_id or ""),)).fetchone()
+        if not row:
+            return None
+        item = self._row_to_dict(row)
+        if expected_version is not None:
+            from ..core.store import digest, encode
+            if item.get("status") != "active" or digest(encode(item)) != expected_version:
+                return None
+        next_due = self._next_due_after_reminder(item, now)
+        next_count = int(item.get("reminder_count") or 0) + 1
+        day_key = now_dt.date().isoformat()
+        daily_count = int(item.get("daily_reminder_count") or 0) + 1 if str(item.get("daily_reminder_date") or "") == day_key else 1
+        next_status, resolved_at = "active", None
+        if self._should_archive_after_reminder(item, next_count=next_count, next_due=next_due, now=now_dt):
+            next_status, resolved_at = "archived", now
+        conn.execute("DELETE FROM companion_reminder_claims WHERE reminder_id=?", (str(reminder_id or ""),))
+        conn.execute("""UPDATE reminders SET last_reminded_at=?, last_reminded_round=?,
+            reminder_count=reminder_count+1, daily_reminder_date=?, daily_reminder_count=?,
+            next_due_at=?, status=?, resolved_at=?, updated_at=? WHERE id=?""",
+            (now, max(0, int(round_id or 0)), day_key, daily_count, next_due,
+             next_status, resolved_at, now, str(reminder_id or "")))
+        row = conn.execute("SELECT * FROM reminders WHERE id=?", (str(reminder_id or ""),)).fetchone()
+        return self._row_to_dict(row) if row else None
 
     def archive_expired(self, *, now: datetime | str | None = None) -> list[str]:
         safe_now = self._coerce_now(now)

@@ -1,6 +1,6 @@
 """Host-owned delivery acknowledgements and archive-backed evidence selection."""
 import json
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, BackgroundTasks, HTTPException, Query
 from ..core.store import Store, encode, Conflict
 from ..compat.raw_archive import raw_archive
 from .host_observation import observation, project_observation
@@ -13,12 +13,35 @@ def routes(settings, auth):
             '(id INTEGER PRIMARY KEY, receipt_id TEXT UNIQUE NOT NULL, payload TEXT NOT NULL)')
 
     @router.post('/v1/host/deliveries')
-    def delivered(body:dict):
+    def delivered(body:dict, background_tasks: BackgroundTasks):
         if not body.get('receipt_id') or not body.get('window_id') or not isinstance(body.get('delivered_ids'),list):
             raise HTTPException(400,'receipt_id, window_id and actually delivered_ids are required')
         if len(body['delivered_ids'])>500 or any(not isinstance(k,str) for k in body['delivered_ids']):
             raise HTTPException(400,'Invalid delivery IDs')
         metadata=observation(body)
+        companion_result = None
+        companion_ack = body.get('companion_ack')
+        if companion_ack is not None:
+            if not isinstance(companion_ack, dict):
+                raise HTTPException(400, 'Invalid companion acknowledgement')
+            from ..hook_companion import acknowledge_in_transaction
+            try:
+                ack_ids = companion_ack.get('delivered_ids', [])
+                success = companion_ack.get('success') is True
+                if not isinstance(ack_ids, list) or len(ack_ids) > 8 or any(not isinstance(item, str) for item in ack_ids):
+                    raise ValueError('Invalid companion IDs')
+                query = companion_ack.get('query', '')
+                reply = companion_ack.get('reply', '')
+                history = companion_ack.get('history', [])
+                if not all(isinstance(value, str) for value in (query, reply)) or not isinstance(history, list):
+                    raise ValueError('Invalid companion text')
+                if len(query) > 20000 or len(reply) > 20000 or len(history) > 16 or any(
+                    not isinstance(item, dict) or set(item) != {'role', 'content'} or
+                    item['role'] not in ('user', 'assistant') or not isinstance(item['content'], str) or
+                    len(item['content']) > 4096 for item in history):
+                    raise ValueError('Invalid companion history')
+            except ValueError as error:
+                raise HTTPException(400, str(error)) from None
         fields={k:body[k] for k in ('receipt_id','window_id','delivered_ids')}
         if metadata is not None:
             fields['observation']=metadata
@@ -35,9 +58,27 @@ def routes(settings, auth):
                     store.conn.execute('UPDATE host_deliveries SET payload=? WHERE receipt_id=?',(payload,body['receipt_id']))
                 else:
                     raise Conflict('Delivery receipt already records a different acknowledgement')
+            if companion_ack is not None:
+                from ..hook_companion import acknowledge_in_transaction
+                try:
+                    companion_result = acknowledge_in_transaction(
+                        store.conn, companion_ack.get('receipt_id', ''), body['window_id'],
+                        companion_ack.get('delivered_ids', []), success=companion_ack.get('success') is True,
+                        query=companion_ack.get('query', ''), reply=companion_ack.get('reply', ''),
+                        history=companion_ack.get('history', []), database_path=str(settings.database))
+                except ValueError as error:
+                    raise HTTPException(400, str(error)) from None
             store.conn.execute('INSERT OR IGNORE INTO host_deliveries(receipt_id,payload) VALUES (?,?)',(body['receipt_id'],payload))
+        if companion_result and companion_result.get('after_reply'):
+            after = companion_result['after_reply']
+            from ..chat_features import after_reply
+            background_tasks.add_task(after_reply, settings.database, body['window_id'], after['query'],
+                                      after['reply'], after['history'], round_id=after.get('round'),
+                                      recalled_ids=after.get('recalled_ids', []),
+                                      persona_round=after.get('persona_round'))
         return {'status':'recorded','reported_by':'host','delivered_ids':body['delivered_ids'],
-                'receipt_id':body['receipt_id'], **({'observation_version':1} if metadata is not None else {})}
+                'receipt_id':body['receipt_id'], **({'observation_version':1} if metadata is not None else {}),
+                **({'companion_status': companion_result.get('status')} if companion_result else {})}
 
     @router.get('/v1/host/deliveries')
     def history(limit:int=Query(80,ge=1,le=200),before_id:int=0,

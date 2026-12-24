@@ -63,7 +63,7 @@ def _recent_hints(database, session, text, now):
 
 def routes(services,auth):
     router=APIRouter(dependencies=auth)
-
+    database=getattr(getattr(services,'_settings',None),'database',None)
     @router.get('/api/gateway-injections')
     def history(session_id:str='',limit:int=20,before_id:int=0,review_ids:str='',include_context:bool=False,
                 after_id:int | None=None):
@@ -145,11 +145,80 @@ def routes(services,auth):
             'routes':route.get('scores',[])},'pre_candidate_gate':result.get('pre_candidate_gate'),
             'surface_reranker_gate':result.get('surface_reranker_gate')}
         typed={key:value for key,value in result.items() if key not in ('context','full_additional_context','additional_context','pools','cards')}
-        return {'ok':True,'query':query,'session_id':str(body.get('session_id') or 'hook'),
+        response = {'ok':True,'query':query,'session_id':str(body.get('session_id') or 'hook'),
             'cards':cards,'notes':cards,'recalled_ids':result['selected_refs'],
             'preferences':result.get('preferences',[]),
+            'memory_context':GatewayService._render_hook_recall_full_additional_context(context),
             'additional_context':GatewayService._render_hook_recall_full_additional_context(context),
             'debug':{'mode':'full_gateway','semantic_recall_debug':semantic,'typed_event_scene_live':typed,
                      'recalled_bucket_ids':result['selected_refs'],'records_injections':False},'injected':False}
 
+        if body.get('companion') is True and not simulation:
+            if not isinstance(body.get('session_id'), str) or not body['session_id'].strip():
+                raise HTTPException(400, 'Stable session_id required')
+            prepare_features(database, response, persona_via_upload=body.get('persona_via_upload') is True)
+        return response
+
     return router
+
+
+COMPANION_KEYS = ('memos', 'dream_morning', 'persona', 'anti_retreat')
+RECEIPT_TTL = 86400
+
+
+
+def prepare_features(database, response, *, persona_via_upload=False):
+    from ..chat_features import prepare_context
+    from ..core.store import digest
+    from ..deployment import read_settings
+    from ..hook_companion import new_receipt_id, save_receipt
+    from .chat import current_time_context
+    state = read_settings(database)
+    flags = state['features']
+    parts = []
+    ambient = ''
+    if response.get('additional_context'):
+        parts.append(response['additional_context'])
+    if flags['current_time']:
+        ambient = current_time_context(state['clock']['timezone'])
+        parts.append(ambient)
+    keys = ('memos', 'dream_morning', 'persona', 'anti_retreat')
+    enabled = {key: bool(flags.get(key)) for key in keys}
+    if persona_via_upload:
+        enabled['persona'] = False
+    needs_receipt = any(enabled.values())
+    receipt_id = new_receipt_id() if needs_receipt else ''
+    window = response['session_id']
+    receipt = {'memo_ids': [], 'companion_ids': [], 'round': 0, 'features': enabled,
+               'selected': response.get('recalled_ids', []) if response.get('additional_context') else [],
+               'query_hash': digest(response['query'])}
+    feature_text = ''
+    if needs_receipt:
+        feature_text, prepared = prepare_context(database, window, response['query'], state,
+                                                 companion_receipt_id=receipt_id)
+        receipt.update(prepared)
+        receipt.pop('user_query', None)
+        receipt['features'] = enabled
+        receipt['selected'] = response.get('recalled_ids', []) if response.get('additional_context') else []
+        receipt['query_hash'] = digest(response['query'])
+        save_receipt(database, receipt_id, window, receipt)
+    if feature_text:
+        parts.append(feature_text)
+    combined = '\n\n'.join(part for part in parts if part)
+    # Android bounds the whole source-material block. Fail closed rather than
+    # acknowledging a block that the host may truncate before model dispatch.
+    if len(combined) > 11500:
+        if feature_text:
+            parts = [part for part in parts if part != feature_text]
+            combined = '\n\n'.join(part for part in parts if part)
+            # Release the claims by recording a failed, empty ACK internally.
+            from ..hook_companion import acknowledge
+            acknowledge(database, receipt_id, window, [], success=False)
+            receipt_id = ''
+            feature_text = ''
+    response['additional_context'] = combined
+    response['companion_context'] = feature_text
+    response['ambient_context'] = ambient
+    response['companion_ids'] = receipt.get('companion_ids', []) if receipt_id else []
+    response['companion_receipt_id'] = receipt_id
+    response['companion_ids'] = receipt.get('companion_ids', []) if receipt_id else []

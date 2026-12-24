@@ -7,7 +7,7 @@ from uuid import uuid4
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 from .deployment import read_settings, task_model, feature_enabled
-from .core.store import Store, encode
+from .core.store import Store, digest, encode
 from .chat_context import ClientContext
 
 
@@ -74,18 +74,32 @@ def morning_dream(database, state, at=None):
 
 
 async def prepare(database, window_id, query, messages):
-    state = read_settings(database)
+    return prepare_context(database, window_id, query, read_settings(database))
+
+
+def prepare_context(database, window_id, query, state, *, companion_receipt_id=""):
     features = state['features']
     parts, receipt = [], {'memo_ids':[],'round':current_round(database,window_id)+1,'user_query':query}
+    receipt['companion_receipt_id'] = companion_receipt_id
     if features['dream_morning']:
         text, dream_receipt = morning_dream(database, state)
+        if text and companion_receipt_id and dream_receipt.get('dream_id'):
+            from .hook_companion import claim_dream
+            if not claim_dream(database, dream_receipt['dream_id'], companion_receipt_id):
+                text, dream_receipt = '', {'dream_morning_day': dream_receipt.get('dream_morning_day', '')}
         if text: parts.append(text)
         receipt.update(dream_receipt)
+        if receipt.get('dream_id'):
+            receipt.setdefault('companion_ids', []).append('dream:' + str(receipt['dream_id']))
     if features['memos']:
         from .compat.memo_store import ReminderStore
         memos = ReminderStore({'serein_database':database})
         due = memos.due(session_id=window_id,channels=['gateway','session'],round_id=receipt['round'])
+        if companion_receipt_id:
+            due = memos.claim_due(due, companion_receipt_id)
         receipt['memo_ids'] = [item['id'] for item in due]
+        receipt['memo_versions'] = {item['id']: digest(encode(item)) for item in due}
+        receipt.setdefault('companion_ids', []).extend('memo:' + str(item['id']) for item in due)
         if due:
             parts.append('备忘 · 留给未来的话（原文资料）：\n'+json.dumps(
                 [{'memo_id':item['id'],'title':item['title'],'content':item['content']} for item in due],ensure_ascii=False))
@@ -96,53 +110,76 @@ async def prepare(database, window_id, query, messages):
         if pending.get('round')==receipt['round'] and time.time()-pending.get('created_at',0)<600:
             parts.append(pending['nudge'])
             receipt['anti_retreat_id']=pending['id']
+            receipt.setdefault('companion_ids', []).append('anti_retreat:' + str(pending['id']))
     return '\n\n'.join(part for part in parts if part), receipt
 
 
-def delivered(database, window_id, receipt):
-    if feature_enabled(database,'memos'):
+def delivered(database, window_id, receipt, delivered_ids=None):
+    features = read_settings(database)['features']
+    with Store(database) as store, store.transaction(immediate=True):
+        apply_delivery(store, window_id, receipt, features, delivered_ids=delivered_ids)
+
+
+def apply_delivery(store, window_id, receipt, features, delivered_ids=None):
+    """Caller owns the write transaction; companion IDs limit which blocks are consumed."""
+    delivered = None if delivered_ids is None else {str(item) for item in delivered_ids}
+    consumed = set()
+    if features['memos'] and receipt.get('memo_ids'):
         from .compat.memo_store import ReminderStore
-        memos = ReminderStore({'serein_database':database})
-        for key in receipt.get('memo_ids',[]):
-            memos.mark_reminded(key,round_id=receipt['round'])
-    with Store(database) as store,store.transaction(immediate=True):
-        if receipt.get('dream_morning_day') and feature_enabled(database,'dream_morning'):
-            day = receipt['dream_morning_day']
-            saved = store.conn.execute("SELECT value_json FROM background_state WHERE name='dream_morning_day'").fetchone()
-            if not saved or json.loads(saved[0]) != day:
-                from .compat.dreams import Dreams
-                from .core.store import now
-                key = receipt.get('dream_id')
-                row = store.conn.execute("SELECT * FROM historical_works WHERE id=? AND kind='dream' AND id NOT IN (SELECT document_id FROM deletions)", (key,)).fetchone() if key else None
-                if row:
-                    meta = json.loads(row['metadata_json'])
-                    if not meta.get('surfaced'):
-                        meta.update(surfaced=True, surfaced_at=now())
-                        Dreams.save_record(store, meta, row['body_md'])
-                        Dreams.log_event(store,'surfaced',{'dream_id':key,'generated_at':meta.get('generated_at'),'surfaced_at':meta['surfaced_at'],'reason':'morning'})
-                store.conn.execute('INSERT INTO background_state VALUES (?,?) ON CONFLICT(name) DO UPDATE SET value_json=excluded.value_json', ('dream_morning_day',encode(day)))
-        row=store.conn.execute('SELECT value_json FROM background_state WHERE name=?',('anti_retreat:'+window_id,)).fetchone()
-        if row:
-            saved=json.loads(row[0]);pending=saved.get('pending',{})
-            if receipt.get('anti_retreat_id') and pending.get('id')==receipt['anti_retreat_id']:
+        memos = ReminderStore({'serein_database':store.path}, initialize=False)
+        for key in receipt['memo_ids']:
+            if delivered is not None and 'memo:' + str(key) not in delivered:
+                continue
+            row = store.conn.execute('SELECT status FROM reminders WHERE id=?', (key,)).fetchone()
+            if row and row[0] == 'active':
+                marked = memos.mark_in_transaction(store.conn, key, receipt['round'], expected_version=receipt.get('memo_versions', {}).get(key))
+                if marked is not None:
+                    consumed.add('memo:' + str(key))
+    if receipt.get('dream_morning_day') and features['dream_morning'] and (delivered is None or 'dream:' + str(receipt.get('dream_id')) in delivered):
+        day = receipt['dream_morning_day']
+        saved = store.conn.execute("SELECT value_json FROM background_state WHERE name='dream_morning_day'").fetchone()
+        if not saved or json.loads(saved[0]) < day:
+            from .compat.dreams import Dreams
+            from .core.store import now
+            key = receipt.get('dream_id')
+            row = store.conn.execute("SELECT * FROM historical_works WHERE id=? AND kind='dream' AND id NOT IN (SELECT document_id FROM deletions)", (key,)).fetchone() if key else None
+            if row:
+                meta = json.loads(row['metadata_json'])
+                if not meta.get('surfaced'):
+                    meta.update(surfaced=True, surfaced_at=now())
+                    Dreams.save_record(store, meta, row['body_md'])
+                    Dreams.log_event(store,'surfaced',{'dream_id':key,'generated_at':meta.get('generated_at'),'surfaced_at':meta['surfaced_at'],'reason':'morning'})
+            store.conn.execute('INSERT INTO background_state VALUES (?,?) ON CONFLICT(name) DO UPDATE SET value_json=excluded.value_json', ('dream_morning_day',encode(day)))
+            if key:
+                consumed.add('dream:' + str(key))
+    row=store.conn.execute('SELECT value_json FROM background_state WHERE name=?',('anti_retreat:'+window_id,)).fetchone()
+    if row:
+        saved=json.loads(row[0]);pending=saved.get('pending',{})
+        if receipt.get('anti_retreat_id'):
+            if (delivered is None or 'anti_retreat:' + str(receipt.get('anti_retreat_id')) in delivered) and pending.get('id')==receipt['anti_retreat_id']:
                 saved.update(last_round=receipt['round'],last_at=time.time(),pending={})
-            elif pending.get('round',0)<=receipt['round']:
-                saved['pending']={}
-            store.conn.execute('UPDATE background_state SET value_json=? WHERE name=?',(encode(saved),'anti_retreat:'+window_id))
-        if feature_enabled(database, 'persona'):
-            row = store.conn.execute("SELECT value_json FROM background_state WHERE name='persona_gateway_round'").fetchone()
-            baseline = json.loads(row[0]) if row else store.conn.execute(
-                "SELECT COALESCE(MAX(CAST(value_json AS INTEGER)), 0) FROM background_state "
-                "WHERE name GLOB 'feature_round:*' OR name GLOB 'memo_round:*'").fetchone()[0]
-            receipt['persona_round'] = baseline + 1
-            store.conn.execute('INSERT OR REPLACE INTO background_state VALUES (?,?)',
-                               ('persona_gateway_round', encode(receipt['persona_round'])))
-        store.conn.execute('INSERT INTO background_state VALUES (?,?) ON CONFLICT(name) DO UPDATE SET value_json=excluded.value_json',
-            ('feature_round:'+window_id,encode(receipt.get('round',0))))
+                consumed.add('anti_retreat:' + str(receipt.get('anti_retreat_id')))
+        elif delivered is None and pending.get('round',0)<=receipt['round']:
+            saved['pending']={}
+        store.conn.execute('UPDATE background_state SET value_json=? WHERE name=?',(encode(saved),'anti_retreat:'+window_id))
+    if features['persona']:
+        row = store.conn.execute("SELECT value_json FROM background_state WHERE name='persona_gateway_round'").fetchone()
+        baseline = json.loads(row[0]) if row else store.conn.execute(
+            "SELECT COALESCE(MAX(CAST(value_json AS INTEGER)), 0) FROM background_state "
+            "WHERE name GLOB 'feature_round:*' OR name GLOB 'memo_round:*'").fetchone()[0]
+        receipt['persona_round'] = baseline + 1
+        store.conn.execute('INSERT OR REPLACE INTO background_state VALUES (?,?)',
+                           ('persona_gateway_round', encode(receipt['persona_round'])))
+    store.conn.execute('INSERT INTO background_state VALUES (?,?) ON CONFLICT(name) DO UPDATE SET value_json=excluded.value_json',
+        ('feature_round:'+window_id,encode(receipt.get('round',0))))
+    return consumed
 
 
-async def after_reply(database, window_id, query, message, messages, round_id=None, recalled_ids=None, *, persona_round=None):
+async def after_reply(database, window_id, query, message, messages, round_id=None, recalled_ids=None, *, persona_round=None, allowed=None):
     state = read_settings(database)
+    if allowed is not None:
+        for name in ("persona", "anti_retreat"):
+            state["features"][name] = state["features"][name] and allowed[name]
     async def evaluate_persona():
         engine=persona_engine(database,'persona',state)
         if persona_round is None or persona_round % engine.evaluation_interval_rounds == 0:

@@ -73,3 +73,24 @@ Passage 的原文位置覆盖、Embedding 的字符预算、Reranker 的字符�
 接入自托管 Embedding / Reranker 时，应核对模型的实际 token 上限及服务端截断行为，连同标题、instruction、查询和特殊 token 一起检查真实输入。这里不提供尚未实现的 tokenizer 配置参数。需要按 token 分段并重排原文命中片段的支持仍待补齐，不能用“字符覆盖完整”作为模型输入完整的证明。Hook 输出另受 `max_chars`（每卡正文）和 `max_context_chars`（总上下文）的字符限制；它们也不控制 Embedding / Reranker 的 token 窗口。
 
 Hook 只返回记忆候选和上下文，**不代替聊天网关调用模型，也不会自动归档宿主对话**。想让这些聊天进入原话档案并参与 Event 整理，还需通过[对话导入](file-imports.md)等独立途径提供用户与助手消息；本示例不代替原话接入。仅连接 MCP 也不会自动完成上述流程。
+
+## 可选：直连模型的陪伴上下文
+
+默认 Hook 仍只做记忆召回。宿主在新用户轮增加 `companion: true`，并传稳定的 `session_id`；Android 宿主通过设置显式开启此选项。赛壬会把当前时间、晨间梦境、备忘和防撤退提示作为独立的 source material 块返回。没有记忆命中时，这些块也能正常出现。
+
+```python
+turn = hook.prepare(window, messages, companion=True,
+                    delivered_ids=deliveries.recent_delivered_ids(window))
+# 把 turn.messages 实际交给模型；工具续轮沿用这份 turn，不重新 prepare。
+reply = existing_model_call(turn.messages)
+# 完整 stop 回复后，用同一个接口一次性确认记忆和陪伴块。
+hook.record_server_success(turn, reply=reply, history=messages)
+```
+
+宿主只在完整最终回复、没有剩余工具调用时确认。中断、失败、截断和工具中间轮不确认；失败会释放本轮占用的备忘/梦境 claim。使用 `LocalDeliveries` 时先调用 `deliveries.record_success(turn)`，再调用 `hook.acknowledge_companion(turn, reply=reply, history=messages)`；该确认不把记忆 ID写进赛壬的服务器冷却历史。使用服务器冷却时改用 `hook.record_server_success(...)`。`delivered_ids` 只放实际送入模型的记忆 ID；陪伴块使用服务端签发的 `companion_ids`，宿主不要自行伪造。相同成功请求重试返回 `duplicate`。陪伴成功确认只保存去重所需的哈希，不保存回复正文和历史；心绪/防撤退评估在确认后尽力后台运行。
+
+服务端会校验准备时的用户话语摘要和备忘版本。宿主若编辑了备忘或把另一轮的 query 填进确认，确认会失败而不会消费旧资料。现有 `/v1/host/deliveries` 仍兼容旧宿主的记忆观测格式；陪伴确认作为同一请求的 `companion_ack` 字段传递，不再使用独立的 `feature-success` 接口。
+
+如果宿主同时开启“上传新聊天”，它可以把 `persona_via_upload` 传给 Hook，让本轮不再重复走 Hook 心绪评估；不要让两个来源同时评估同一轮。原文上传和陪伴确认的顺序不要求固定，但只应选择一个心绪来源。
+
+图片识别、resume、Operit 专属上下文、网关内部工具缓存和模型调用仍不由 Hook 自动复制。上下文长度超过宿主预算时，服务端会放弃陪伴块并释放 claim，不会宣称已经交付。
