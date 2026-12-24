@@ -391,7 +391,8 @@ def _recovery_scope(store, batch_id):
         raise Conflict('本批原话编号不完整，不能继续操作')
     for unit in p.dialogue_units(routing):
         ids = {m['id'] for m in unit}
-        if ids & stable_ids and (not ids.issubset(stable_ids) or not p.dialogue_unit_is_complete(unit)):
+        standalone=ids.issubset(data.get('unanswered_user_ids',())) and all(m['role']=='user' for m in unit)
+        if ids & stable_ids and (not ids.issubset(stable_ids) or not (standalone or p.dialogue_unit_is_complete(unit))):
             raise Conflict('本批范围不包含完整问答，不能跳过或拆分')
     for frozen in routing:
         row = store.conn.execute('SELECT * FROM raw_events WHERE id=?', (frozen['id'],)).fetchone()
@@ -416,7 +417,8 @@ def _recovery_chunks(data, max_chars):
     for index, chunk in enumerate(chunks):
         if index+1 < len(chunks):
             following = p.dialogue_units(chunks[index+1])[0]
-            if not p.dialogue_unit_is_complete(following):
+            if not p.dialogue_unit_is_complete(following) and not all(
+                    m['id'] in data.get('unanswered_user_ids',()) for m in following):
                 chunk = [*chunk, *following]
         stable = [m for m in chunk if m['id'] in stable_ids]
         if stable:
@@ -541,7 +543,7 @@ def _rebuild(database, batch_id, *, recovery_action=None, max_input_chars=None, 
         # Retain only the original pre-routing input, never old ownership/plans.
         fresh = {key: deepcopy(data[key]) for key in ('contract', 'runtime_revision', 'input_policy', 'messages', 'parked',
                  'routing_messages', 'tracks', 'scope', 'source', 'recent', 'day', 'recovery_downgrade', 'recovery_path',
-                 'isolation_detached_from') if key in data}
+                 'isolation_detached_from','unanswered_user_ids') if key in data}
         fresh['contract'] = p.CONTRACT
         fresh['runtime_revision'] = p.runtime_revision()
         # Explicit rebuilding creates a new summary-first plan; old jobs and

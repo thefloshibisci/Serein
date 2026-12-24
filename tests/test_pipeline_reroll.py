@@ -1,6 +1,9 @@
 """Only the chosen reply belongs in automatic event work. All drafts stay archived."""
 import asyncio
 import json
+from datetime import datetime, timedelta
+
+import pytest
 
 from serein.compat.raw_archive import raw_archive
 from serein.core.store import Store
@@ -149,3 +152,61 @@ def test_late_switch_preserves_published_event_but_excludes_it_from_new_context(
     assert 'Agreed to plan 1' not in json.dumps(new)
     with Store(settings.database, read_only=True) as store:
         assert store.conn.execute('SELECT count(*) FROM fact_events').fetchone()[0] == 1
+
+
+@pytest.mark.parametrize('gate', [False, True])
+def test_unanswered_user_review_after_full_daily_cycle(settings, monkeypatch, gate):
+    from test_route_scope_holds import Clock, api
+    from serein.deployment import save_settings
+    start = datetime(2026, 12, 6, 18, tzinfo=p.TZ)
+    monkeypatch.setattr(Clock, 'value', start.replace(day=7, hour=3))
+    save_settings(settings.database, {'pipeline': {'round_gate_enabled': gate}})
+    calls = api(settings, monkeypatch, lambda r: output_for(r['role'], r))
+    raw_archive(settings).ingest([dict(source_event_id='user', role='user', session_id='one',
+        text='My plan', created_at=start.isoformat())], source='test')
+    assert asyncio.run(p.scheduled_advance(settings.database))['status'] == 'current'
+    assert not calls
+    Clock.value += timedelta(days=1)
+    result = asyncio.run(p.scheduled_advance(settings.database))
+    assert result['status'] == 'processed' and result['events'] == 1, result
+    assert [c['role'] for c in calls] == list(p.ROLES)
+    with Store(settings.database, read_only=True) as store:
+        assert [tuple(r) for r in store.conn.execute('SELECT role,content FROM fact_event_sources')] == [('user', 'My plan')]
+    raw_archive(settings).ingest([dict(source_event_id='late', role='assistant', session_id='one',
+        text='A late reply', created_at=Clock.value.isoformat())], source='test')
+    later = p.new_batch(settings.database, False, Clock.value + timedelta(days=1))
+    assert [m['role'] for m in json.loads(later['input_json'])['messages']] == ['assistant']
+
+
+def test_unanswered_old_user_waits_with_real_reply_past_watermark(settings):
+    now = datetime(2026, 12, 24, 4, tzinfo=p.TZ)
+    raw_archive(settings).ingest([dict(source_event_id=role, role=role, session_id='one',
+        text=role, created_at=stamp.isoformat()) for role, stamp in (
+        ('user', now-timedelta(days=18)), ('assistant', now))], source='test')
+    p.initialize(settings.database)
+    assert p.new_batch(settings.database, False, now) is None
+    next_day = p.new_batch(settings.database, False, now+timedelta(days=1))
+    assert [m['role'] for m in json.loads(next_day['input_json'])['messages']] == ['user', 'assistant']
+
+
+def test_old_user_only_tail_can_be_skipped_without_writing_a_synthetic_reply(settings, monkeypatch):
+    from test_route_scope_holds import Clock, api
+    from serein.deployment import save_settings
+    monkeypatch.setattr(Clock, 'value', datetime(2026, 12, 24, 4, tzinfo=p.TZ))
+    raw_archive(settings).ingest([dict(source_event_id='orphan', role='user', session_id='one',
+        text='A brief check', created_at='2026-11-27T18:00:00+08:00')], source='test')
+
+    def respond(request):
+        if request['role'] == 'event_curator':
+            return {'events': [], 'skip_unit_roots': [1], 'defer_unit_roots': [],
+                    'decision_review': {'events': [], 'boundaries': [], 'dispositions': [
+                        {'disposition': 'skip', 'unit_roots': [1], 'reason': 'Routine check only',
+                         'parked_source_message_ids': []}]}}
+        return output_for(request['role'], request)
+
+    calls = api(settings, monkeypatch, respond)
+    result = asyncio.run(p.scheduled_advance(settings.database))
+    assert result['skipped'] == 1 and result['events'] == 0
+    assert [c['role'] for c in calls] == ['track_router', 'event_curator']
+    save_settings(settings.database, {'pipeline': {'auto_enabled': False}})
+    assert asyncio.run(p.scheduled_advance(settings.database))['status'] == 'auto_paused'

@@ -340,13 +340,29 @@ def new_batch(database,include_recent,clock=None,*,retry_repair=False):
             eligible_rows = (m for unit in iter_dialogue_units(rows)
                              if max(datetime.fromisoformat(m['created_at'].replace('Z','+00:00')) for m in unit)<=watermark
                              for m in unit)
+            # A full daily cycle without an answer closes a user-only tail
+            # for review. The earlier whole-envelope check still keeps a late
+            # reply and its question together across the 03:00 boundary.
+            def unanswered(unit):
+                return (not include_recent and all(m['role']=='user' for m in unit)
+                        and settlement_window(unit)<=watermark-timedelta(days=1))
             for eligible, following in frames_with_lookahead(eligible_rows, policy['max_input_chars']):
-                if following and not dialogue_unit_is_complete(following):
+                # Keep a stand-alone statement separate from ordinary exchanges,
+                # including their optional minimum-round policy.
+                if len(eligible)>1 and policy.get('round_gate_enabled'):
+                    last=dialogue_units(eligible)[-1]
+                    if len(last)<len(eligible) and unanswered(last):
+                        eligible=eligible[:-len(last)]
+                if following and not dialogue_unit_is_complete(following) and not unanswered(following):
                     eligible = [*eligible, *following]
-                stable=[];parked=[]
+                stable=[];parked=[];unanswered_ids=[]
                 # Reply envelopes determine completion / parked tails, while the latest
                 # Router supplies individual messages as Curator ownership atoms.
                 for unit in dialogue_units(eligible):
+                    if unanswered(unit):
+                        unanswered_ids.extend(m['id'] for m in unit)
+                        stable.extend(unit)
+                        continue
                     ready=dialogue_unit_is_complete(unit) and (include_recent or datetime.fromisoformat(unit[-1]['created_at'].replace('Z','+00:00'))<=cutoff)
                     (stable if ready else parked).extend(unit)
                 if not stable:continue
@@ -372,6 +388,7 @@ def new_batch(database,include_recent,clock=None,*,retry_repair=False):
                         routing_error=str(error)
                 recent=recent_messages(store.conn,eligible[0])
                 data={'contract':CONTRACT,'runtime_revision':runtime_revision(),'input_policy':policy,'messages':stable,'parked':parked,'routing_messages':eligible,'tracks':tracks,'next_track_ordinal':ordinal,'scope':scope,'source':source,'recent':recent,'day':watermark.date().isoformat(),'settlement_watermark':watermark.isoformat()}
+                if unanswered_ids:data['unanswered_user_ids']=unanswered_ids
                 if routing_error:data['routing_evidence_error']=routing_error
                 key='pipeline:'+digest(encode(data))
                 existing=store.conn.execute('SELECT status FROM pipeline_batches WHERE id=?',(key,)).fetchone()
@@ -776,7 +793,9 @@ def components(database,data,routed,*,include_materials=True):
             'writer_material_review':bool(policy.get('material_review_enabled',False)),
             'curator_summary_first':bool(policy.get('curator_summary_first',False)),
             'material_contract_version':1,
-            'writer_round_gate':bool(policy.get('round_gate_enabled',False)),
+            # A standalone user statement has no exchange count to wait for.
+            'writer_round_gate':bool(policy.get('round_gate_enabled',False)) and
+                not all(m['id'] in data.get('unanswered_user_ids',()) for m in stable),
             'append_protected':bool(policy.get('append_protected_enabled',False)),
         })
     if data.get('joint_review'):
