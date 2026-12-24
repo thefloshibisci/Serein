@@ -73,3 +73,32 @@ Passage 的原文位置覆盖、Embedding 的字符预算、Reranker 的字符�
 接入自托管 Embedding / Reranker 时，应核对模型的实际 token 上限及服务端截断行为，连同标题、instruction、查询和特殊 token 一起检查真实输入。这里不提供尚未实现的 tokenizer 配置参数。需要按 token 分段并重排原文命中片段的支持仍待补齐，不能用“字符覆盖完整”作为模型输入完整的证明。Hook 输出另受 `max_chars`（每卡正文）和 `max_context_chars`（总上下文）的字符限制；它们也不控制 Embedding / Reranker 的 token 窗口。
 
 Hook 只返回记忆候选和上下文，**不代替聊天网关调用模型，也不会自动归档宿主对话**。想让这些聊天进入原话档案并参与 Event 整理，还需通过[对话导入](file-imports.md)等独立途径提供用户与助手消息；本示例不代替原话接入。仅连接 MCP 也不会自动完成上述流程。
+
+## 直连模型的陪伴上下文
+
+网关聊天和直连 Hook 共用实例的备忘、晨间梦境、当前时间、心绪和防撤退设置。OrangeChat 在助手的 Serein 设置里先开启自动召回，再开启「陪伴上下文」。即使这一轮没召回记忆，也可以看到到期备忘、梦境或时间。Hook 默认关闭陪伴和问答评估。时间单独放在 `ambient_context`，不占用记忆名额。
+
+```python
+turn = hook.prepare(window, messages, companion=True)
+try:
+    # 工具续轮复用同一个 turn，等最终答复完成再确认。
+    reply = existing_model_call(turn.messages)
+except Exception:
+    hook.release_companion(turn)
+    raise
+hook.record_server_success(turn, reply=reply, history=messages[:-1])
+```
+
+使用本地冷却记录时，改为调用 `deliveries.record_success(turn)` 和 `hook.acknowledge_companion(turn, reply=reply, history=messages[:-1])`。组合字段 `additional_context` 给旧宿主使用。已读取分块的宿主只注入各块一次，即使 `memory_context` 为空也不要再注入组合字段。
+
+召回请求包含当前问题。普通确认和新版 OrangeChat 观测只传问题的 `query_hash`，按去掉首尾空白后的 UTF-8 文本计算 SHA-256 小写十六进制。旧宿主仍可用原有的 query。只有宿主另行开启「允许 Hook 心绪与防撤退评估」即 `companion_evaluation=True`，且响应明确返回 `evaluation_required: true` 时，才附上本轮问答和此前至多 16 条文字。服务端回执不存这些问答和历史。撤回授权后可以直接用摘要确认已实际送达的备忘。开启新聊天上传时传 `persona_via_upload=True`，心绪由上传处理，防撤退仍可单独运行。
+
+`/v1/host/deliveries` 顶层 `delivered_ids` 只记录实际注入的记忆。陪伴块使用 `companion_ack` 下的 `receipt_id`、`success`、`delivered_ids` 和成功时的 `query_hash`。只确认实际注入的陪伴 ID。工具待批准时先保留回执，失败或中断时用 `success=false` 释放占用。重复确认返回 `duplicate`，备忘和梦境最多占用 15 分钟，旧回执不影响新一轮。
+
+工具续轮按 companion_ttl_seconds 复用本地快照，最长 900 秒。防撤退提示始终在陪伴文案末尾。它提前过期时，按 anti_retreat_start_utf16 保留前缀并移除提示 ID。评估间隔按成功回执计数。并发导致到期轮没有正文时，只记录评估到期状态，等待下一轮获授权的新问答。
+
+服务端会校验准备时的用户话语摘要和备忘版本。宿主若编辑了备忘或把另一轮的 query 填进确认，确认会失败而不会消费旧资料。现有 `/v1/host/deliveries` 仍兼容旧宿主的记忆观测格式；陪伴确认作为同一请求的 `companion_ack` 字段传递，不再使用独立的 `feature-success` 接口。
+
+如果宿主同时开启“上传新聊天”，它可以把 `persona_via_upload` 传给 Hook，让本轮不再重复走 Hook 心绪评估；不要让两个来源同时评估同一轮。原文上传和陪伴确认的顺序不要求固定，但只应选择一个心绪来源。
+
+图片识别、resume、Operit 专属上下文、网关内部工具缓存和模型调用仍不由 Hook 自动复制。上下文长度超过宿主预算时，服务端会放弃陪伴块并释放 claim，不会宣称已经交付。

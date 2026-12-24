@@ -693,5 +693,7 @@
   "web/tests/together-date.test.mjs",
   "web/tests/upstream-secrets.test.mjs",
   "web/tests/webAuth.test.mjs",
-  "web/vite.config.mjs"
+  "web/vite.config.mjs",
+  "src/serein/hook_companion.py",
+  "tests/test_hook_companion_v2.py"
 ]
