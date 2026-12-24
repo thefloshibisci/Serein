@@ -187,7 +187,7 @@ def create_server(app: Application, *, private=False, http=False):
         from .system_health import system_health as read_system_health
 
         def system_health() -> str:
-            """Read a compact health summary for scheduled checks. Reads only task status and counts, never memory or source text."""
+            """Read one short status line. No content, task claims, model calls or writes."""
             return read_system_health(app.settings.database)
 
         server.add_tool(system_health, annotations=read_only, structured_output=False)
@@ -358,6 +358,10 @@ def create_server(app: Application, *, private=False, http=False):
         return await original_list()
 
     async def call_tool(name, arguments):
+        # Static tools are already filtered by mcp_tools. A health read does
+        # not need feature discovery and must still use the filtered registry.
+        if name == 'system_health':
+            return await original_call(name, arguments)
         refresh_optional()
         if name in compact_events or name=='resume' or (not private and name in {'dream_read','window_shadow_read'}):
             tool=server._tool_manager.get_tool(name)

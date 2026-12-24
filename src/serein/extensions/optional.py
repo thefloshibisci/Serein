@@ -136,13 +136,17 @@ def tools_for(settings):
         tools.update(narrative_tools(settings))
     if enabled['memos']:
         from ..compat.memo_store import ReminderStore
-        memos = ReminderStore({'serein_database': settings.database})
+        # FastMCP can list tools implicitly on the first call. Listing must
+        # not initialize the memo schema or switch the database to WAL.
+        def memo_store():
+            return ReminderStore({'serein_database': settings.database})
 
         def memo_create(title: str, content: str, memo_id: str = '', session_id: str = '',
                         repeat_rule: str = 'every_n_rounds', next_due_at: str = '', interval_rounds: int = 6,
                         daily_limit: int | None = None, end_at: str = '', start_at: str = '',
                         cooldown_minutes: int = 0, max_injections: int = 0, channel: str = '') -> dict:
             """Create an independent memo, not a memory or notification. Set start_at/end_at (UTC+8 dates or ISO times), repeat_rule (every_n_rounds/daily/morning_evening/once/none), daily_limit and max_injections. Default: every 6 rounds, at most once daily; morning_evening defaults to twice daily. Zero limits mean unlimited. Chat brings in at most two due memos; listing never consumes them. Reuse memo_id only for an identical retry."""
+            memos = memo_store()
             values=dict(title=title.strip(),content=content.strip(),session_id=session_id,
                 channel=channel or ('session' if session_id else 'global'),repeat_rule=repeat_rule,
                 next_due_at=next_due_at,start_at=start_at,end_at=end_at,
@@ -159,7 +163,7 @@ def tools_for(settings):
 
         def memo_list(status: str = 'active', limit: int = 50) -> dict:
             """Read saved memos (active/done/archived/all). Listing does not count as reminding."""
-            return {'items':memos.list(status=status,limit=limit)}
+            return {'items':memo_store().list(status=status,limit=limit)}
 
         def memo_update(memo_id: str, title: str | None = None, content: str | None = None,
                         status: str | None = None, next_due_at: str | None = None,
@@ -168,7 +172,8 @@ def tools_for(settings):
                         daily_limit: int | None = None, max_injections: int | None = None,
                         cooldown_minutes: int | None = None) -> dict:
             """Edit memo content or schedule; complete with status=done, archive with archived. Omitted fields stay unchanged. Listing/injection is not completion of the underlying task."""
-            values={key:value for key,value in locals().items() if key not in {'memo_id','memos'} and value is not None}
+            memos = memo_store()
+            values={key:value for key,value in locals().items() if key not in {'memo_id','memos','memo_store'} and value is not None}
             old=memos.get(memo_id)
             if old and daily_limit==old['daily_limit']:values.pop('daily_limit',None)
             if repeat_rule and repeat_rule!='every_n_rounds':values['interval_rounds']=0

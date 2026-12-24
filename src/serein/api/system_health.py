@@ -1,85 +1,113 @@
-"""Compact read-only health summary for unattended checks."""
-from datetime import datetime
-import json
-import time
-from zoneinfo import ZoneInfo
+"""Single-line, read-only status for the daily MCP check."""
+from datetime import datetime, timedelta
 
 from ..core.store import Store
-from ..deployment import read_from_store
+from ..extensions.pipeline import TZ
 
 
-def _exists(conn, name):
-    return conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone() is not None
+def _count(n):
+    return str(n) if n < 100 else '99+'
 
 
-def _short_count(value):
-    value = int(value or 0)
-    return str(value) if value < 100 else '99+'
+def _pipeline(conn, current, has_schedule):
+    # A pipeline task can contain a frozen Agent prompt. Project only control
+    # fields, and never call work_tasks.status(), which can recover a lease.
+    auto = conn.execute("""
+        SELECT json_extract(value_json,'$.pipeline.auto_enabled')
+        FROM background_state WHERE name='deployment_settings'
+    """).fetchone()
+    if auto and auto[0] == 0:
+        return '自动整理已关闭', False
+    work = conn.execute("""
+        SELECT json_extract(value_json,'$.status') AS status,
+               json_extract(value_json,'$.stop_requested') AS stopped,
+               json_extract(value_json,'$.lease_until') AS lease,
+               json_extract(value_json,'$.next_attempt_at') AS retry_at
+        FROM background_state WHERE name='work:pipeline'
+    """).fetchone()
+    if work:
+        state = work['status']
+        if work['stopped'] or state == 'paused':
+            return '整理已暂停', False
+        if state == 'awaiting_agent':
+            return '等待 Agent', False
+        if state == 'running':
+            lease = work['lease'] or 0
+            if lease >= current.timestamp():
+                return '整理进行中', False
+            return '整理中断，待自动恢复', 0 < lease <= current.timestamp() - 86400
+        if state == 'queued' and not work['retry_at']:
+            return '整理排队中', False
+        if state in ('queued', 'failed', 'interrupted', 'retry_wait', 'needs_repair', 'blocked'):
+            return '整理待自动重试', 0 < (work['retry_at'] or 0) <= current.timestamp() - 86400
+    if not has_schedule:
+        return '整理调度未初始化', False
+    if current.hour < 3:
+        return '等待03:00结算', False
+    row = conn.execute('SELECT completed FROM pipeline_schedule WHERE day=?',
+                       (current.date().isoformat(),)).fetchone()
+    if row is None:
+        # The scheduler only writes a receipt on settlement or a hold.
+        return '今日暂无结算记录', False
+    return ('今日整理已完成' if row[0] else '今日整理尚未完成'), False
 
 
-def system_health(database):
-    """Summarize stalled work without reading memory or source text."""
-    local_now = datetime.now(ZoneInfo('Asia/Shanghai'))
-    with Store(database, read_only=True) as store:
-        deployment = read_from_store(store)
+def _delayed(conn, cutoff):
+    # record_delays tracks only active holds, excluding waits for replies or
+    # more rounds. Count in SQLite without returning the issue list to Python.
+    return conn.execute("""
+        SELECT count(*) FROM background_state AS s, json_each(s.value_json,'$.issues') AS issue
+        WHERE s.name='pipeline:recovery'
+          AND (json_extract(issue.value,'$.alerted_at') IS NOT NULL
+               OR julianday(json_extract(issue.value,'$.since')) <= julianday(?))
+    """, (cutoff.isoformat(),)).fetchone()[0]
+
+
+def _index(conn, cutoff):
+    row = conn.execute("""
+        SELECT json_extract(value_json,'$.status'), json_extract(value_json,'$.retry_at')
+        FROM background_state WHERE name='embedding_index_safety'
+    """).fetchone()
+    if row and row[0] in ('paused', 'backoff'):
+        pending = conn.execute('SELECT count(*) FROM index_outbox').fetchone()[0]
+        if pending:
+            label = '索引已暂停' if row[0] == 'paused' else '索引待自动重试'
+            overdue = row[0] == 'backoff' and 0 < (row[1] or 0) <= cutoff.timestamp()
+            return f'{label} {_count(pending)}项', overdue
+    return '', False
+
+
+def system_health(database, *, now=None):
+    """Read a single consistent snapshot. Only day-old delays raise attention."""
+    current = now.astimezone(TZ) if now is not None else datetime.now(TZ)
+    cutoff = current - timedelta(days=1)
+    with Store(database, read_only=True) as store, store.transaction():
         conn = store.conn
+        tables = {r[0] for r in conn.execute("""
+            SELECT name FROM sqlite_master WHERE type='table'
+            AND name IN ('pipeline_schedule','background_retries','index_outbox')
+        """)}
+        pipeline, work_overdue = _pipeline(conn, current, 'pipeline_schedule' in tables)
+        paused = pipeline in ('自动整理已关闭', '整理已暂停')
+        held = 0 if paused else _delayed(conn, cutoff)
+        index, index_overdue = _index(conn, cutoff) if 'index_outbox' in tables else ('', False)
+        retries = 0
+        if 'background_retries' in tables:
+            retries = conn.execute("""
+                SELECT count(*) FROM background_retries
+                WHERE retry_at > 0 AND retry_at <= ? AND failures > 0 AND reason NOT LIKE 'running:%'
+            """, (cutoff.timestamp(),)).fetchone()[0]
 
-        if not deployment['pipeline']['auto_enabled']:
-            pipeline = '自动整理已关闭'
-        elif _exists(conn, 'pipeline_schedule'):
-            row = conn.execute('SELECT completed FROM pipeline_schedule WHERE day=?',
-                               (local_now.date().isoformat(),)).fetchone()
-            if local_now.hour < 3:
-                pipeline = '等待03:00结算'
-            elif row and row['completed']:
-                pipeline = '今日整理已完成'
-            else:
-                pipeline = '今日整理尚未完成'
-        else:
-            pipeline = '整理调度未初始化'
-
-        issues = 0
-        row = conn.execute("SELECT value_json FROM background_state WHERE name='pipeline:recovery'").fetchone()
-        if row:
-            saved = json.loads(row['value_json'])
-            issues = len(saved.get('issues', []))
-
-        work_status = ''
-        pipeline_running = False
-        row = conn.execute("SELECT value_json FROM background_state WHERE name='work:pipeline'").fetchone()
-        if row:
-            work = json.loads(row['value_json'])
-            state = work.get('status', '')
-            pipeline_running = state == 'running' and work.get('lease_until', 0) >= time.time()
-            if state in ('paused', 'blocked', 'failed', 'interrupted', 'needs_repair', 'awaiting_agent', 'retry_wait'):
-                labels = {'paused': '后台已暂停', 'blocked': '后台受阻', 'failed': '后台失败',
-                          'interrupted': '后台中断', 'needs_repair': '后台待修复',
-                          'awaiting_agent': '等待Agent', 'retry_wait': '后台自动重试'}
-                work_status = labels[state]
-            elif state == 'running' and work.get('lease_until', 0) < time.time():
-                work_status = '后台任务租约已过期'
-
-        if pipeline_running and pipeline == '今日整理尚未完成':
-            pipeline = '自动整理进行中'
-
-        index_status = ''
-        if _exists(conn, 'index_outbox'):
-            pending_index = conn.execute('SELECT count(*) FROM index_outbox').fetchone()[0]
-            row = conn.execute("SELECT value_json FROM background_state WHERE name='embedding_index_safety'").fetchone()
-            if row and pending_index:
-                index = json.loads(row['value_json'])
-                if index.get('status') in ('paused', 'backoff', 'running'):
-                    index_status = '索引' + str(index['status']) + _short_count(pending_index)
-
-        due_retries = 0
-        if _exists(conn, 'background_retries'):
-            due_retries = conn.execute('SELECT count(*) FROM background_retries WHERE retry_at<=?',
-                                       (time.time(),)).fetchone()[0]
-
-    attention = [item for item in (work_status,
-                                   ('整理待处理' + _short_count(issues)) if issues else '',
-                                   index_status,
-                                   ('自动重试' + _short_count(due_retries)) if due_retries else '',
-                                   pipeline if pipeline in ('自动整理已关闭', '整理调度未初始化', '今日整理尚未完成') else '') if item]
-    status = '需关注：' + '、'.join(attention) if attention else '正常'
-    return f'Serein · {status} · {pipeline}'
+    parts = ['Serein']
+    if held or retries or work_overdue or index_overdue:
+        parts.append('需关注')
+    elif pipeline == '今日整理已完成' and not index:
+        parts.append('正常')
+    parts.append(pipeline + ('（逾期≥24h）' if work_overdue else ''))
+    if held:
+        parts.append(f'滞留≥24h {_count(held)}项')
+    if index:
+        parts.append(index + ('（逾期≥24h）' if index_overdue else ''))
+    if retries:
+        parts.append(f'后台重试逾期≥24h {_count(retries)}项')
+    return ' · '.join(parts)
