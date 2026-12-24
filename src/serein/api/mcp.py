@@ -183,6 +183,16 @@ def create_server(app: Application, *, private=False, http=False):
         server.add_tool(fn, annotations=read_only, structured_output=False)
         registered.add(fn.__name__)
 
+    if app.settings.writable:
+        from .system_health import system_health as read_system_health
+
+        def system_health() -> str:
+            """Read a compact health summary for scheduled checks. Reads only task status and counts, never memory or source text."""
+            return read_system_health(app.settings.database)
+
+        server.add_tool(system_health, annotations=read_only, structured_output=False)
+        registered.add('system_health')
+
     if "memory_write" in app.contributions.tools and not private:
         def write_scene(operation_id: str, title: SceneText, content: SceneText, cues: SceneCues,
                         date: SceneDate, favorite: StrictBool | None = None) -> dict[str, Any]:
@@ -306,7 +316,7 @@ def create_server(app: Application, *, private=False, http=False):
         if not private and 'save_memory' in selected:
             selected.remove('save_memory')
             selected.update({'write_scene', 'edit_scene'})
-        optional_catalog = internal_tools | set(gated_tools) | {'window_shadow_read','dream_read','memo_create','memo_list','memo_update','window_shadow_write','source_message_search','source_message_read','source_message_upload','narrative_volume','read_favorites','promote_event_to_scene','list_event_mailbox','read_event_mailbox','browse_event_titles','inspect_pending_event','save_event_mailbox_draft','decide_pending_event','read_preferences','write_preference','edit_preference','delete_preference'}
+        optional_catalog = internal_tools | set(gated_tools) | {'window_shadow_read','dream_read','memo_create','memo_list','memo_update','window_shadow_write','source_message_search','source_message_read','source_message_upload','narrative_volume','read_favorites','promote_event_to_scene','list_event_mailbox','read_event_mailbox','browse_event_titles','inspect_pending_event','save_event_mailbox_draft','decide_pending_event','read_preferences','write_preference','edit_preference','delete_preference','system_health'}
         if selected - available - optional_catalog:
             raise ValueError('Selected MCP tools are unavailable: '+', '.join(sorted(selected-available-optional_catalog)))
         for name in available-selected:
