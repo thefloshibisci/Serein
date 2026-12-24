@@ -1,5 +1,6 @@
 """Archive the current client turn, never the proxy's prepared prompt/history."""
 import re
+import time
 
 from .chat_context import ClientContext
 from .compat.raw_archive import raw_archive
@@ -31,7 +32,7 @@ def original(message):
 def prepare_turn(window_id, incoming, *, history_prefix=''):
     """Stable across tool continuations/retries; only hash prior dialogue for identity."""
     history = history_prefix
-    anchor = None
+    anchor = previous = None
     for message in incoming:
         if message.get('role') not in ('user', 'assistant') or message.get('tool_calls'):
             continue
@@ -48,7 +49,10 @@ def prepare_turn(window_id, incoming, *, history_prefix=''):
             identity = [str(message_id), item] if message_id else history
             anchor = {'key': digest(encode([window_id, identity])), 'user': item,
                       'message_id': str(message_id) if message_id else '',
-                      'window_id': window_id, 'received_at': now()}
+                      'window_id': window_id, 'received_at': now(), 'issued': time.time_ns(),
+                      'previous': previous}
+        elif anchor:
+            previous = (anchor['key'], digest(encode(item)))
     return anchor
 
 
@@ -80,10 +84,13 @@ def archive_turn(settings, turn, message):
     if not message.get('tool_calls'):
         answer = original({**message, 'role': 'assistant'})
         if answer['text']:
-            items.append((answer, 'assistant:' + digest(encode(answer)), now(), 'response_completed'))
+            turn['reply_id'] = digest(encode(answer))
+            items.append((answer, 'assistant:' + turn['reply_id'], now(), 'response_completed'))
     events = [_user_event(turn)]
     for item, suffix, stamp, time_source in items:
         metadata = {'archive_version': 1, 'timestamp_source': time_source,
+                    'turn_id': turn['key'], 'message_id': turn['reply_id'], 'issued': turn.get('issued',0),
+                    'continuation_retry': turn.get('continuation_retry',False),
                     'attachments': item['attachments']}
         events.append({'source': 'serein_chat', 'source_event_id': turn['key'] + ':' + suffix,
                        'role': item['role'], 'text': item['text'], 'created_at': stamp,

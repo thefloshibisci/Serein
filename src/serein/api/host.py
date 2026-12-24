@@ -68,19 +68,22 @@ def routes(settings, auth):
                     companion_result = acknowledge_in_transaction(
                         store.conn, companion_id, body['window_id'], ack_ids, success=success,
                         query=query, query_hash=query_hash, reply=reply, history=history,
-                        database_path=str(settings.database))
+                        assistant_id=companion_ack.get('assistant_id'), database_path=str(settings.database))
                 except Conflict as error:
                     raise HTTPException(409, str(error)) from None
                 except ValueError as error:
                     raise HTTPException(400, str(error)) from None
             store.conn.execute('INSERT OR IGNORE INTO host_deliveries(receipt_id,payload) VALUES (?,?)',(body['receipt_id'],payload))
+        if companion_result and companion_result.get('delayed_upload'):
+            from ..chat_features import uploaded_persona
+            background_tasks.add_task(uploaded_persona, settings.database, companion_result['delayed_upload'])
         if companion_result and companion_result.get('after_reply'):
             after = companion_result['after_reply']
             from ..chat_features import after_reply
             background_tasks.add_task(after_reply, settings.database, body['window_id'], after['query'],
                                       after['reply'], after['history'], round_id=after.get('round'),
                                       recalled_ids=after.get('recalled_ids', []),
-                                      persona_round=after.get('persona_round'), allowed=after.get('allowed'))
+                                      persona_round=after.get('persona_round'), allowed=after.get('allowed'), branch=after.get('branch'))
         return {'status':'recorded','reported_by':'host','delivered_ids':body['delivered_ids'],
                 'receipt_id':body['receipt_id'], **({'observation_version':1} if metadata is not None else {}),
                 **({'companion_status': companion_result.get('status')} if companion_result else {})}

@@ -31,11 +31,18 @@ def lexical_index(settings):
     return FactEventLexicalShadowIndex(config(settings))
 
 
-def cue_index(settings, *, writable=False, profile=None):
+def retrieval_indexes(settings, profile):
+    """Both signal readers use the same request-local configuration."""
+    cfg = config(settings)
+    return FactEventLexicalShadowIndex(cfg), cue_index(settings, profile=profile, cfg=cfg)
+
+
+def cue_index(settings, *, writable=False, profile=None, cfg=None):
     from .germany.memory_recall.cue_passage_shadow import CuePassageShadowIndex, BINDING_PROMPT
     from ..deployment import task_model
     from ..core.store import digest, encode
-    cfg=config(settings)
+    if cfg is None:
+        cfg=config(settings)
     client=EmbeddingClient(settings.database,settings.index,**settings.embedding) if writable else None
     if profile is None:
         import json

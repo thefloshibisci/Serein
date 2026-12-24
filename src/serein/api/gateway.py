@@ -33,12 +33,14 @@ def _recent_hints(database, session, text, now):
     if not database or not isinstance(session,str) or not session or len(session)>250 or not _FOLLOWUP.fullmatch(text):
         return ()
     from ..compat.originals import READABLE
+    from ..pipeline_source_guard import selected_replies
     from ..recall.germany.memory_recall.fact_event_lexical_shadow import lexical_terms
     try:
         with closing(sqlite3.connect(Path(database).resolve().as_uri()+'?mode=ro',uri=True,timeout=.04)) as db:
             rows=db.execute(f'''SELECT role,substr(text,1,512),conversation_id,metadata_json,
                    (julianday(created_at)-2440587.5)*86400,({READABLE}),client
-                FROM raw_events WHERE source='orangechat' AND session_id=? ORDER BY id DESC LIMIT 3''',(session,)).fetchall()
+                FROM raw_events r WHERE source='orangechat' AND session_id=?
+                {selected_replies(db)} ORDER BY id DESC LIMIT 3''',(session,)).fetchall()
         if not rows:return ()
         if rows[0][0]=='user' and rows[0][1].strip()==text:
             current=rows.pop(0)
@@ -103,6 +105,10 @@ def routes(services,auth):
         char_limit=max(160,min(2400,int(body.get('max_chars',1200))))
         from ..recall.typed_surface import _hook_clock, mark
         import logging
+        turn_id = body.get('turn_id') if isinstance(body.get('turn_id'), str) else ''
+        if database and not simulation and body.get('session_id') and body.get('previous_assistant_id'):
+            from ..reply_selection import previous
+            previous(database,body['session_id'],body['previous_assistant_id'])
         start=time.monotonic()
         deadline=None if simulation else start+4.4
         trace={'last':start,'ms':{}}
@@ -165,13 +171,13 @@ def routes(services,auth):
             if not isinstance(body.get('session_id'), str) or not body['session_id'].strip():
                 raise HTTPException(400, 'Stable session_id required')
             prepare_features(database, response, persona_via_upload=body.get('persona_via_upload') is True,
-                             companion_evaluation=body.get('companion_evaluation') is True)
+                             companion_evaluation=body.get('companion_evaluation') is True, turn_id=turn_id)
         return response
 
     return router
 
 
-def prepare_features(database, response, *, persona_via_upload=False, companion_evaluation=False):
+def prepare_features(database, response, *, persona_via_upload=False, companion_evaluation=False, turn_id=''):
     from ..chat_features import prepare_context, next_persona_round, evaluation_enabled, persona_due
     from ..core.store import Store, digest
     from ..deployment import read_settings
@@ -198,13 +204,13 @@ def prepare_features(database, response, *, persona_via_upload=False, companion_
         receipt_id = new_receipt_id()
         try:
             text, receipt = prepare_context(database, window, response['query'], {**state, 'features':enabled},
-                                            companion_receipt_id=receipt_id, budget=remaining)
+                                            companion_receipt_id=receipt_id, budget=remaining, turn_id=turn_id)
             need_persona = False
             if enabled['persona']:
                 with Store(database, read_only=True) as store:
-                    need_persona = persona_due(store.conn, next_persona_round(store.conn))
+                    need_persona = persona_due(store.conn, receipt.get('persona_round') or next_persona_round(store.conn))
             evaluation = {'persona':need_persona, 'anti_retreat':can_evaluate and receipt.pop('retreat_due', False)}
-            receipt.update(features=enabled, evaluation=evaluation, evaluation_required=any(evaluation.values()),
+            receipt.update(features=enabled, persona_via_upload=persona_via_upload, evaluation=evaluation, evaluation_required=any(evaluation.values()),
                            selected=response['recalled_ids'] if memory else [], query_hash=digest(response['query']))
             ttl = receipt.pop('companion_ttl_seconds', 900)
             prefix = receipt.pop('anti_retreat_start_utf16', None)

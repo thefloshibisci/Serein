@@ -71,7 +71,7 @@ def release_claims_in_transaction(conn, receipt_id: str) -> None:
 
 def acknowledge_in_transaction(conn, receipt_id: str, window_id: str, delivered_ids: list[str], *, success: bool,
                               query: str | None = None, query_hash: str = '', reply: str | None = None,
-                              history: list[dict] | None = None, database_path: str = '') -> dict:
+                              history: list[dict] | None = None, database_path: str = '', assistant_id=None) -> dict:
     """Apply a host ACK while the host-delivery transaction is held."""
     if not isinstance(receipt_id, str) or not receipt_id.startswith("companion:"):
         return {"status": "absent"}
@@ -118,6 +118,17 @@ def acknowledge_in_transaction(conn, receipt_id: str, window_id: str, delivered_
         # A stale block rolls back only this ACK. Other turns and the host's
         # independent delivery observation can still settle.
         conn.execute("SAVEPOINT companion_delivery")
+        if receipt.get('turn_id'):
+            from .reply_selection import choose
+            branch = (window_id, receipt['turn_id'], assistant_id or receipt_id)
+            receipt['branch'] = branch
+            if receipt.get('persona_via_upload'):
+                delayed = conn.execute('''SELECT v.raw_id FROM reply_versions v
+                    JOIN superseded_replies s ON s.raw_id=v.raw_id
+                    WHERE v.window_id=? AND v.turn_id=? AND v.reply_id=?''',branch).fetchone()
+                if delayed:
+                    receipt['delayed_upload'] = delayed[0]
+            choose(conn, *branch, issued=receipt['issued'])
         consumed = apply_delivery(store, window_id, receipt, features, delivered_ids=ids)
         if consumed != ids:
             conn.execute("ROLLBACK TO companion_delivery")
@@ -125,7 +136,9 @@ def acknowledge_in_transaction(conn, receipt_id: str, window_id: str, delivered_
         else:
             result = {"status": "acknowledged"}
         conn.execute("RELEASE companion_delivery")
-        if result["status"] == "acknowledged":
+        if result["status"] == "acknowledged" and not receipt.get("superseded"):
+            if receipt.get('delayed_upload'):
+                result['delayed_upload'] = receipt['delayed_upload']
             text_available = bool(receipt.get("evaluation_required") and query and reply
                                   and reply.strip() and evaluation_enabled(state))
             requested = receipt.get('evaluation', features)
@@ -142,7 +155,7 @@ def acknowledge_in_transaction(conn, receipt_id: str, window_id: str, delivered_
             if text_available and any(allowed.values()):
                 result["after_reply"] = {"query": query, "reply": reply, "history": history or [],
                                          "round": receipt["round"], "recalled_ids": receipt.get("selected", []),
-                                         "persona_round": receipt.get("persona_round"), "allowed": allowed}
+                                         "persona_round": receipt.get("persona_round"), "allowed": allowed, "branch": receipt.get("branch")}
     release_claims_in_transaction(conn, receipt_id)
     conn.execute("UPDATE hook_companion_receipts SET status=?,ack_hash=?,payload_json='' WHERE receipt_id=?",
                  (result["status"], fingerprint, receipt_id))

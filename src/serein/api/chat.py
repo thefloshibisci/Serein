@@ -258,6 +258,10 @@ def routes(settings, services, auth):
         archive_input = prepare_turn(window_id, incoming, history_prefix=history_prefix)
         if responses and (native.tool_submission or not archive_input):
             archive_input = previous_tool_turn(settings.database,model,window_id,body,native.items) or archive_input
+        if archive_input and archive_input.get('previous'):
+            from ..reply_selection import previous
+            prior_turn, prior_reply = archive_input['previous']
+            previous(settings.database, window_id, prior_reply, prior_turn)
         image_context = ''
         image_receipt = {}
         new_image_turn = not (native and native.tool_submission)
@@ -382,7 +386,8 @@ def routes(settings, services, auth):
             feature_context = ''
             if query and any(state['features'][key] for key in ('memos','persona','anti_retreat','dream_morning')):
                 from ..chat_features import prepare
-                feature_context,feature_receipt = await prepare(settings.database,window_id,query,incoming)
+                feature_context,feature_receipt = await prepare(settings.database,window_id,query,incoming,
+                    turn_id=(archive_input or {}).get('key',''))
             clock_context = current_time_context(state['clock']['timezone']) if query and state['features']['current_time'] else ''
             dynamic = '\n\n'.join(part for part in (activity, recalled, feature_context, resume_context, image_context) if part)
             if dynamic:
@@ -423,6 +428,10 @@ def routes(settings, services, auth):
                 observation.finish('failed', reason='empty_response')
                 return
             try:
+                if archive_input and not query and not replay and not feature_receipt:
+                    # An already-settled tool submission can be retried after its
+                    # snapshot has been consumed. It has no new user selection.
+                    archive_input['continuation_retry'] = True
                 observation.payload['raw_archive'] = archive_turn(settings, archive_input, message)
                 if native_result is not None:
                     remember_tool_turn(settings.database,model,archive_input,native_result,message,observation.payload['raw_archive'])
@@ -450,13 +459,15 @@ def routes(settings, services, auth):
                 from ..chat_features import delivered, after_reply
                 first_delivery = feature_receipt and not feature_receipt.get('delivered')
                 if first_delivery:
+                    if archive_input and archive_input.get('reply_id'):
+                        feature_receipt['branch'] = (window_id,archive_input['key'],archive_input['reply_id'])
                     delivered(settings.database,window_id,feature_receipt)
                     feature_receipt['delivered'] = True
-                if first_delivery and (state['features']['persona'] or state['features']['anti_retreat']):
+                if first_delivery and not feature_receipt.get('superseded') and (state['features']['persona'] or state['features']['anti_retreat']):
                     background_tasks.add_task(after_reply,settings.database,window_id,feature_receipt.get('user_query',query),
                         context._coerce_message_text(message['content']),incoming,
                         round_id=feature_receipt.get('round'),recalled_ids=selected,
-                        persona_round=feature_receipt.get('persona_round'))
+                        persona_round=feature_receipt.get('persona_round'), branch=feature_receipt.get('branch'))
         headers_out = {'X-Serein-Memory':'unavailable' if recall_state=='unavailable' else 'enabled' if use_memory else 'disabled',
             'X-Serein-Selected-Ids':json.dumps(selected,ensure_ascii=True),
             'X-Serein-Receipt-Id':receipt_id if audit_recall else '',

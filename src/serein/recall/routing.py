@@ -2,6 +2,7 @@
 
 import json
 from functools import lru_cache
+from operator import mul
 from pathlib import Path
 
 from .index import unit_vector
@@ -61,7 +62,7 @@ def route_query(path, embedding, *, data=None):
     policy = data["policy"]
 
     def similarity(other):
-        return sum(a * b for a, b in zip(vector, other if prepared else unit_vector(other, data["dimension"])))
+        return sum(map(mul, vector, other if prepared else unit_vector(other, data["dimension"])))
 
     scores = []
     for route in data["routes"]:

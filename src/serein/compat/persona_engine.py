@@ -1,3 +1,4 @@
+from contextlib import closing
 import hashlib
 import json
 import logging
@@ -123,7 +124,7 @@ class PersonaStateEngine:
         "libido",
     ]
 
-    def __init__(self, config: dict, db_path: str | None = None):
+    def __init__(self, config: dict, db_path: str | None = None, *, initialize=True):
         self.config = config
         self.identity = identity_names(config)
         self.fallback_guidance = f"根据 {self.identity['ai_name']} 当前状态自然回应，不解释隐藏状态。"
@@ -213,7 +214,8 @@ class PersonaStateEngine:
         self.default_affect.update(self.persona_cfg.get('initial_affect', {}))
         self.api_key = ''
         self.db_path = str(db_path or config['serein_database'])
-        self._init_db()
+        if initialize:
+            self._init_db()
         self.client = None  # Explicit task-model adapter is supplied by the optional host.
 
     def _connect(self) -> sqlite3.Connection:
@@ -454,7 +456,9 @@ class PersonaStateEngine:
         recalled_memory_ids: list[str] | None = None,
         tool_summary: str = "",
         recent_conversation_turns: list[dict] | None = None,
+        *, branch=None,
     ) -> dict:
+        from .. import reply_selection
         now = self._now()
         global_state = self._ensure_global_state(now)
         session_state = self._ensure_session_state(session_id, now)
@@ -465,9 +469,12 @@ class PersonaStateEngine:
         if not self.enabled or not cleaned_user_message.strip() or not assistant_response.strip():
             return self._snapshot(global_state, session_state, self.fallback_guidance)
 
-        exchange_hash = self._exchange_hash(session_id, cleaned_user_message, assistant_response)
-        if self._exchange_processed(session_id, exchange_hash):
-            return self._snapshot(global_state, session_state, self.fallback_guidance)
+        # The shared mood session can contain identical exchanges from different windows.
+        exchange_hash = (hashlib.sha256(json.dumps(branch).encode()).hexdigest() if branch
+                         else self._exchange_hash(session_id, cleaned_user_message, assistant_response))
+        with closing(self._connect()) as conn:
+            if not reply_selection.selected(conn, branch) or self._exchange_processed(conn, session_id, exchange_hash):
+                return self._snapshot(global_state, session_state, self.fallback_guidance)
 
         recalled_memory_ids = recalled_memory_ids or []
         evaluation, raw_response, error = await self._evaluate_exchange(
@@ -480,41 +487,38 @@ class PersonaStateEngine:
             tool_summary,
             recent_conversation_turns,
         )
-        if evaluation is None:
-            self._mark_exchange_processed(session_id, exchange_hash)
-            if self.event_recording_enabled:
+        # The model call is outside SQLite. Re-read the current state under the
+        # writer lock so two windows cannot overwrite each other's changes.
+        with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if not reply_selection.selected(conn, branch) or self._exchange_processed(conn, session_id, exchange_hash):
+                return self._snapshot(global_state, session_state, self.fallback_guidance)
+            now = self._now()
+            global_state = dict(conn.execute("SELECT * FROM persona_global_state WHERE profile_id=?",
+                                             (self.profile_id,)).fetchone())
+            session_state = dict(conn.execute("SELECT * FROM persona_session_state WHERE profile_id=? AND session_id=?",
+                                              (self.profile_id,session_id)).fetchone())
+            if branch:
+                reply_selection.record_effect(conn, branch, global_state, session_state, evaluation,
+                                              self._format_time(now), exchange_hash)
+            if evaluation is not None:
+                session_state = self._decay(session_state, now)
+                global_state = self._apply_global_delta(global_state, evaluation, now)
+                session_state = self._apply_session_delta(session_state, evaluation, now)
+                self._save_global_state(conn, global_state)
+                self._save_session_state(session_id, session_state, conn=conn)
+            record = (self._should_record_event(session_id, evaluation, now, pending=1)
+                      if evaluation is not None else self.event_recording_enabled)
+            self._mark_exchange_processed(conn, session_id, exchange_hash,
+                                          (evaluation or {}).get("affect_delta"))
+            if record:
                 self._record_event(
-                    session_id=session_id,
-                    user_message=cleaned_user_message,
-                    assistant_response=assistant_response,
-                    evaluation={},
-                    raw_response=raw_response,
-                    error=error or "persona evaluation unavailable",
-                    exchange_hash=exchange_hash,
-                    recalled_memory_ids=recalled_memory_ids,
-                    tool_summary=tool_summary,
+                    conn=conn, session_id=session_id, user_message=cleaned_user_message,
+                    assistant_response=assistant_response, evaluation=evaluation or {},
+                    raw_response=raw_response, error=(error or "persona evaluation unavailable")
+                    if evaluation is None else None, exchange_hash=exchange_hash,
+                    recalled_memory_ids=recalled_memory_ids, tool_summary=tool_summary,
                 )
-            return self._snapshot(global_state, session_state, self.fallback_guidance)
-
-        global_state = self._apply_global_delta(global_state, evaluation, now)
-        session_state = self._apply_session_delta(session_id, session_state, evaluation, now)
-        self._mark_exchange_processed(
-            session_id,
-            exchange_hash,
-            evaluation.get("affect_delta", {}),
-        )
-        if self._should_record_event(session_id, evaluation, now):
-            self._record_event(
-                session_id=session_id,
-                user_message=cleaned_user_message,
-                assistant_response=assistant_response,
-                evaluation=evaluation,
-                raw_response=raw_response,
-                error=None,
-                exchange_hash=exchange_hash,
-                recalled_memory_ids=recalled_memory_ids,
-                tool_summary=tool_summary,
-            )
         return self._snapshot(global_state, session_state, self.fallback_guidance)
 
     def _clean_client_status_lines(self, user_message: str) -> str:
@@ -917,6 +921,12 @@ class PersonaStateEngine:
         return state
 
     def _apply_session_decay(self, session_id: str, state: dict, now: datetime) -> dict:
+        decayed = self._decay(state, now)
+        if decayed is not state:
+            self._save_session_state(session_id, decayed)
+        return decayed
+
+    def _decay(self, state: dict, now: datetime) -> dict:
         updated_at = self._parse_iso(state.get("updated_at")) or now
         elapsed_minutes = max(0.0, (now - updated_at).total_seconds() / 60)
         if elapsed_minutes <= 0 or self.session_mood_half_life_minutes <= 0:
@@ -932,7 +942,6 @@ class PersonaStateEngine:
             retention,
         )
         decayed["updated_at"] = self._format_time(now)
-        self._save_session_state(session_id, decayed)
         return decayed
 
     def _apply_global_delta(self, state: dict, evaluation: dict, now: datetime) -> dict:
@@ -941,7 +950,9 @@ class PersonaStateEngine:
             updated[key] = self._clamp_float(float(updated.get(key, self.default_relationship[key])) + delta)
         updated["updated_at"] = self._format_time(now)
 
-        conn = self._connect()
+        return updated
+
+    def _save_global_state(self, conn, updated):
         conn.execute(
             """
             UPDATE persona_global_state
@@ -958,11 +969,8 @@ class PersonaStateEngine:
                 self.profile_id,
             ),
         )
-        conn.commit()
-        conn.close()
-        return updated
 
-    def _apply_session_delta(self, session_id: str, state: dict, evaluation: dict, now: datetime) -> dict:
+    def _apply_session_delta(self, state: dict, evaluation: dict, now: datetime) -> dict:
         updated = dict(state)
         affect_delta = evaluation["affect_delta"]
         relationship_delta = evaluation["relationship_delta"]
@@ -978,11 +986,13 @@ class PersonaStateEngine:
         updated["residue"] = evaluation.get("residue") or updated.get("residue", "")
         updated["inner_thought"] = evaluation.get("inner_thought") or updated.get("inner_thought", "")
         updated["updated_at"] = self._format_time(now)
-        self._save_session_state(session_id, updated)
         return updated
 
-    def _save_session_state(self, session_id: str, state: dict) -> None:
-        conn = self._connect()
+    def _save_session_state(self, session_id: str, state: dict, *, conn=None) -> None:
+        if conn is None:
+            with closing(self._connect()) as owned, owned:
+                self._save_session_state(session_id,state,conn=owned)
+            return
         conn.execute(
             """
             UPDATE persona_session_state
@@ -1009,11 +1019,9 @@ class PersonaStateEngine:
                 session_id,
             ),
         )
-        conn.commit()
-        conn.close()
 
     def _record_event(
-        self,
+        self, conn,
         session_id: str,
         user_message: str,
         assistant_response: str,
@@ -1029,7 +1037,6 @@ class PersonaStateEngine:
         assistant_hash = hashlib.sha256(assistant_response.encode("utf-8")).hexdigest() if assistant_response else None
         user_excerpt = trim_persona_excerpt(user_message, self.event_excerpt_chars)
         assistant_excerpt = trim_persona_excerpt(assistant_response, self.event_excerpt_chars)
-        conn = self._connect()
         conn.execute(
             """
             INSERT OR IGNORE INTO persona_events
@@ -1069,8 +1076,6 @@ class PersonaStateEngine:
                 now,
             ),
         )
-        conn.commit()
-        conn.close()
 
     def _list_sessions(self, limit: int) -> list[dict]:
         safe_limit = max(1, min(100, int(limit or 20)))
@@ -1345,8 +1350,7 @@ class PersonaStateEngine:
             return []
         return parsed if isinstance(parsed, list) else []
 
-    def _exchange_processed(self, session_id: str, exchange_hash: str) -> bool:
-        conn = self._connect()
+    def _exchange_processed(self, conn, session_id: str, exchange_hash: str) -> bool:
         row = conn.execute(
             """
             SELECT 1 FROM persona_exchange_log
@@ -1364,11 +1368,10 @@ class PersonaStateEngine:
                 """,
                 (self.profile_id, session_id, exchange_hash),
             ).fetchone()
-        conn.close()
         return row is not None
 
     def _mark_exchange_processed(
-        self,
+        self, conn,
         session_id: str,
         exchange_hash: str,
         affect_delta: dict[str, Any] | None = None,
@@ -1378,7 +1381,6 @@ class PersonaStateEngine:
             if isinstance(affect_delta, dict)
             else None
         )
-        conn = self._connect()
         conn.execute(
             """
             INSERT OR IGNORE INTO persona_exchange_log
@@ -1393,8 +1395,6 @@ class PersonaStateEngine:
                 self._format_time(self._now()),
             ),
         )
-        conn.commit()
-        conn.close()
 
     def _recent_evaluation_deltas(self, limit: int, session_id: str) -> list[dict]:
         safe_limit = max(1, min(100, int(limit or 1)))
@@ -1412,7 +1412,7 @@ class PersonaStateEngine:
         conn.close()
         return [self._json_dict(row["affect_delta"]) for row in rows]
 
-    def _should_record_event(self, session_id: str, evaluation: dict, now: datetime) -> bool:
+    def _should_record_event(self, session_id: str, evaluation: dict, now: datetime, *, pending=0) -> bool:
         if not self.event_recording_enabled:
             return False
         if self._is_salient_event(evaluation):
@@ -1422,7 +1422,7 @@ class PersonaStateEngine:
         last_event = self._last_event(session_id)
         if last_event and self._similar_to_last_event(evaluation, last_event, now):
             return False
-        return self._processed_exchanges_since_last_event(session_id) >= self.event_batch_size
+        return self._processed_exchanges_since_last_event(session_id) + pending >= self.event_batch_size
 
     def _is_salient_event(self, evaluation: dict) -> bool:
         if evaluation.get("relationship_event"):

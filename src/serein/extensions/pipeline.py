@@ -5,6 +5,7 @@ import re
 from pathlib import Path
 from datetime import datetime, timezone, timedelta
 from ..core.store import Store, Conflict, encode, digest, now
+from ..pipeline_source_guard import ReplyReplaced, selected_replies, retire_replaced_replies
 from ..deployment import identity, task_model, read_settings
 from .pipeline_limits import blocks, routing_blocks, frames_with_lookahead, settlement_window, allowed_ids
 from ..compat.events import Events, reference_blockers
@@ -115,6 +116,7 @@ def initialize(database):
             recover_pipeline_corrections(store.conn)
             from ..imports import archive_imported_originals
             archive_imported_originals(store.conn)
+            retire_replaced_replies(store.conn)
         from ..image_transcription import initialize_failures
         initialize_failures(store.conn)
         # Imported history uses a compact upload boundary rather than thousands
@@ -195,10 +197,17 @@ SCOPE_HEAD="""NOT EXISTS (SELECT 1 FROM pipeline_batches h WHERE h.scope=b.scope
 QUEUE_ORDER="COALESCE(json_extract(b.input_json,'$.queue_order'),b.rowid),COALESCE(json_extract(b.input_json,'$.recovery_path'),''),b.rowid"
 
 
+def recent_messages(conn, first):
+    rows=conn.execute('SELECT r.* FROM raw_events r WHERE source=? AND session_id=? AND r.id<? '
+        'AND julianday(created_at)<=julianday(?)'+selected_replies(conn)+' ORDER BY r.id DESC LIMIT 6',
+        (first['source'],first['original_session_id'],first['id'],first['created_at']))
+    return [task_message(row) for row in rows][::-1]
+
+
 def pending_session_messages(conn, source, session, filters):
     page_size = 48
     query = ('SELECT r.* FROM raw_events r WHERE source=? AND session_id=? '
-             'AND NOT EXISTS (SELECT 1 FROM raw_processing p WHERE p.raw_id=r.id)' + filters)
+             'AND NOT EXISTS (SELECT 1 FROM raw_processing p WHERE p.raw_id=r.id)' + selected_replies(conn) + filters)
     after = None
     while True:
         clause = '' if after is None else ' AND r.id>?'
@@ -250,9 +259,7 @@ def new_batch(database,include_recent,clock=None,*,retry_repair=False):
                         old_data.update(tracks=tracks,next_track_ordinal=ordinal)
                     except RoutingRecoveryError as error:
                         old_data['routing_evidence_error']=str(error)
-                    old_data['recent']=[task_message(row) for row in store.conn.execute(
-                        'SELECT * FROM raw_events WHERE source=? AND session_id=? AND id<? AND julianday(created_at)<=julianday(?) ORDER BY id DESC LIMIT 6',
-                        (first['source'],first['original_session_id'],first['id'],first['created_at']))][::-1]
+                    old_data['recent']=recent_messages(store.conn,first)
                     store.conn.execute('UPDATE pipeline_batches SET input_json=? WHERE id=?',(encode(old_data),old['id']))
                     return {**dict(old),'input_json':encode(old_data)}
                 return dict(old)
@@ -309,7 +316,7 @@ def new_batch(database,include_recent,clock=None,*,retry_repair=False):
             complete_upload=" AND (json_extract(r.metadata_json,'$.import_upload_id') IS NULL OR json_extract(r.metadata_json,'$.import_upload_id') IN (SELECT id FROM file_imports WHERE cursor=COALESCE(json_extract(payload_json,'$.total'),json_array_length(payload_json,'$.entries'))))"
         import_boundary=" AND NOT EXISTS (SELECT 1 FROM pipeline_import_boundaries b WHERE b.upload_id=json_extract(r.metadata_json,'$.import_upload_id') AND b.released=0)"
         import_boundary+=pending_materials.reservation_clause()
-        scopes=store.conn.execute('SELECT r.source,r.session_id FROM raw_events r WHERE NOT EXISTS (SELECT 1 FROM raw_processing p WHERE p.raw_id=r.id)'+complete_upload+import_boundary+' ORDER BY r.id')
+        scopes=store.conn.execute('SELECT r.source,r.session_id FROM raw_events r WHERE NOT EXISTS (SELECT 1 FROM raw_processing p WHERE p.raw_id=r.id)'+selected_replies(store.conn)+complete_upload+import_boundary+' ORDER BY r.id')
         visited = set()
         for source,session in scopes:
             if (source, session) in visited:continue
@@ -363,12 +370,15 @@ def new_batch(database,include_recent,clock=None,*,retry_repair=False):
                     except RoutingRecoveryError as error:
                         tracks=[];ordinal=track_state.next_ordinal(scope,[{'track_id':row[0]} for row in store.conn.execute('SELECT id FROM pipeline_tracks')])
                         routing_error=str(error)
-                recent=[task_message(row) for row in store.conn.execute('SELECT * FROM raw_events WHERE source=? AND session_id=? AND id<? AND julianday(created_at)<=julianday(?) ORDER BY id DESC LIMIT 6',(source,session,eligible[0]['id'],eligible[0]['created_at']))][::-1]
+                recent=recent_messages(store.conn,eligible[0])
                 data={'contract':CONTRACT,'runtime_revision':runtime_revision(),'input_policy':policy,'messages':stable,'parked':parked,'routing_messages':eligible,'tracks':tracks,'next_track_ordinal':ordinal,'scope':scope,'source':source,'recent':recent,'day':watermark.date().isoformat(),'settlement_watermark':watermark.isoformat()}
                 if routing_error:data['routing_evidence_error']=routing_error
                 key='pipeline:'+digest(encode(data))
                 existing=store.conn.execute('SELECT status FROM pipeline_batches WHERE id=?',(key,)).fetchone()
-                if existing:continue
+                if existing:
+                    if existing[0]!='superseded_reply':continue
+                    # Switching back can reproduce the original input hash.
+                    key+=':'+digest(now())[:16]
                 store.conn.execute('INSERT INTO pipeline_batches(id,scope,input_json) VALUES (?,?,?)',(key,scope,encode(data)))
                 return dict(store.conn.execute('SELECT * FROM pipeline_batches WHERE id=?',(key,)).fetchone())
     return None
@@ -651,9 +661,15 @@ def candidates(database,track_ids,*,overflow_out=None):
     """Read the most recent continuation candidates with bounded prompt cost."""
     result=[]
     with Store(database,read_only=True) as store:
+        ignore_replaced=("""
+            AND NOT EXISTS (SELECT 1 FROM fact_event_sources s JOIN raw_events r
+                ON r.source=s.source_system AND r.session_id=s.session_id AND r.source_event_id=s.message_id
+                JOIN superseded_replies old ON old.raw_id=r.id
+                WHERE s.item_id=e.item_id AND r.source_event_id!='')
+            """ if selected_replies(store.conn) else '')
         for track in track_ids:
             rows=store.conn.execute("SELECT e.* FROM pipeline_track_events p JOIN fact_events e ON e.item_id=p.event_id "
-                "WHERE p.track_id=? AND e.status='active' ORDER BY julianday(e.created_at) DESC,e.item_id DESC LIMIT ?",
+                "WHERE p.track_id=? AND e.status='active' "+ignore_replaced+" ORDER BY julianday(e.created_at) DESC,e.item_id DESC LIMIT ?",
                 (track,EVENT_CURATOR_MAX_ACTIVE_LEAVES_PER_TRACK)).fetchall()[::-1]
             for row in rows:
                 refs=[dict(ref) for ref in store.conn.execute('SELECT * FROM fact_event_sources WHERE item_id=? ORDER BY id',(row['item_id'],))]
@@ -1338,7 +1354,7 @@ def accept_curator_omission(database,job_id,error,previous_output,frozen_request
 
 def submit(database,job_id,output):
     try:return _submit(database,job_id,output)
-    except latest.CuratorCoverageError:
+    except (latest.CuratorCoverageError,ReplyReplaced):
         raise  # The validation attempt was already recorded against its frozen request.
     except ValueError as error:
         record_attempt(database,job_id,encode(output),str(error))
@@ -1705,6 +1721,8 @@ async def job(database,batch,request,key,runner):
     output=prepare_stage_output(request,output)
     try:
         accepted=submit(database,identifier,output)
+    except ReplyReplaced:
+        raise
     except latest.CuratorCoverageError as error:
         retry_request={**request,'prompt':curator_repair_prompt(request,output,error)}
         if len(retry_request['prompt'])+len(request['rules'])>policy['max_prompt_chars']:
@@ -1822,7 +1840,7 @@ def extend_track_context(database,component,context_request,*,curator=False):
             'AND EXISTS (SELECT 1 FROM json_each(?) s WHERE r.source=json_extract(s.value,\'$[0]\') '
             'AND r.session_id=json_extract(s.value,\'$[1]\')) '
             'AND (json_extract(p.route_json,\'$.primary_track_id\')=? OR EXISTS (SELECT 1 FROM json_each(p.route_json,\'$.context_track_ids\') WHERE value=?)) '
-            +('' if curator else pending_materials.reservation_clause('r'))+' ORDER BY r.id DESC'+('' if curator else ' LIMIT 6'),
+            +selected_replies(store.conn)+('' if curator else pending_materials.reservation_clause('r'))+' ORDER BY r.id DESC'+('' if curator else ' LIMIT 6'),
             (context_request['before_message_id'],encode(scopes),context_request['track_id'],context_request['track_id'])).fetchall()
         reserved={int(source_id) for (source_id,) in store.conn.execute(
             "SELECT DISTINCT ps.value FROM pipeline_pending_materials pm, json_each(pm.source_ids_json) ps "
@@ -2013,7 +2031,14 @@ async def advance(database,*,include_recent=False,runner=None,retry_repair=False
 
 async def _advance(database,*,include_recent=False,runner=None,retry_repair=False,scheduled=False):
     with execution(database):
-        result=await _advance_frozen(database,include_recent=include_recent,runner=runner,retry_repair=retry_repair,scheduled=scheduled)
+        try:
+            result=await _advance_frozen(database,include_recent=include_recent,runner=runner,retry_repair=retry_repair,scheduled=scheduled)
+        except ReplyReplaced:
+            # A choice changed during the model call. Pick up the current
+            # originals on the same pass without recording a stage failure.
+            with Store(database) as store,store.transaction(immediate=True):
+                retire_replaced_replies(store.conn,changed_during_request=True)
+            result=await _advance_frozen(database,include_recent=include_recent,runner=runner,retry_repair=retry_repair,scheduled=scheduled)
     # Progress sampling is best-effort; it must never affect the pipeline.
     from .pipeline_progress import record_sample
     try:
@@ -2166,6 +2191,8 @@ async def _advance_frozen(database,*,include_recent=False,runner=None,retry_repa
     if not batch:return held_result(database,include_retained=False) or {'status':'current','note':'No stable dialogue units are ready.'}
     try:
         return await _process_frozen(database,batch,runner,scheduled=scheduled)
+    except ReplyReplaced:
+        raise
     except Exception as error:
         # An unexpected local failure belongs to the claimed batch. Manual and
         # file callers retain their own error reporting and retry policies.
@@ -2323,6 +2350,8 @@ async def _process_frozen(database,batch,runner,*,scheduled=False):
     except RoutingRecoveryError as error:return mark_needs_repair(database,batch,error)
     except FactEventSettlementBlockedError as error:
         return pending_materials.park(database,batch,error,automatic_replan=True)
+    except ReplyReplaced:
+        raise
     except ValueError as error:
         if data.get('isolated_groups'):
             raise  # A global child failure is not a failed parent model output.
@@ -2416,10 +2445,11 @@ async def _flush_routes_frozen(database):
         import_boundary=" AND NOT EXISTS (SELECT 1 FROM pipeline_import_boundaries b WHERE b.upload_id=json_extract(r.metadata_json,'$.import_upload_id') AND b.released=0)"
         import_boundary+=pending_materials.reservation_clause()
         # Read cached rows too, so filtering never invents a different unit start.
-        rows=[task_message(r) for r in store.conn.execute("SELECT r.* FROM raw_events r WHERE NOT EXISTS (SELECT 1 FROM raw_processing p WHERE p.raw_id=r.id)"+upload+import_boundary+' ORDER BY r.id')]
+        rows=[task_message(r) for r in store.conn.execute("SELECT r.* FROM raw_events r WHERE NOT EXISTS (SELECT 1 FROM raw_processing p WHERE p.raw_id=r.id)"+selected_replies(store.conn)+upload+import_boundary+' ORDER BY r.id')]
         cached={row[0] for row in store.conn.execute('SELECT raw_id FROM pipeline_routes UNION SELECT raw_id FROM pipeline_route_provenance')}
     for batch in frozen:
         try:await _publish_routes(database,batch,json.loads(batch['input_json']))
+        except ReplyReplaced:continue
         except RoutingRecoveryError as error:mark_needs_repair(database,batch,error)
         except PausedBatch as error:
             with Store(database,read_only=True) as check:
@@ -2453,7 +2483,7 @@ async def _flush_routes_frozen(database):
                 except RoutingRecoveryError as error:
                     tracks=[];ordinal=track_state.next_ordinal(scope,[{'track_id':row[0]} for row in store.conn.execute('SELECT id FROM pipeline_tracks')])
                     routing_error=str(error)
-            recent=[task_message(r) for r in store.conn.execute('SELECT * FROM raw_events WHERE source=? AND session_id=? AND id<? AND julianday(created_at)<=julianday(?) ORDER BY id DESC LIMIT 6',(source,session,messages[0]['id'],messages[0]['created_at']))][::-1]
+            recent=recent_messages(store.conn,messages[0])
             data={'contract':CONTRACT,'runtime_revision':runtime_revision(),'input_policy':config['policy'],'routing_messages':messages,'tracks':tracks,'next_track_ordinal':ordinal,'scope':scope,'recent':recent,'day':current.astimezone(TZ).date().isoformat()}
             if routing_error:data['routing_evidence_error']=routing_error
             key='route:'+digest(encode(data));batch={'id':key,'scope':scope,'input_json':encode(data)}
@@ -2462,6 +2492,7 @@ async def _flush_routes_frozen(database):
             mark_needs_repair(database,batch,RoutingRecoveryError(routing_error))
             continue
         try:await _publish_routes(database,batch,data)
+        except ReplyReplaced:continue
         except RoutingRecoveryError as error:mark_needs_repair(database,batch,error)
         except PausedBatch as error:
             with Store(database,read_only=True) as check:

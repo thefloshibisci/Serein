@@ -694,6 +694,9 @@
   "web/tests/upstream-secrets.test.mjs",
   "web/tests/webAuth.test.mjs",
   "web/vite.config.mjs",
+  "tests/test_reply_selection.py",
+  "tests/test_pipeline_reroll.py",
+  "src/serein/reply_selection.py",
   "src/serein/hook_companion.py",
   "tests/test_hook_companion_v2.py"
 ]

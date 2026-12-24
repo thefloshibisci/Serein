@@ -65,20 +65,36 @@ def _compatible_profile(selected, profile, dimension):
             and isinstance(routes.get('boundaries'), list))
 
 
-def _vector_queries(index, cues, owners, *, passages, model, dimension):
-    for batch in _batches(owners):
-        markers = ','.join('?' for _ in batch)
-        yield index, f'SELECT embedding FROM vectors WHERE id IN ({markers})', batch
+def _warm_stamps(index, stamps, passages, dimension, deadline):
+    # Keep the first complete owners that fit one warm pass. On the next query
+    # the same-generation loader reads any remainder and merges it normally.
+    capacity = typed_surface._ROW_CACHE_BYTES // (8 * dimension + 512)
+    selected = {}
+    for batch in _batches(stamps):
+        _check_deadline(deadline)
+        parts = {}
         if passages:
-            yield index, (
-                'SELECT p.embedding FROM passages p JOIN documents d ON d.id=p.document_id AND d.stamp=p.stamp '
-                f'WHERE p.document_id IN ({markers}) AND p.embedding IS NOT NULL'), batch
-    if cues is not None:
-        for batch in _batches(key for key, kind in owners.items() if kind == 'scene'):
             markers = ','.join('?' for _ in batch)
-            yield cues, ('SELECT embedding FROM memory_cue_passage_embeddings '
-                         f'WHERE scene_id IN ({markers}) AND embedding_model=? AND dimension=?'), (
-                             *batch, model, dimension)
+            parts = dict(index.execute(
+                'SELECT document_id,count(*) FROM passages '
+                f'WHERE document_id IN ({markers}) GROUP BY document_id', batch))
+        for key in batch:
+            size = 1 + parts.get(key, 0)
+            if size <= capacity:
+                selected[key] = stamps[key]
+                capacity -= size
+        if not capacity:
+            break
+    return selected
+
+
+def _cue_values(cues, owners, model, dimension):
+    scenes = (key for key, kind in owners.items() if kind == 'scene')
+    for batch in _batches(scenes):
+        markers = ','.join('?' for _ in batch)
+        yield from cues.execute('SELECT embedding FROM memory_cue_passage_embeddings '
+            f'WHERE scene_id IN ({markers}) AND embedding_model=? AND dimension=?',
+            (*batch, model, dimension))
 
 
 def prepare(settings, *, budget_seconds=30.0):
@@ -101,8 +117,8 @@ def prepare(settings, *, budget_seconds=30.0):
                     or index.execute('PRAGMA user_version').fetchone()[0] != 1
                     or not index.execute("SELECT 1 FROM settings WHERE key='build_counts'").fetchone()):
                 return receipt
-            indexed = {row['id'] for row in index.execute(
-                "SELECT id FROM documents WHERE kind IN ('event','scene')")}
+            indexed = {row['id']:row['stamp'] for row in index.execute(
+                "SELECT id,stamp FROM documents WHERE kind IN ('event','scene')")}
             # These headers only bound work. Request-time reads still check all
             # source access, freshness, domain rules and live surface settings.
             owners = {row['id']: row['kind'] for row in canonical.execute(
@@ -120,22 +136,18 @@ def prepare(settings, *, budget_seconds=30.0):
             passages = bool(selected.recall.get('passages_enabled') and 'passages' in tables)
             cue_path = Path(selected.index).parent / 'memory_cue_passage_embeddings.sqlite'
             cues = _connect(stack, cue_path, deadline) if cue_path.is_file() else None
-            queries = list(_vector_queries(index, cues, owners, passages=passages,
-                                          model=profile['model'], dimension=dimension))
-            count = 0
-            for connection, statement, parameters in queries:
-                _check_deadline(deadline)
-                count += connection.execute('SELECT count(*) FROM (' + statement + ')', parameters).fetchone()[0]
-                if count > typed_surface._VECTOR_CACHE_LIMIT:
-                    receipt['reason'] = 'vector_cache_capacity'
-                    return receipt
-            for connection, statement, parameters in queries:
-                _check_deadline(deadline)
-                for row in connection.execute(statement, parameters):
+            stamps = {key:indexed[key] for key in owners}
+            selected_stamps = _warm_stamps(index, stamps, passages, dimension, deadline)
+            complete = len(selected_stamps) == len(stamps)
+            for group in typed_surface._vector_rows(index, selected_stamps, passages):
+                for row in group:
+                    receipt['invalid_vectors' if row[-1] is None else 'vectors'] += 1
+            if cues is not None:
+                for number, row in enumerate(_cue_values(cues, owners, profile['model'], dimension)):
                     _check_deadline(deadline)
-                    if receipt['vectors'] + receipt['invalid_vectors'] >= typed_surface._VECTOR_CACHE_LIMIT:
-                        receipt.update(status='partial', reason='vector_cache_capacity')
-                        return receipt
+                    if number >= typed_surface._VECTOR_CACHE_LIMIT:
+                        complete = False
+                        break
                     try:
                         typed_surface._decode_vector(row['embedding'])
                     except (TypeError, ValueError, OverflowError):
@@ -147,10 +159,6 @@ def prepare(settings, *, budget_seconds=30.0):
             jieba.initialize()
             _check_deadline(deadline)
             if len(owners) >= 100:
-                stamps = {row['id']: row['stamp'] for row in index.execute(
-                    "SELECT id,stamp FROM documents WHERE kind IN ('event','scene')")
-                    if row['id'] in owners}
-                typed_surface._vector_rows(index, stamps, passages)
                 for row in typed_surface._document_payloads(canonical, stamps):
                     _check_deadline(deadline)
                     typed_surface._document_stamp(row['id'], row['kind'], row['revision'],
@@ -172,7 +180,10 @@ def prepare(settings, *, budget_seconds=30.0):
                             if term and len(term) <= 128 and not any('一' <= ch <= '鿿' for ch in term):
                                 _term_pattern(term)
                 _check_deadline(deadline)
-            receipt.update(status='warmed', reason='existing_vectors_only')
+            if complete:
+                receipt.update(status='warmed', reason='existing_vectors_only')
+            else:
+                receipt.update(status='partial', reason='vector_cache_capacity')
     except _DeadlineReached:
         receipt.update(status='partial', reason='time_budget')
     except Exception:
@@ -217,13 +228,17 @@ def after_update(settings):
                 "SELECT id FROM documents WHERE kind IN ('scene','event') AND lifecycle='active' AND manual_surface=1")}
             stamps = {row[0]:row[1] for row in db.execute(
                 "SELECT id,stamp FROM documents WHERE kind IN ('scene','event')") if row[0] in owners}
-            if not 100 <= len(stamps) <= typed_surface._VECTOR_CACHE_LIMIT:
+            if len(stamps) < 100:
                 return
+            dimension = json.loads(db.execute(
+                "SELECT value FROM settings WHERE key='embedding_dimension'").fetchone()[0])
+            passages = bool(selected.recall.get('passages_enabled'))
+            stamps = _warm_stamps(db, stamps, passages, dimension, deadline)
             trace = {}
             handle = typed_surface._hook_clock.set(trace)
             try:
                 _check_deadline(deadline)
-                rows = typed_surface._vector_rows(db,stamps,bool(selected.recall.get('passages_enabled')))
+                rows = typed_surface._vector_rows(db,stamps,passages)
             finally:
                 typed_surface._hook_clock.reset(handle)
             logging.getLogger('uvicorn.error.serein_recall').info(

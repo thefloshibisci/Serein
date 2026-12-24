@@ -18,6 +18,7 @@ import json
 from datetime import datetime, timezone
 
 from ..core.store import Store
+from ..pipeline_source_guard import selected_replies
 
 # Sliding window used to measure throughput.
 MIN_SAMPLES = 3
@@ -54,7 +55,7 @@ def _admission_scope_clause(conn):
     Excludes archive-only outcomes, closed import boundaries and events held
     pending image transcription. Uses the ``raw_events r`` alias.
     """
-    clause = ""
+    clause = selected_replies(conn)
     if _table_exists(conn, "pipeline_import_boundaries"):
         clause += (
             " AND NOT EXISTS (SELECT 1 FROM pipeline_import_boundaries b "

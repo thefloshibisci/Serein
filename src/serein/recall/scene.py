@@ -41,9 +41,11 @@ def domain_rejection(document, query, policy):
         cues = document['metadata'].get('scene_cues') or []
         if isinstance(cues, str):
             cues = [cues]
+        identifier = document['id']
         explicit = query.names_title(document['title']) or any(
-            query.names_title(cue) for cue in cues if isinstance(cue, str)) or bool(
-                re.search(r'(?<![a-zA-Z0-9_:-])' + re.escape(document['id']) + r'(?![a-zA-Z0-9_:-])', query.text))
+            query.names_title(cue) for cue in cues if isinstance(cue, str)) or (
+                identifier in query.text and re.search(
+                    r'(?<![a-zA-Z0-9_:-])' + re.escape(identifier) + r'(?![a-zA-Z0-9_:-])', query.text))
         if not explicit:
             return 'domain_explicit_only'
     return None

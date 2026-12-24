@@ -57,25 +57,23 @@ def rerank_lane_with_freshness(
     query: str,
     default_weight: float = 0.015,
     recent_weight: float = 0.05,
+    copy_rows: bool = True,
 ) -> list[dict[str, Any]]:
     """Apply a bounded within-lane recency prior without changing evidence scores."""
 
-    output = [deepcopy(row) for row in rows]
+    # The mixed lane owns its freshly built rows and reads nested evidence only.
+    output = [deepcopy(row) for row in rows] if copy_rows else list(rows)
+    dates = {str(row.get("memory_date") or "") for row in output}
+    times = {date: _memory_time(date) for date in dates}
     explicit_recent = any(marker in str(query or "") for marker in _RECENT_QUERY_MARKERS)
     weight = max(0.0, min(0.1, recent_weight if explicit_recent else default_weight))
-    dated = sorted(
-        {
-            _memory_time(row.get("memory_date"))
-            for row in output
-            if _memory_time(row.get("memory_date")) > 0
-        }
-    )
+    dated = sorted({value for value in times.values() if value > 0})
     date_rank = {
         value: (index / max(1, len(dated) - 1) if len(dated) > 1 else 1.0)
         for index, value in enumerate(dated)
     }
     for row in output:
-        timestamp = _memory_time(row.get("memory_date"))
+        timestamp = times[str(row.get("memory_date") or "")]
         freshness = date_rank.get(timestamp, 0.0)
         semantic_score = _score(row)
         row["freshness"] = {
@@ -94,7 +92,7 @@ def rerank_lane_with_freshness(
         key=lambda row: (
             row.get("rerank_score") is None,
             -float(row.get("rerank_score") or 0.0),
-            -_memory_time(row.get("memory_date")),
+            -times[str(row.get("memory_date") or "")],
             -float(row.get("score") or 0.0),
             str(row.get("owner_id") or ""),
         )

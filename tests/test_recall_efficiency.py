@@ -138,3 +138,67 @@ def test_scope_rejection_does_not_query_candidate_entities(birthday_recall, monk
     monkeypatch.setattr(ObservedEntityShadowIndex, 'owner_query_matches', unexpected)
     result = engine.run('还记得吗？', method='semantic', min_cosine=.5, user_utterance=True)
     assert result['status'] == 'skipped' and scored == []
+
+
+def test_signal_readers_share_config_only_within_request(birthday_recall, monkeypatch):
+    from serein.recall import legacy_indexes
+    engine, _, _ = birthday_recall
+    real = legacy_indexes.config
+    calls = []
+    def config(settings):
+        calls.append(settings)
+        return real(settings)
+    monkeypatch.setattr(legacy_indexes, 'config', config)
+    for number in (1, 2):
+        result = engine.run('还记得你的生日吗？', method='semantic', min_cosine=.5, user_utterance=True)
+        assert result['selected_refs'] == ['scene:assistant_birthday']
+        assert len(calls) == number
+
+
+def test_entity_batch_preserves_kind_id_pairs_and_longest_match(tmp_path):
+    import sqlite3
+    from contextlib import closing
+    from serein.recall.germany.memory_recall.observed_entities import ObservedEntityShadowIndex
+
+    index = ObservedEntityShadowIndex({'state_dir': str(tmp_path)})
+    with closing(sqlite3.connect(index.db_path)) as db, db:
+        db.execute('CREATE TABLE observed_entities(owner_kind,owner_id,entity_key,entity_text,'
+                   'occurrence_count,source_count,confidence_basis,scope_eligible)')
+        db.executemany('INSERT INTO observed_entities VALUES (?,?,?,?,2,1,"fixture",0)', [
+            ('scene','s1','fruit','草莓'), ('event','e1','cake','草莓蛋糕'),
+            ('scene','e1','cake','草莓蛋糕'), ('event','s1','cake','草莓蛋糕')])
+    keys = {('event',f'e{i}') for i in range(299)} | {('scene','s1')}
+    matches = index.owner_query_matches('吃草莓蛋糕', owner_keys=keys)
+    assert [(row['owner_kind'],row['owner_id'],row['entity']) for row in matches] == [('event','e1','草莓蛋糕')]
+
+
+def test_freshness_parses_each_date_once_and_preserves_evidence(monkeypatch):
+    from serein.recall.germany.memory_recall import typed_candidate_shadow as ranking
+    original = ranking._memory_time
+    calls = []
+    def parse(value):
+        calls.append(value)
+        return original(value)
+    monkeypatch.setattr(ranking,'_memory_time',parse)
+    rows = [{'owner_id':str(i),'score':.8,'memory_date':date,'passages':[{'text':str(i)}]}
+            for i,date in enumerate(('2024-07-15', '2024-05-03', '2024-07-15', 'unknown'))]
+    found = ranking.rerank_lane_with_freshness(rows,query='最近一起去看过什么？')
+    assert [row['owner_id'] for row in found] == ['0','2','1','3']
+    assert len(calls) == 3
+    assert all(row['passages'][0]['text'] == row['owner_id'] and row['score'] == .8 for row in found)
+    assert all('freshness' not in row for row in rows)
+    found[0]['passages'][0]['text'] = 'changed'
+    assert rows[0]['passages'][0]['text'] == '0'
+
+
+def test_explicit_domain_keeps_exact_id_boundaries_and_cue_matching():
+    from serein.recall.policy import RecallPolicy
+    from serein.recall.query import Query
+    from serein.recall.scene import domain_rejection
+    doc = {'id':'demo.123', 'kind':'scene', 'title':'草莓蛋糕',
+           'metadata':{'domain':'tech', 'scene_cues':['北极星']}}
+    policy = RecallPolicy(domains={'tech':'explicit_only'})
+    for text in ('上次的草莓蛋糕', '说说北极星', '阅读 demo.123。'):
+        assert domain_rejection(doc,Query(text),policy) is None
+    for text in ('其他内容', 'demo.1234', 'x:demo.123', 'demox123', 'demo.123-more'):
+        assert domain_rejection(doc,Query(text),policy) == 'domain_explicit_only'

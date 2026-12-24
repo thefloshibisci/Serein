@@ -198,3 +198,88 @@ def test_worker_refresh_primes_only_dirty_payloads(tracked,monkeypatch):
     fetch(0,'hit')
     settings.writable=False
     assert not epochs.setup(settings)
+
+
+def test_passages_over_decode_lru_still_have_generation_hits(tracked):
+    path,db,stamps,fetch=tracked
+    with db:
+        db.executemany("INSERT INTO passages SELECT id,?,stamp,0,2,'AB','[1,0]' FROM documents",
+                       [(i,) for i in range(2, 35)])
+    full=fetch(len(stamps),'full')
+    assert len(full[1])>4096
+    assert fetch(0,'hit') is full
+    with db:
+        db.execute("UPDATE passages SET embedding='[0,1]' WHERE document_id='7' AND ordinal=12")
+    fetch(1)
+    subset={k:v for k,v in stamps.items() if k!='8'}
+    assert all(row[0]!='8' for group in fetch(0,'hit',ids=subset) for row in group)
+    assert sum(map(len,fetch(0,'hit')))==sum(map(len,full))
+
+
+def test_large_owner_only_misses_its_own_payload(tracked,monkeypatch):
+    path,db,stamps,fetch=tracked
+    monkeypatch.setattr(t,'_ROW_CACHE_BYTES',512*1024)
+    with db:
+        db.execute("UPDATE passages SET text=? WHERE document_id='0'",('X'*600000,))
+    fetch(1)
+    assert '0' not in t._ROW_STATE['stamps']
+    rows=fetch(1)
+    assert len(rows[0])==len(rows[1])==len(stamps)
+    assert len(rows[1][0][1]['text'])==600000
+    with db:
+        db.execute("UPDATE passages SET text='edit' WHERE document_id='3'")
+    fetch(2)
+    with db:
+        db.execute("DELETE FROM passages WHERE document_id='0'")
+    fetch(1)
+    fetch(0,'hit')
+
+
+def test_startup_warms_existing_large_generation(tracked,monkeypatch):
+    import json
+    path,db,stamps,fetch=tracked
+    main=path.with_name('main.sqlite')
+    profile={'provider_host':'fixture.invalid','model':'fixture'}
+    routing=path.with_name('routing.json')
+    routing.write_text(json.dumps({'format':'serein-query-routes-v1','dimension':2,
+        'generation':'test','policy':{},'profile':profile,'routes':[{}],'boundaries':[]}))
+    with closing(sqlite3.connect(main)) as canonical,canonical:
+        canonical.execute('create table documents(id,kind,lifecycle,manual_surface)')
+        canonical.executemany("insert into documents values(?,'scene','active',1)",[(k,) for k in stamps])
+    with db:
+        db.execute("INSERT INTO settings VALUES ('embedding_profile',?)",(json.dumps(profile),))
+        db.executemany("INSERT INTO passages SELECT id,?,stamp,0,2,'AB','[1,0]' FROM documents",
+                       [(i,) for i in range(2, 35)])
+        db.execute("UPDATE vectors SET embedding='invalid' WHERE id='1'")
+    settings=SimpleNamespace(index=path,database=main,reranker={'test':True},
+        recall={'passages_enabled':True,'routing_file':routing},embedding={'endpoint':'https://fixture.invalid'})
+    monkeypatch.setattr(warmup,'effective_settings',lambda s:s)
+    monkeypatch.setattr(t,'_document_payloads',lambda *args: ())
+    with closing(sqlite3.connect(main)) as canonical:
+        canonical.execute('CREATE TABLE evidence_bindings(document_id,source_id,active)')
+    t.clear_vector_rows()
+    receipt=warmup.prepare(settings)
+    assert receipt['status']=='warmed' and receipt['invalid_vectors']==1
+    assert receipt['vectors']==len(stamps)*35-1
+    fetch(0,'hit')
+
+
+def test_legacy_index_partial_hit_reloads_after_write(tmp_path,monkeypatch):
+    path=tmp_path/'legacy.db'
+    stamps=dict.fromkeys(map(str,range(120)),'v1')
+    monkeypatch.setattr(t,'_ROW_CACHE_BYTES',8192)
+    with closing(sqlite3.connect(path)) as db:
+        db.row_factory=sqlite3.Row
+        with db:
+            db.execute('CREATE TABLE vectors(id TEXT PRIMARY KEY, embedding TEXT)')
+            db.executemany("INSERT INTO vectors VALUES (?,'[1,0]')",[(k,) for k in stamps])
+        try:
+            t._vector_rows(db,stamps,False)
+            retained=t._ROW_STATE['stamps']
+            assert 0 < len(retained) < len(stamps)
+            assert t._vector_rows(db,stamps,False)==t._read_vectors(db,stamps,False)
+            with db:
+                db.execute("UPDATE vectors SET embedding='[0,1]' WHERE id=?",(next(iter(retained)),))
+            assert t._vector_rows(db,stamps,False)==t._read_vectors(db,stamps,False)
+        finally:
+            t.clear_vector_rows()

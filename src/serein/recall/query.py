@@ -1,6 +1,7 @@
 """Explicit query intent. Routing never drops entity names from a reranker query."""
 
 from dataclasses import dataclass
+from functools import cached_property
 import re
 import unicodedata
 
@@ -31,6 +32,10 @@ class Query:
         quoted = re.findall(r'[《「“"]([^》」”"]{2,80})[》」”"]', self.text)
         return quoted[0] if len(quoted) == 1 else self.text.strip()
 
+    @cached_property
+    def _compact_text(self):
+        return compact(self.text)
+
     def names_title(self, title):
         key = compact(title)
-        return len(key) >= 2 and key in compact(self.text)
+        return len(key) >= 2 and key in self._compact_text

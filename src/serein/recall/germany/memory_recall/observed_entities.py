@@ -74,7 +74,8 @@ class ObservedEntityShadowIndex:
         where_sql = ''
         params: list[str] = []
         if allowed is not None:
-            where_sql = ' WHERE ' + ' OR '.join(('(owner_kind=? AND owner_id=?)' for _ in allowed))
+            pairs = ','.join('(?,?)' for _ in allowed)
+            where_sql = f' WHERE (owner_kind, owner_id) IN (VALUES {pairs})'
             for kind, owner_id in sorted(allowed):
                 params.extend([kind, owner_id])
         with closing(self._connect(readonly=True)) as conn:

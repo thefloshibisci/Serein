@@ -143,6 +143,8 @@ class RawEventStore:
             )
             """
         )
+        from ...reply_selection import initialize
+        initialize(conn)
         columns = {row[1] for row in conn.execute("PRAGMA table_info(raw_events)")}
         for name, declaration in (
             ("image_transcription_status", "TEXT NOT NULL DEFAULT ''"),
@@ -381,6 +383,9 @@ class RawEventStore:
         conn = self._connect()
         try:
             result = self._insert_event_on_connection(conn, event)
+            if result[1] and event['source'] in ('serein_chat', 'orangechat'):
+                from ...reply_selection import on_archive
+                on_archive(conn, event, result[1], result[0] == 'inserted')
             conn.commit()
             return result
         finally:

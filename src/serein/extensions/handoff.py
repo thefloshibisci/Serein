@@ -146,10 +146,12 @@ def factory(services, options):
             recent_scenes = recent_documents('scene', selection['recent_scene_limit']) if selection['recent_scenes'] else []
             for recent in (recent_events, recent_scenes):
                 documents.extend(item for item in reversed(recent) if item['id'] not in existing_ids)
+            from ..pipeline_source_guard import selected_replies
+            visible_replies = selected_replies(reader.store.conn)
             raw_ids=set()
             recent_raw=[]
             if selection['recent_originals']:
-                sql='SELECT r.* FROM raw_events r WHERE '+READABLE
+                sql='SELECT r.* FROM raw_events r WHERE '+READABLE+visible_replies
                 params=[]
                 if source_session_id:
                     sql+=' AND r.session_id=?';params.append(source_session_id)
@@ -168,7 +170,7 @@ def factory(services, options):
                 # Archive-only imports may have a compact boundary instead of per-message processing markers.
                 pending_clause += (" AND NOT EXISTS (SELECT 1 FROM pipeline_import_boundaries b "
                     "WHERE b.upload_id=json_extract(r.metadata_json,'$.import_upload_id') AND b.released=0)")
-            raw = reader.store.conn.execute('SELECT r.* FROM raw_events r WHERE '+READABLE+' AND '+pending_clause+
+            raw = reader.store.conn.execute('SELECT r.* FROM raw_events r WHERE '+READABLE+visible_replies+' AND '+pending_clause+
                 (' AND r.session_id=?' if source_session_id else '')+' ORDER BY r.id',
                 (source_session_id,) if source_session_id else ()).fetchall()
             if not selection['pending_originals']:raw=[]

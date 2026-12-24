@@ -12,6 +12,7 @@ from functools import lru_cache
 import json
 import math
 import hashlib
+from sys import getsizeof
 from contextvars import ContextVar
 
 _hook_clock = ContextVar('hook_clock', default=None)
@@ -39,7 +40,7 @@ from .index import Search, content_stamp, unit_vector
 from .rendering import render
 from .person_references import resolve_person_references
 from .reranker_input import memory_document
-from .legacy_indexes import lexical_index, cue_index
+from .legacy_indexes import retrieval_indexes
 from .germany.memory_recall.fact_event_lexical_shadow import _source_hash as lexical_hash
 from ..deployment import read_from_store
 
@@ -144,6 +145,28 @@ def _rows_for_ids(conn, statement, identifiers):
 # canonical visibility decisions, query, ranking or final response.
 _ROW_LOCK = Lock()
 _ROW_STATE = {}
+# Row reuse is independent of the small JSON decode LRU. Budget the payload
+# in bytes so adding a passage cannot evict the entire index generation.
+_ROW_CACHE_BYTES = 96 * 1024 * 1024
+
+
+def _cache_payload(rows, stamps):
+    """Retain complete owners. Oversized owners are still scored on every query."""
+    sizes = dict.fromkeys(stamps, 0)
+    for group in rows:
+        for row in group:
+            sizes[row[0]] += getsizeof(row) + getsizeof(row[-1])
+    for owner, part, _ in rows[1]:
+        sizes[owner] += getsizeof(part) + getsizeof(part['text'])
+    if sum(sizes.values()) <= _ROW_CACHE_BYTES:
+        return rows, dict(stamps)
+    remaining = _ROW_CACHE_BYTES
+    kept = {}
+    for owner, size in sizes.items():
+        if size <= remaining:
+            kept[owner] = stamps[owner]
+            remaining -= size
+    return tuple([row for row in group if row[0] in kept] for group in rows), kept
 
 
 def clear_vector_rows():
@@ -188,17 +211,22 @@ def _merge_rows(old, fresh, unchanged):
     return whole,parts
 
 
-def _load_generation(db, state, stamps, passages):
+def _load_generation(db, state, stamps, passages, generation):
     from .vector_epochs import snapshot
-    contract, tags = snapshot(db)
     reusable = set()
-    if (contract is not None and state.get('contract') == contract
-            and state.get('passages') == passages):
-        for key,stamp in stamps.items():
-            tag = tags.get(key)
-            if (tag is not None and tag[0] == stamp and tag == state['tags'].get(key)
-                    and state['stamps'].get(key) == stamp):
-                reusable.add(key)
+    if state.get('key') == generation and db.execute('PRAGMA data_version').fetchone()[0] == generation[0]:
+        # Same pinned generation, including legacy indexes without edit markers.
+        reusable = {owner for owner,stamp in stamps.items() if state['stamps'].get(owner) == stamp}
+        contract,tags = state['contract'],state['tags']
+    else:
+        contract, tags = snapshot(db)
+        if (contract is not None and state.get('contract') == contract
+                and state.get('passages') == passages):
+            for key,stamp in stamps.items():
+                tag = tags.get(key)
+                if (tag is not None and tag[0] == stamp and tag == state['tags'].get(key)
+                        and state['stamps'].get(key) == stamp):
+                    reusable.add(key)
     needed = {key:stamp for key,stamp in stamps.items() if key not in reusable}
     fresh = _read_vectors(db, needed, passages) if needed else ([],[])
     rows = _merge_rows(state['rows'],fresh,reusable) if reusable else fresh
@@ -235,7 +263,7 @@ def _vector_rows(conn, stamps, passages):
             return tuple([r for r in group if r[0] in stamps] for group in state['rows'])
         db.execute('BEGIN')
         try:
-            rows,contract,tags,mode,count = _load_generation(db,state,stamps,passages)
+            rows,contract,tags,mode,count = _load_generation(db,state,stamps,passages,key)
         finally:
             db.rollback()
         after = os.stat(path)
@@ -243,10 +271,10 @@ def _vector_rows(conn, stamps, passages):
             # As with explicitly pinned readers, use only the caller's index.
             _record_cache('swap',len(stamps))
             return _read_vectors(conn,stamps,passages)
-        if (sum(map(len,rows)) <= _VECTOR_CACHE_LIMIT and
-                version == db.execute('PRAGMA data_version').fetchone()[0] and
+        if (version == db.execute('PRAGMA data_version').fetchone()[0] and
                 (after.st_mtime_ns,after.st_ctime_ns,after.st_size) == key[1:3]+key[4:]):
-            state.update(key=key,rows=rows,stamps=dict(stamps),passages=passages,
+            retained, eligible = _cache_payload(rows, stamps)
+            state.update(key=key,rows=retained,stamps=eligible,passages=passages,
                          contract=contract,tags=tags)
         else:
             mode='uncached'
@@ -279,8 +307,7 @@ class Snapshot:
         vector = unit_vector(embedding['embedding'], dimension) if dimension is not None else []
         self.query_vector = vector
         self.cutoff = cutoff
-        self.lexical=lexical_index(settings)
-        self.cues=cue_index(settings,profile=embedding['profile'])
+        self.lexical, self.cues = retrieval_indexes(settings, embedding['profile'])
         indexed = {row['id']: dict(row) for row in search.conn.execute(
             "SELECT * FROM documents WHERE kind IN ('scene','event')")}
         canonical = search.reader.store.conn
@@ -523,7 +550,7 @@ def mixed_candidates(snapshot, found, members, query):
                      'memory_date':doc['memory_date'],'score':score,'passages':evidence,
                      'score_components':components,'candidate_sources':sources,
                      'signal_scores':{f'{name}_cosine':value for name,value in components.items()}})
-    return rerank_lane_with_freshness(rows,query=query.text)
+    return rerank_lane_with_freshness(rows,query=query.text,copy_rows=False)
 
 
 _RECALL_INTENT = re.compile(r'还记得|记得|想起|回忆|上次(?:聊|说|看|读|做)')

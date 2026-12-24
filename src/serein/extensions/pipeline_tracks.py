@@ -3,6 +3,7 @@ import json
 import re
 from datetime import datetime, timedelta, timezone
 from ..core.store import digest, encode
+from ..pipeline_source_guard import selected_replies
 from . import pipeline_latest as latest
 
 
@@ -57,7 +58,7 @@ def load_tracks(store, source, session, before_id, message, *, lookback_days=3):
     anchors={}
     rows=store.conn.execute('SELECT r.*,p.route_json FROM pipeline_routes p JOIN raw_events r ON r.id=p.raw_id '
         'WHERE r.source=? AND r.id<? AND julianday(r.created_at)>=julianday(?) '
-        'AND julianday(r.created_at)<=julianday(?) ORDER BY r.id DESC',
+        'AND julianday(r.created_at)<=julianday(?)'+selected_replies(store.conn)+' ORDER BY r.id DESC',
         (source,before_id,lower.isoformat(),reference.isoformat()))
     for row in rows:
         if row['id'] < cutoff:continue
@@ -74,7 +75,9 @@ def load_tracks(store, source, session, before_id, message, *, lookback_days=3):
     cards=[]
     revoked_row=store.conn.execute("SELECT value_json FROM background_state WHERE name='pipeline_deleted_source_tracks'").fetchone()
     revoked=set(json.loads(revoked_row[0])) if revoked_row else set()
-    for row in store.conn.execute('SELECT id,card_json,scope FROM pipeline_tracks ORDER BY id'):
+    active_anchors=(" WHERE NOT EXISTS (SELECT 1 FROM json_each(card_json,'$.recent_source_message_ids') anchor "
+        "JOIN superseded_replies old ON old.raw_id=anchor.value)" if selected_replies(store.conn) else "")
+    for row in store.conn.execute('SELECT id,card_json,scope FROM pipeline_tracks'+active_anchors+' ORDER BY id'):
         if row['id'] in revoked:continue
         anchor=anchors.get(row['id'])
         if anchor is None:continue
