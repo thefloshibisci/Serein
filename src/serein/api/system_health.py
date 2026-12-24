@@ -22,6 +22,7 @@ def _pipeline(conn, current, has_schedule):
         SELECT json_extract(value_json,'$.status') AS status,
                json_extract(value_json,'$.stop_requested') AS stopped,
                json_extract(value_json,'$.lease_until') AS lease,
+               json_extract(value_json,'$.updated_at') AS updated_at,
                json_extract(value_json,'$.next_attempt_at') AS retry_at
         FROM background_state WHERE name='work:pipeline'
     """).fetchone()
@@ -29,17 +30,19 @@ def _pipeline(conn, current, has_schedule):
         state = work['status']
         if work['stopped'] or state == 'paused':
             return '整理已暂停', False
+        last = work['retry_at'] or work['updated_at'] or 0
+        overdue = 0 < last <= current.timestamp() - 86400
         if state == 'awaiting_agent':
-            return '等待 Agent', False
+            return '等待 Agent', overdue
         if state == 'running':
             lease = work['lease'] or 0
             if lease >= current.timestamp():
                 return '整理进行中', False
             return '整理中断，待自动恢复', 0 < lease <= current.timestamp() - 86400
         if state == 'queued' and not work['retry_at']:
-            return '整理排队中', False
+            return '整理排队中', overdue
         if state in ('queued', 'failed', 'interrupted', 'retry_wait', 'needs_repair', 'blocked'):
-            return '整理待自动重试', 0 < (work['retry_at'] or 0) <= current.timestamp() - 86400
+            return '整理待自动重试', overdue
     if not has_schedule:
         return '整理调度未初始化', False
     if current.hour < 3:
@@ -48,6 +51,9 @@ def _pipeline(conn, current, has_schedule):
                        (current.date().isoformat(),)).fetchone()
     if row is None:
         # The scheduler only writes a receipt on settlement or a hold.
+        last = conn.execute('SELECT MAX(day) FROM pipeline_schedule').fetchone()[0]
+        if last and last < (current.date() - timedelta(days=1)).isoformat():
+            return '昨日和今日均无结算记录', True
         return '今日暂无结算记录', False
     return ('今日整理已完成' if row[0] else '今日整理尚未完成'), False
 
