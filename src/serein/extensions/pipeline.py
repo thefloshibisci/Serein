@@ -355,10 +355,13 @@ def new_batch(database,include_recent,clock=None,*,retry_repair=False):
                         eligible=eligible[:-len(last)]
                 if following and not dialogue_unit_is_complete(following) and not unanswered(following):
                     eligible = [*eligible, *following]
+                from .pipeline_recovery import aligned_units
+                units = aligned_units(store.conn, dialogue_units(eligible))
+                eligible = [m for unit in units for m in unit]
                 stable=[];parked=[];unanswered_ids=[]
                 # Reply envelopes determine completion / parked tails, while the latest
                 # Router supplies individual messages as Curator ownership atoms.
-                for unit in dialogue_units(eligible):
+                for unit in units:
                     if unanswered(unit):
                         unanswered_ids.extend(m['id'] for m in unit)
                         stable.extend(unit)
@@ -459,10 +462,11 @@ def cached_route_result(database,data):
     """Turn only a complete, bounded cache hit into a normalized batch result."""
     expected=[item['id'] for item in data['routing_messages']]
     with Store(database,read_only=True) as store:
-        rows=[store.conn.execute('SELECT route_json FROM pipeline_routes WHERE raw_id=?',(key,)).fetchone() for key in expected]
-        # A removed cache row may still have an intact recorded producer.
-        rows=[row or store.conn.execute('SELECT route_json FROM pipeline_route_provenance WHERE raw_id=?',(key,)).fetchone() for key,row in zip(expected,rows)]
-        if not rows or not all(rows):return None
+        rows=store.conn.execute("""SELECT coalesce(r.route_json,p.route_json) FROM json_each(?) m
+            LEFT JOIN pipeline_routes r ON r.raw_id=m.value
+            LEFT JOIN pipeline_route_provenance p ON p.raw_id=m.value ORDER BY m.key""",
+            (encode(expected),)).fetchall()
+        if not rows or any(row[0] is None for row in rows):return None
         try:assignments=[json.loads(row[0]) for row in rows]
         except (TypeError,ValueError) as error:
             raise RoutingRecoveryError('cached route JSON is invalid') from error
@@ -582,7 +586,14 @@ def router_jobs(database,batch):
     return [row for _,row in indexed]
 
 
-def _router_prefix(data,request,cursor):
+def _router_boundaries(messages):
+    boundaries={0};end=0
+    for unit in iter_dialogue_units(messages):
+        end+=len(unit);boundaries.add(end)
+    return boundaries
+
+
+def _router_prefix(data,request,cursor,boundaries):
     messages=request.get('messages')
     if not isinstance(messages,list) or not messages or not all(isinstance(m,dict) for m in messages):
         raise RoutingRecoveryError('frozen Router request has no valid message prefix')
@@ -595,9 +606,6 @@ def _router_prefix(data,request,cursor):
             or not isinstance(request.get('active_tracks'),list)
             or type(request.get('next_track_ordinal')) is not int or request['next_track_ordinal']<1):
         raise RoutingRecoveryError('invalid frozen Router request contract/cards/ordinal')
-    boundaries={0};end=0
-    for unit in dialogue_units(data['routing_messages']):
-        end+=len(unit);boundaries.add(end)
     if cursor not in boundaries or cursor+len(messages) not in boundaries:
         raise RoutingRecoveryError('frozen Router frame splits a dialogue unit')
     proof=request.get('routing_frame')
@@ -630,6 +638,7 @@ def assert_router_state(data,request,cards,ordinal,prior):
 async def route_batch(database,batch,data,runner):
     # Replay each saved job against its own request, not today's chunking/cards.
     # Even an unfinished request reserves its input; global routes cannot replace it.
+    boundaries=_router_boundaries(data['routing_messages'])
     frozen=router_jobs(database,batch)
     cards=list(data['tracks']);assignments=[]
     ordinal=data.get('next_track_ordinal',track_state.next_ordinal(data['scope'],cards))
@@ -639,7 +648,7 @@ async def route_batch(database,batch,data,runner):
         except (TypeError,ValueError) as error:
             raise RoutingRecoveryError('invalid frozen Router request JSON: '+row['id']) from error
         if not isinstance(request,dict):raise RoutingRecoveryError('invalid frozen Router request: '+row['id'])
-        block=_router_prefix(data,request,cursor)
+        block=_router_prefix(data,request,cursor,boundaries)
         assert_router_state(data,request,cards,ordinal,prior)
         output=await job(database,batch,request,row['role'],runner)
         try:
@@ -659,7 +668,7 @@ async def route_batch(database,batch,data,runner):
             track_state.assert_before(store,cards,block[0]['id'],routed_ids=routed_ids)
         request=request_for(database,prompt_batch,'track_router')
         output=await job(database,batch,request,f'track_router:{index}',runner)
-        block=_router_prefix(data,request,cursor)
+        block=_router_prefix(data,request,cursor,boundaries)
         routed,updates,ordinal=normalize_event_track_message_output(output,block,request['active_tracks'],
             session_id=data['scope'],next_track_ordinal=request['next_track_ordinal'])
         with latest.identity_scope(identity(database)):
@@ -772,6 +781,11 @@ def components(database,data,routed,*,include_materials=True):
         component_edges=[edge for edge in edges if int(edge['unit_root_message_id']) in roots]
         overflow=[]
         bases=candidates(database,[track_id],overflow_out=overflow) if include_materials and policy.get('event_history_enabled',True) else []
+        upload_id=data.get('summary_upload_id')
+        if upload_id:
+            bases=[base for base in bases if base['originals'] and all(
+                m['metadata'].get('import_upload_id')==upload_id and m['session_id']==stable[0]['session_id']
+                and m['id']<data['messages'][0]['id'] for m in base['originals'])]
         context={a['source_message_id']:by_id[a['source_message_id']] for a in direct}
         for base in bases:
             context.update({m['id']:m for m in base['originals']})
@@ -779,6 +793,7 @@ def components(database,data,routed,*,include_materials=True):
         # their canonical refs/IDs and Event fields needed by Curator/settlement.
         bases=[{key:value for key,value in base.items() if key!='originals'} for base in bases]
         result.append({
+            **({'summary_upload_id':upload_id} if upload_id else {}),
             'component_id':track_id,
             'track_ids':[track_id],
             'track_cards':[card],
@@ -1030,8 +1045,9 @@ def request_for(database,batch,role,**fields):
             from .pipeline_track_candidates import select
             request['active_tracks']=select(request['active_tracks'],request['messages'],request['recent_context'],data.get('input_policy',{}))
             with Store(database,read_only=True) as store:
-                source_hashes={str(m['id']):row[0] for m in request['messages']
-                    if (row:=store.conn.execute('SELECT event_hash FROM raw_events WHERE id=?',(m['id'],)).fetchone())}
+                source_hashes={str(key):value for key,value in store.conn.execute(
+                    'SELECT id,event_hash FROM raw_events WHERE id IN (SELECT value FROM json_each(?))',
+                    (encode([m['id'] for m in request['messages']]),))}
             request['routing_frame']={'source_message_ids':[m['id'] for m in request['messages']],
                 'source_hashes':source_hashes,'source_hashes_sha256':digest(encode(source_hashes)),'messages_sha256':digest(encode(request['messages'])),
                 'pre_tracks_sha256':digest(encode(request['active_tracks'])),
@@ -1108,6 +1124,9 @@ def request_for(database,batch,role,**fields):
             full_rewrite=event['action'] in ('rewrite','merge')
             messages,reading=writer_reading_messages(event,component,context_read=bool(fields.get('context_read')))
             request['messages']=messages
+            if event['action']=='create' and data.get('input_policy',{}).get('short_card_enabled'):
+                request['short_card']=True
+                request['rules']=latest._identity_text(latest.SHORT_CARD_RULES)
             request['writer_previous_body_only']=3
             request['writer_mode']='append' if append_only else 'rewrite' if full_rewrite else 'create'
             prompt=latest.build_event_writer_prompt(data['day'],'',messages,context_messages=reading,
@@ -1794,7 +1813,7 @@ def writer_task_view(request):
         return view
     view={key:request[key] for key in ('role','identity','batch_id','contract','runtime_revision',
         'execution','rules','prompt','images','image_input_mode',
-        'writer_previous_body_only','writer_mode','append_remaining_chars','context_read') if key in request}
+        'writer_previous_body_only','writer_mode','append_remaining_chars','context_read','short_card') if key in request}
     view['curator_image_transcriptions']=[{key:row[key] for key in
         ('source_message_id','position','sha256','evidence_role','unreadable') if key in row}
         for row in request.get('curator_image_transcriptions',[])]
@@ -1864,6 +1883,8 @@ def extend_track_context(database,component,context_request,*,curator=False):
         reserved={int(source_id) for (source_id,) in store.conn.execute(
             "SELECT DISTINCT ps.value FROM pipeline_pending_materials pm, json_each(pm.source_ids_json) ps "
             "WHERE pm.status IN ('open','running')")} if curator else set()
+    if component.get('summary_upload_id'):
+        rows=[row for row in rows if json.loads(row['metadata_json']).get('import_upload_id')==component['summary_upload_id']]
     existing={m['id']:m for m in component['context_messages']}
     projected=[task_message(r) for r in reversed(rows)]
     prior=[item for item in projected if item['session_id'] in component['context_session_ids']]
@@ -1981,6 +2002,9 @@ def settle(database,batch,data,routed,plans):
             result['next_retry_at']=(datetime.now(timezone.utc)+timedelta(hours=revisit)).isoformat()
     compacted_input=encode(data if remaining else compact_batch_snapshot(data))
     with Store(database,read_only=True) as store:
+        if remaining:
+            result['settlement']={'writer_stage':pending_materials.writer_stage(store.conn,batch['id']),
+                                  'reasons':pending_materials.settlement_reasons(plans,remaining)}
         compacted_jobs=[] if remaining else [(encode(compact_job_request(row['request_json'])),row['id']) for row in
                         store.conn.execute('SELECT id,request_json FROM pipeline_jobs WHERE batch_id=?',(batch['id'],))]
     result['task_snapshot_compacted']=not bool(remaining)
@@ -2345,6 +2369,8 @@ async def _process_frozen(database,batch,runner,*,scheduled=False):
                     request=request_for(database,batch,'event_writer',messages=owned,event=event,component=reading,context_read=True)
                     written=await job(database,batch,request,f'event_writer:{index}:{ordinal}:context',runner)
                 written={key:value for key,value in written.items() if key not in ('result_or_unfinished','no_new_sources')}
+                if request.get('short_card') and written.get('evidence_sufficient'):
+                    written['event_draft']=latest.short_card_body(request,written)
                 if append_overflows(request,written):
                     base=next(b for b in component['base_event_candidates'] if b['event_id'] in event['base_event_ids'])
                     latest.create_followup(event,[base])

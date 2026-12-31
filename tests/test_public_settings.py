@@ -282,6 +282,17 @@ def test_meeting_date_persistence_and_validation(deployment):
     assert saved['meeting_date'] == '' and saved['user_name'] == 'Nori'
 
 
+def test_stacked_context_markers_stop_at_user_text():
+    strip = ClientContext()._strip_leading_auto_context_markers
+    pair = ' \n【 系统提示：设备 】\t<PROXY_SENDER name="phone"/>  '
+    body = '原文【系统提示】<proxy_sender/>  '
+    assert strip(pair * 20_000 + body) == body
+    assert strip(pair * 2) == ''
+    for literal in ('  普通正文', '<proxy_sender>', '【系统提示未结束', '<proxy_sender_extra/>'):
+        assert strip(literal) == literal
+    assert strip(pair + '<proxy_sender>' + body) == '<proxy_sender>' + body
+
+
 def test_query_prefixes_and_operit_context_are_not_user_speech():
     context=ClientContext()
     text='<proxy_sender name="phone"/>【系统提示】书单改了什么？\n<attachment type="message_insert_extra_bundle">【当前天气】晴\n【固定规则】先给结论</attachment>'
@@ -573,6 +584,90 @@ def test_selected_embedding_prepares_separate_index(deployment,monkeypatch):
     # Rebuilding the selected model must not overwrite a saved preference.
     assert client.get('/v1/settings').json()['upstream']['memory_enabled'] is True
     assert prepared.index.is_file()
+
+
+def test_anthropic_task_limits_are_independent_and_below_explicit_request_limits(deployment):
+    from serein.deployment import structured_task_model
+    from serein.model_runtime import request_for
+
+    settings, client = deployment
+    model = {'id':'native', 'label':'Native', 'model':'synthetic', 'protocol':'anthropic',
+             'base_url':'http://127.0.0.1:9999/v1'}
+    roles = ('operit_tagging', 'relations', 'chat', 'dreams')
+    config = client.patch('/v1/settings', json={
+        'models':[model], 'assignments':dict.fromkeys(roles, 'native')}).raise_for_status().json()
+    assert config['anthropic_task_max_tokens'] == {'operit_tagging':4096, 'relations':4096}
+    for task, limit in [('operit_tagging', 3072), ('relations', 6144)]:
+        client.patch('/v1/settings', json={'anthropic_task_max_tokens':{task:limit}}).raise_for_status()
+    state = read_settings(settings.database)
+    assert state['anthropic_task_max_tokens'] == {'operit_tagging':3072, 'relations':6144}
+    for invalid in [{'relations':0}, {'operit_tagging':True}, {'chat':1024}]:
+        assert client.patch('/v1/settings', json={'anthropic_task_max_tokens':invalid}).status_code == 422
+
+    def payload(selected, **options):
+        return request_for(selected, {'messages':[{'role':'user', 'content':'Hello'}], **options})[2]
+
+    for task, limit in state['anthropic_task_max_tokens'].items():
+        selected = structured_task_model(state, task)
+        assert payload(selected)['max_tokens'] == limit
+        assert payload(selected, max_completion_tokens=777)['max_tokens'] == 777
+        assert payload(selected, max_tokens=555, max_completion_tokens=777)['max_tokens'] == 555
+    for task in ('chat', 'dreams'):
+        assert payload(task_model(settings.database, task))['max_tokens'] == 1024
+
+    client.patch('/v1/settings', json={'models':[{**model, 'protocol':'openai'}]}).raise_for_status()
+    for task in ('relations', 'operit_tagging'):
+        body = payload(structured_task_model(read_settings(settings.database), task))
+        assert 'max_tokens' not in body and 'max_completion_tokens' not in body
+
+
+@pytest.mark.parametrize('stop_reason, content, expected', [
+    ('end_turn', '{"domain":null,"entities":[],"edges":[]}', 'done'),
+    ('end_turn', 'synthetic-private-marker', 'JSON'),
+    ('max_tokens', '{"edges":', '截断'),
+    ('max_tokens', '{"domain":null,"entities":[],"edges":[]}', '截断'),
+    ('max_tokens', '', '截断'),
+])
+def test_anthropic_tagging_and_scene_jobs_report_actual_stop_reason(deployment, monkeypatch, stop_reason, content, expected):
+    import asyncio
+    from serein.compat.jobs import BackgroundJobs, update_scene_jobs
+    from serein.import_tagging import process
+
+    settings, client = deployment
+    client.patch('/v1/settings', json={'upstreams':[{
+        'name':'Example', 'protocol':'anthropic', 'base_url':'http://127.0.0.1:9999/v1',
+        'models':['tagger', 'linker']}], 'assignments':{'operit_tagging':'tagger', 'relations':'linker'}}).raise_for_status()
+    jobs = BackgroundJobs(settings, features={'relations'})
+    client.patch('/v1/settings', json={'anthropic_task_max_tokens':{'relations':5120}}).raise_for_status()
+    for title in ('Synthetic A', 'Synthetic B'):
+        client.post('/v1/tools/call', json={'name':'write_scene', 'arguments':{
+            'title':title, 'content':title + ' by the window.', 'cues':['window']}}).raise_for_status()
+
+    sent = []
+    def handle(request):
+        body = json.loads(request.content)
+        sent.append((request.url.path, body['model'], body['max_tokens']))
+        return httpx.Response(200, json={'stop_reason':stop_reason,
+            'content':[{'type':'text', 'text':content}] if content else []})
+
+    original = httpx.AsyncClient
+    monkeypatch.setattr(httpx, 'AsyncClient', lambda **kw:original(transport=httpx.MockTransport(handle), **kw))
+    for _ in range(2):
+        asyncio.run(process(settings.database))
+        asyncio.run(update_scene_jobs(settings, jobs.linker))
+    assert sorted(sent) == [('/v1/messages','linker',5120)] * 2 + [('/v1/messages','tagger',4096)] * 2
+    tagging = client.get('/v1/imports').raise_for_status().json()
+    failed = client.get('/api/scene-edge-proposals?status=error').raise_for_status().json()['failed_jobs']
+    if expected == 'done':
+        assert tagging['tagging'] == {'done':2} and not failed
+    else:
+        assert len(tagging['tagging_errors']) == len(failed) == 2
+        for entry in tagging['tagging_errors'] + failed:
+            assert expected in entry['error'] and 'synthetic-private-marker' not in entry['error']
+            if expected == '截断':
+                assert '配置' in entry['error'] and '输出上限' in entry['error']
+        reason = 'output_truncated' if expected == '截断' else 'invalid_json_contract'
+        assert all(job['attempts'][0]['status'] == reason for job in failed)
 
 
 def test_optional_jobs_use_selected_models(deployment,monkeypatch):

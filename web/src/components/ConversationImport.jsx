@@ -6,7 +6,7 @@ import {useVisiblePolling} from '../hooks/useVisiblePolling.js';
 export function ConversationImport({active=true}) {
   const [mode,setMode]=useState('auto'),[tagging,setTagging]=useState(true),[job,setJob]=useState(null);
   const [history,setHistory]=useState([]),[tags,setTags]=useState({}),[status,setStatus]=useState(''),[busy,setBusy]=useState(false);
-  const previewing=useRef(false);
+  const previewing=useRef(null);
   const [dragging,setDragging]=useState(false);
   const [largeBatch,setLargeBatch]=useState(false);
   const running=['queued','running'].includes(job?.task?.status);
@@ -20,7 +20,7 @@ export function ConversationImport({active=true}) {
   }
   useEffect(()=>{
     mounted.current=true;
-    return()=>{mounted.current=false;};
+    return()=>{mounted.current=false;previewing.current?.abort();};
   },[]);
   useVisiblePolling(active,2000,async current=>{
     try{await refresh(current);}
@@ -34,11 +34,31 @@ export function ConversationImport({active=true}) {
       return;
     }
     if(file.size>32_000_000){setStatus('文件超过 32 MB，请按会话拆分后导入。');return;}
-    previewing.current=true;setBusy(true);setStatus('正在识别文件并上传预览…');
+    const controller=new AbortController();
+    const {signal}=controller;
+    previewing.current=controller;
+    setBusy(true);setStatus('正在识别文件并上传预览…');
     try {
-      const result=await request('/preview',{filename:file.name,content:await file.text(),mode,tagging});
-      if(mounted.current){setJob(result);setStatus(result.status==='completed'?'这份文件已处理过，请查看下方导入结果。':'已识别文件。核对预览后点“导入”。');await refresh();}
-    }catch(error){if(mounted.current)setStatus(error.message);}finally{previewing.current=false;if(mounted.current)setBusy(false);}
+      const content=await file.text();
+      if(signal.aborted)return;
+      const result=await request('/preview',{filename:file.name,content,mode,tagging},signal);
+      if(signal.aborted)return;
+      setJob(result);
+      setStatus(result.status==='completed'?'这份文件已处理过，请查看下方导入结果。':'已识别文件，可预览或开始导入。');
+      await refresh(()=>!signal.aborted);
+    }catch(error){
+      if(!signal.aborted)setStatus(error.message);
+    }finally{
+      if(previewing.current===controller){
+        previewing.current=null;
+        if(mounted.current)setBusy(false);
+      }
+    }
+  }
+  function cancelPreview(){
+    previewing.current?.abort();
+    previewing.current=null;
+    setBusy(false);setStatus('已取消预览。');
   }
   async function run() {
     if(!job || busy || running)return;
@@ -86,16 +106,18 @@ export function ConversationImport({active=true}) {
       onDrop={event=>{event.preventDefault();setDragging(false);preview(event.dataTransfer.files[0]);}}>
       <FileArrowUp size={32} weight="light" aria-hidden="true"/>
       <strong>{busy?'处理中…':'点击或拖入文件'}</strong>
-      <span id="conversation-upload-help">JSON、JSONL、Markdown、TXT <span>· 最大 32 MB</span></span>
+      <span id="conversation-upload-help">JSON、JSONL、Markdown、TXT <span>· 最大 32 MB</span>
+        {mode!=='operit'&&<><br/>Aru 支持单个对话导出的 .md 文件</>}</span>
       <input type="file" aria-label="选文件，导入聊天记录或 Operit 记忆库" aria-describedby="conversation-upload-help"
         accept=".json,.jsonl,.md,.txt" disabled={busy}
         onChange={event=>{preview(event.target.files[0]);event.target.value='';}}/>
     </label>
+    {previewing.current&&<button className="settings-link" type="button" onClick={cancelPreview}>取消预览</button>}
     {history.length>0&&<label className="settings-field"><span>最近的导入</span><select disabled={busy} value={job?.id||''}
       onChange={event=>{setJob(history.find(item=>item.id===event.target.value));setStatus('');}}>
       {history.map(item=><option key={item.id} value={item.id}>{item.filename} · {item.processed}/{item.total}</option>)}</select></label>}
     {job&&<div className="import-preview">
-      <p><strong>{job.filename}</strong> · {job.format==='operit'?'Operit 记忆库':`${job.sessions} 个对话`} · {job.total} 条</p>
+      <p><strong>{job.filename}</strong> · {job.format==='aru'&&'Aru · '}{job.format==='operit'?'Operit 记忆库':`${job.sessions} 个对话`} · {job.total} 条</p>
       {job.format!=='operit'&&job.status==='completed'&&job.inserted>0&&<p className="import-help">{job.event_boundary_active
         ?(job.summary_choice==='skip'?'已跳过，原话仍可搜索。':'这份文件已归档，尚未加入整理。')+' 点“仅整理此文件”会放行这份文件，只整理其中符合条件的原话。“跳过”保留原话。'
         :job.auto_boundary_originals>0

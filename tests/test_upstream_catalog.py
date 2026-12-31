@@ -282,28 +282,45 @@ def test_opencode_go_session_is_optional_and_scoped_to_stable_chat_windows(deplo
 
 
 @pytest.mark.parametrize('legacy', [False, True])
-def test_reasoning_effort_mode_roundtrips_per_model(deployment, legacy):
+@pytest.mark.parametrize('mode', ['manual','proportional','adaptive'])
+def test_reasoning_effort_mode_roundtrips_per_model(deployment, legacy, mode):
     settings, client = deployment
-    routes = [{'id': 'manual', 'upstream_model': 'opaque-manual', 'reasoning_effort_conversion': 'manual'},
+    routes = [{'id': 'manual', 'upstream_model': 'opaque-manual', 'reasoning_effort_conversion': mode},
               {'id': 'default', 'upstream_model': 'opaque-default'}]
     connection = {'base_url': 'https://synthetic.invalid/v1', 'protocol': 'anthropic'}
     patch = {'models': [{**connection, **{k:v for k,v in row.items() if k != 'upstream_model'},
                          'model': row['upstream_model'], 'label': row['id']} for row in routes]} if legacy else {
         'upstreams': [{**connection, 'id': 'u', 'name': 'Synthetic', 'models': routes}]}
     client.patch('/v1/settings', json=patch).raise_for_status()
-    assert task_model(settings.database, 'chat', requested='manual')['reasoning_effort_conversion'] == 'manual'
+    assert task_model(settings.database, 'chat', requested='manual')['reasoning_effort_conversion'] == mode
     # Use the public grouped editor receipt, then read through a fresh app to check canonical persistence.
     receipt = client.get('/v1/settings').json()
-    assert [m['reasoning_effort_conversion'] for m in receipt['upstreams'][0]['models']] == ['manual', 'off']
+    assert [m['reasoning_effort_conversion'] for m in receipt['upstreams'][0]['models']] == [mode, 'off']
     for upstream in receipt['upstreams']:
         upstream.pop('api_key_configured', None)
     client.patch('/v1/settings', json={'models': [], 'upstreams': receipt['upstreams']}).raise_for_status()
     fresh = TestClient(create_app(settings, token='synthetic', live=True), headers={'Authorization':'Bearer synthetic'})
-    assert [m['reasoning_effort_conversion'] for m in fresh.get('/v1/settings').json()['upstreams'][0]['models']] == ['manual', 'off']
+    assert [m['reasoning_effort_conversion'] for m in fresh.get('/v1/settings').json()['upstreams'][0]['models']] == [mode, 'off']
 
 
 @pytest.mark.parametrize('stream', [False, True])
 @pytest.mark.parametrize('mode,options,expected', [
+    ('proportional', {'reasoning_effort':'low'}, {'type':'enabled','budget_tokens':6553}),
+    ('proportional', {'reasoning_effort':'medium'}, {'type':'enabled','budget_tokens':16384}),
+    ('proportional', {'reasoning_effort':'high'}, {'type':'enabled','budget_tokens':26214}),
+    ('proportional', {'reasoning_effort':'low','max_tokens':32000}, {'type':'enabled','budget_tokens':6400}),
+    ('proportional', {'reasoning_effort':'low','max_tokens':None,'max_completion_tokens':2048}, {'type':'enabled','budget_tokens':1024}),
+    ('proportional', {'reasoning_effort':'low','max_tokens':1024}, None),
+    ('proportional', {'reasoning_effort':'high','thinking':{'type':'disabled'}}, {'type':'disabled'}),
+    ('adaptive', {'reasoning_effort':'low','max_tokens':1024}, {'type':'adaptive'}),
+    ('adaptive', {'reasoning_effort':'medium'}, {'type':'adaptive'}),
+    ('adaptive', {'reasoning_effort':'high'}, {'type':'adaptive'}),
+    ('adaptive', {'reasoning_effort':'low','output_config':{'effort':'high','format':{'type':'json_schema'}}}, {'type':'adaptive'}),
+    ('adaptive', {'reasoning_effort':'low','thinking':{'type':'disabled'}}, {'type':'disabled'}),
+    ('adaptive', {'reasoning_effort':'low','thinking':{'type':'enabled','budget_tokens':6553}}, {'type':'enabled','budget_tokens':6553}),
+    ('adaptive', {'reasoning_effort':'low','tool_choice':'required'}, None),
+    ('adaptive', {'reasoning_effort':'low','temperature':0.5}, None),
+    ('adaptive', {'reasoning_effort':'unknown'}, None),
     (None, {'reasoning_effort':'low'}, None),
     ('off', {'reasoning_effort':'low'}, None),
     ('manual', {'reasoning_effort':'low'}, {'type':'enabled', 'budget_tokens':1024}),
@@ -345,6 +362,10 @@ def test_chat_effort_conversion_reaches_anthropic_http(deployment, monkeypatch, 
         seen.append(body)
         assert body['model'] == 'opaque-haiku-alias'
         assert body.get('thinking') == expected
+        if expected == {'type':'adaptive'}:
+            assert body['output_config'] == {'effort':options['reasoning_effort'], **options.get('output_config',{})}
+        else:
+            assert 'output_config' not in body
         assert body['max_tokens'] == (options.get('max_tokens') or options.get('max_completion_tokens') or
                                       (1024 if 'max_tokens' in options else 32768))
         for field in ('temperature', 'top_p'):
@@ -408,3 +429,58 @@ def test_effort_conversion_stays_out_of_native_background_and_other_protocols(de
     client.post('/v1/chat/completions', json={**common, 'messages':[*common['messages'],
                 {'role':'assistant','content':'Synthetic prefill'}]}).raise_for_status()
     assert 'thinking' not in seen[-1][2]
+
+
+def test_matching_upstream_id_has_priority_over_another_providers_name(deployment):
+    settings, client = deployment
+    rows = [{'id':uid,'name':name,'api_key':key,'models':[model],'base_url':'https://example.invalid/v1'}
+            for uid,name,key,model in [('first','Alpha','synthetic-a','a'),('second','first','synthetic-b','b')]]
+    client.patch('/v1/settings',json={'upstreams':rows}).raise_for_status()
+    for row in rows:row.pop('api_key')
+    client.patch('/v1/settings',json={'upstreams':rows}).raise_for_status()
+    assert task_model(settings.database,'chat',requested='a')['api_key'] == 'synthetic-a'
+    assert task_model(settings.database,'chat',requested='b')['api_key'] == 'synthetic-b'
+    rows[0]['id']='brand-new'
+    rows[1].pop('id')
+    client.patch('/v1/settings',json={'upstreams':rows}).raise_for_status()
+    assert task_model(settings.database,'chat',requested='a')['api_key'] == ''
+    assert task_model(settings.database,'chat',requested='b')['api_key'] == 'synthetic-b'
+    # Renaming an existing upstream by ID frees its old name for a new, unrelated entry.
+    renamed = {**rows[1], 'id':'second', 'name':'Beta'}
+    fresh = {**rows[1], 'models':['fresh']}
+    saved = client.patch('/v1/settings',json={'upstreams':[fresh,renamed]}).json()
+    assert len({entry['id'] for entry in saved['upstreams']}) == 2
+    assert task_model(settings.database,'chat',requested='fresh')['api_key'] == ''
+    assert task_model(settings.database,'chat',requested='b')['api_key'] == 'synthetic-b'
+
+
+@pytest.mark.parametrize("section", ["upstreams", "upstream", "models"])
+def test_endpoint_change_detaches_old_credentials_without_rejecting_save(deployment,section,monkeypatch):
+    settings,client=deployment
+    monkeypatch.setenv("SEREIN_TEST_OLD_KEY","synthetic-env")
+    def update(url,**extra):
+        item=dict(base_url=url,model="demo",**extra)
+        if section=="models":
+            item=[dict(item,id="demo",label="demo")]
+        if section=="upstreams":
+            item=[dict(id="one",name="provider",models=["demo"],base_url=url,**extra)]
+        client.patch("/v1/settings",json={section:item}).raise_for_status()
+        return task_model(settings.database,"chat",requested="demo" if section!="upstream" else "")
+    env={"api_key_env":"SEREIN_TEST_OLD_KEY"} if section=="upstreams" else {}
+    original=update("https://a.example/v1",api_key="synthetic-old",**env)
+    assert update("https://a.example/v1/",**env)["api_key"]==original["api_key"]=="synthetic-old"
+    changed=update("https://b.example/v1",**env)
+    assert changed["base_url"]=="https://b.example/v1" and not changed.get("api_key")
+    assert update("https://c.example/v1",api_key="synthetic-new")["api_key"]=="synthetic-new"
+
+
+def test_active_api_connection_can_change_hosts_without_carrying_a_key(deployment):
+    settings,client=deployment
+    provider={'id':'one','name':'primary','base_url':'https://a.example/v1','models':['demo']}
+    roles=('track_router','event_curator','event_writer')
+    client.patch('/v1/settings',json={'upstreams':[dict(provider,api_key='synthetic')],
+        'assignments':{role:'demo' for role in roles},'pipeline':{'execution_mode':'api'}}).raise_for_status()
+    provider['base_url']='https://b.example/v1'
+    client.patch('/v1/settings',json={'upstreams':[provider]}).raise_for_status()
+    client.patch('/v1/settings',json={'pipeline':{'short_card_enabled':True}}).raise_for_status()
+    assert all(not task_model(settings.database,role)['api_key'] for role in roles)

@@ -57,6 +57,8 @@ def read_from_store(store):
             'features': features,
             'clock': {**DEFAULT_CLOCK, **saved.get('clock', {})},
             'recall': saved.get('recall', {}),
+            'anthropic_task_max_tokens': {'operit_tagging':4096, 'relations':4096,
+                                          **saved.get('anthropic_task_max_tokens', {})},
             'resume': resume,
             'models': saved.get('models', []), 'upstreams': saved.get('upstreams', []),
             'tagging': saved.get('tagging', {'domains': DEFAULT_DOMAINS}),
@@ -65,7 +67,7 @@ def read_from_store(store):
             'pipeline': {'auto_enabled':True,'execution_mode':legacy_mode,'max_input_chars':40000,'max_prompt_chars':200000,'timeout_seconds':600,'event_writer_concurrency':1,'track_lookback_days':3,
                          'track_candidates_enabled':False,'track_direct_hours':12,'track_candidate_limit':8,'router_compact_cards':False,
                          'joint_review_enabled':False,'material_review_enabled':False,'round_gate_enabled':False,
-                         'append_protected_enabled':False,'event_history_enabled':True,
+                         'append_protected_enabled':False,'event_history_enabled':True,'file_continuation_enabled':False,'short_card_enabled':False,
                          **saved.get('pipeline',{}),'curator_summary_first':True},
             'assignments': {key:value for key,value in saved.get('assignments', {}).items() if key!='event_evidence'}}
 
@@ -160,6 +162,18 @@ def read_settings(database, *, public=False):
     return result
 
 
+def _merge_connection(previous, patch):
+    merged = {**previous, **patch}
+    if 'base_url' not in patch or patch['base_url'].rstrip('/') == previous.get('base_url', '').rstrip('/'):
+        return merged
+    # Credentials belong to the saved destination. A new endpoint can be
+    # saved without authentication or supplied with its own credentials.
+    if merged.get('api_key_env') == previous.get('api_key_env'):
+        merged.pop('api_key_env', None)
+    merged['api_key'] = patch.get('api_key', '')
+    return merged
+
+
 def save_settings(database, changes):
     changes=deepcopy(changes)
     resume_changes=changes.get('resume') or {}
@@ -181,6 +195,7 @@ def save_settings(database, changes):
         from .core.event_expiry import CLOCK, enabled as expiry_enabled
         expiry_was_on = expiry_enabled(current['features'])
         passages_were_enabled = current['recall'].get('passages_enabled')
+        previous_mode = current['pipeline']['execution_mode']
         previous_auto_enabled = current['pipeline']['auto_enabled']
         stored=store.conn.execute("SELECT value_json FROM background_state WHERE name='deployment_settings'").fetchone()
         explicit_mode='execution_mode' in (json.loads(stored[0]).get('pipeline',{}) if stored else {}) or 'execution_mode' in changes.get('pipeline',{})
@@ -210,12 +225,18 @@ def save_settings(database, changes):
                 current['tagging'] = tagging
             elif section == 'models':
                 previous = {item['id']: item for item in current['models']}
-                current['models'] = [{**previous.get(item['id'], {}), **item} for item in values]
+                current['models'] = [_merge_connection(previous.get(item['id'], {}), item) for item in values]
             elif section == 'upstreams':
-                previous = {key: item for item in grouped_upstreams(read_from_store(store)) for key in (item.get('id'), item['name']) if key}
-                current['upstreams'] = [{**previous.get(item.get('id',item['name']), {}), **item} for item in values]
+                groups = grouped_upstreams(read_from_store(store))
+                by_id = {item['id']:item for item in groups if item.get('id')}
+                claimed = {item['id'] for item in values if item.get('id')}
+                by_name = {item['name']:item for item in groups if item.get('id') not in claimed}
+                current['upstreams'] = [_merge_connection(by_id.get(item['id'], {}) if item.get('id')
+                                                         else by_name.get(item['name'], {}), item) for item in values]
                 for item in current['upstreams']:
                     item.setdefault('id', uuid4().hex)
+            elif section == 'upstream':
+                current['upstream'] = _merge_connection(current['upstream'], values)
             else:
                 current[section].update(values)
         if current['features']['narrative_tools']:
@@ -240,7 +261,7 @@ def save_settings(database, changes):
                 reranker_url(item)
         if any(item.get('reasoning_content_compat', 'auto') not in ('auto', 'on', 'off') for item in catalog):
             raise ValueError('Unknown reasoning content compatibility policy')
-        if any(item.get('reasoning_effort_conversion', 'off') not in ('off', 'manual') for item in catalog):
+        if any(item.get('reasoning_effort_conversion', 'off') not in ('off', 'manual', 'proportional', 'adaptive') for item in catalog):
             raise ValueError('Unknown reasoning effort conversion mode')
         known = {item['id'] for item in catalog}
         if len(known) != len(catalog):
@@ -282,10 +303,13 @@ def save_settings(database, changes):
                        if not current['assignments'].get(role)]
             if missing:
                 raise ValueError('API 自动摘要需要选择模型：' + '、'.join(missing))
-            for role in ('track_router','event_curator','event_writer'):
-                model=next((item for item in catalog if item['id']==current['assignments'].get(role)),None)
-                if not model.get('api_key') and urlsplit(model['base_url']).hostname not in ('localhost','127.0.0.1','::1'):
-                    raise ValueError('API 自动摘要所选上游缺少访问密钥')
+            # Check setup when entering API mode. An existing connection may
+            # switch hosts independently of credentials or unrelated edits.
+            if previous_mode!='api':
+                for role in ('track_router','event_curator','event_writer'):
+                    model=next(item for item in catalog if item['id']==current['assignments'][role])
+                    if not model.get('api_key') and urlsplit(model['base_url']).hostname not in ('localhost','127.0.0.1','::1'):
+                        raise ValueError('API 自动摘要所选上游缺少访问密钥')
         if not previous_auto_enabled and current['pipeline']['auto_enabled']:
             _advance_pipeline_auto_boundary(store,current['settings_version']+1)
         if not passages_were_enabled and current['recall'].get('passages_enabled'):
@@ -356,6 +380,14 @@ def expanded_identity(names):
 
 def task_model(database, task, *, requested=''):
     return task_model_from_settings(read_settings(database), task, requested=requested)
+
+
+def structured_task_model(state, task):
+    """Opt in only the import tagger and Scene linker, even when a model is shared."""
+    model = task_model_from_settings(state, task)
+    if model and model.get('protocol') == 'anthropic':
+        return {**model, 'anthropic_max_tokens': state['anthropic_task_max_tokens'][task]}
+    return model
 
 
 def task_model_from_settings(state, task, *, requested=''):

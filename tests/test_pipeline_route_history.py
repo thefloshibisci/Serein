@@ -767,3 +767,55 @@ def test_history_reset_uses_accepted_routing_independently_of_later_status(setti
         cards, _ = p.track_state.load_tracks(store, 'test', 'books', 5, p.task_message)
         assert len(cards) == 1 and cards[0]['track_id'].endswith('_0043')
         assert cards[0]['recent_source_message_ids'] == [4]
+
+
+def daytime_backlog(settings, monkeypatch, *, count=188, processed=32):
+    from test_route_scope_holds import api
+    from serein.compat.raw_archive import raw_archive
+
+    def respond(request):
+        out = output_for(request['role'], request)
+        if request['role'] == 'track_router':
+            out['track_updates'][0]['throughline'] = 'Through message ' + str(request['messages'][-1]['id'])
+        return out
+
+    calls = api(settings, monkeypatch, respond)
+    raw_archive(settings).ingest([
+        {'source_event_id': str(i), 'session_id': 'day', 'role': 'user' if i % 2 else 'assistant',
+         'text': f'Book club plan {i}', 'created_at': '2025-01-01T00:00:00Z'}
+        for i in range(1, count + 1)], source='test')
+    asyncio.run(p.flush_routes(settings.database))
+    frames = [[m['id'] for m in r['messages']] for r in calls]
+    assert [len(x) for x in frames] == [40] * (count // 40) + ([count % 40] if count % 40 else [])
+    with Store(settings.database) as store:
+        store.conn.execute("INSERT INTO raw_processing SELECT id,'earlier','settled' FROM raw_events WHERE id<=?",
+                           (processed,))
+    calls.clear()
+    return calls
+
+
+def continue_pipeline(settings):
+    client = TestClient(create_app(settings, token='test', live=True), headers={'Authorization': 'Bearer test'})
+    task = client.post('/v1/pipeline/next', json={'include_recent': True}).json()
+    assert task['status'] == 'queued'
+    return asyncio.run(work_tasks.execute(settings.database, 'pipeline',
+        lambda: work_tasks.work(settings, 'pipeline', task['arguments']), queued_id=task['run_id']))
+
+
+def test_continue_settles_offset_daytime_frames_without_future_cards(settings, monkeypatch):
+    calls = daytime_backlog(settings, monkeypatch)
+    with Store(settings.database, read_only=True) as store:
+        receipts = list(store.conn.execute('SELECT * FROM pipeline_route_provenance ORDER BY raw_id'))
+    result = continue_pipeline(settings)
+    assert result['status'] == 'current', result
+    assert not any(r['role'] == 'track_router' for r in calls)
+    components = [r['component'] for r in calls if r['role'] == 'event_curator']
+    assert [len(c['messages']) for c in components] == [8, 40, 40, 40, 28]
+    assert [m['id'] for c in components for m in c['messages']] == list(range(33, 189))
+    for component in components:
+        upper = component['messages'][-1]['id']
+        assert component['track_cards'][0]['throughline'] == f'Through message {upper}'
+        assert all(m['id'] <= upper for m in component['context_messages'])
+    with Store(settings.database, read_only=True) as store:
+        assert store.conn.execute('SELECT count(*) FROM raw_processing').fetchone()[0] == 188
+        assert list(store.conn.execute('SELECT * FROM pipeline_route_provenance ORDER BY raw_id')) == receipts

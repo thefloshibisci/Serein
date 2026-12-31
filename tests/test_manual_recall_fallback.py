@@ -126,7 +126,10 @@ class ManualFallbackTests(unittest.TestCase):
                 text = tool('synthetic', **arguments)
                 self.assertEqual(run.call_count, expected)
                 self.assertEqual('Manual fallback:' in text, expected == 2)
-                self.assertEqual(run.call_args_list[0].kwargs['mode'], arguments.get('mode') or 'surface')
+                primary = run.call_args_list[0].kwargs
+                restricted = arguments.get('method') == 'semantic'
+                self.assertEqual(primary['mode'], arguments.get('mode') or ('lookup' if restricted else 'surface'))
+                self.assertEqual(primary.get('surface_only', False), restricted)
 
     def test_mcp_schema_exposes_simple_defaults(self):
         server, _ = self.tool()
@@ -147,6 +150,35 @@ class ManualFallbackTests(unittest.TestCase):
             self.assertIn('reranker_error=provider_score_unavailable', text)
             self.assertNotIn('No matching memory.', text)
             self.assertEqual(run.call_count, 1)
+
+    def test_mcp_semantic_search_skips_chat_routing_but_retains_visibility(self):
+        with Store(self.settings.database) as store:
+            store.create('off','scene','Disabled','hidden')
+            store.set_manual_surface('off',False)
+            store.create('old','scene','Archive','history',lifecycle='archived')
+            store.create('private','event','Private','secret',metadata={'domain':'masked'})
+        self.rebuild()
+        profile={'model':'synthetic','provider_host':'example.invalid','query_instruction':'',
+                 'document_instruction':'','max_chars':6000}
+        with closing(sqlite3.connect(self.settings.index)) as conn, conn:
+            conn.execute("INSERT INTO settings VALUES ('embedding_profile',?)",(encode(profile),))
+            conn.execute("INSERT INTO settings VALUES ('embedding_dimension','2')")
+            conn.executemany("INSERT INTO vectors VALUES (?,'[1,0]',2)",
+                             [(k,) for k in ('scene_allowed','off','old','private')])
+        settings=replace(self.settings,embedding={'endpoint':'https://unused.invalid'},
+                         recall={'routing_file':'unused','domain_rules':{'event':{'masked':'excluded'}}})
+        _,tool=self.tool()
+        question='帮忙找一下上次聊过的地方'
+        with patch('serein.configured_models.effective_settings',return_value=settings), \
+             patch('serein.adapters.embedding.EmbeddingClient') as client, \
+             patch('serein.recall.routing.route_query',side_effect=AssertionError('chat classifier')):
+            client.return_value.query.return_value={'profile':profile,'query':question,'embedding':[1,0]}
+            for options in ({},{'fallback':False},{'method':'semantic'}):
+                answer=tool(question,**options)
+                self.assertIn('scene:scene_allowed',answer)
+                for hidden in ('scene:off','scene:old','event:private','Manual fallback'):
+                    self.assertNotIn(hidden,answer)
+            self.assertNotIn('scene:scene_allowed',tool(question,exclude_ids=['scene:scene_allowed']))
 
     def test_automatic_service_call_remains_surface_only(self):
         result = Services(self.settings).recall('lighthouse', method=None)
@@ -278,8 +310,71 @@ class ManualFallbackTests(unittest.TestCase):
                 self.assertEqual(result['selected_refs'], [])
                 self.assertEqual(result['suppressed'][change+'_changed_before_read'], 1)
 
-    def test_surface_only_cannot_be_used_with_semantic_or_surface(self):
-        for options in ({'mode':'surface'}, {'mode':'lookup','method':'semantic'}):
+    def test_chinese_questions_and_one_character_use_manual_fallback_only(self):
+        with Store(self.settings.database) as store:
+            store.create('winter', 'scene', '冬日', '她写下了今年的圣诞愿望，希望一起看雪。')
+            store.create('other', 'event', '别的事', '我的礼物是什么？去年圣诞收到了生日愿望清单。')
+        self.rebuild()
+        _, tool = self.tool()
+        for text in ('圣诞愿望', '圣诞愿望是什么', '我的圣诞愿望', '雪在哪里', '我的圣诞愿望是什么？', '雪'):
+            with self.subTest(text=text):
+                result = Services(self.settings).recall(text, method=None, manual_fallback=True)
+                self.assertEqual(result['selected_refs'], ['scene:winter'])
+                self.assertIn('scene:winter', tool(text))
+        self.assertIn('Chinese keyword fallback', tool('我的圣诞愿望是什么'))
+        self.assertIn('Single-character match', tool('雪'))
+        for text in ('圣诞愿望是什么', '雪'):
+            self.assertNotIn('scene:winter', tool(text, fallback=False))
+            self.assertNotIn('scene:winter', tool(text, method='lexical'))
+            self.assertNotIn('scene:winter', tool(text, mode='lookup'))
+            self.assertNotIn('scene:winter', tool(text, mode='surface'))
+            self.assertFalse(Recall(self.settings).run(text, user_utterance=True)['selected_refs'])
+        self.assertFalse(self.retry('我的毕业愿望是什么？')['selected_refs'])
+
+    def test_full_match_blocks_partial_matches_across_kinds(self):
+        with Store(self.settings.database) as store:
+            store.create('exact', 'scene', '说明', '我的观星计划是什么？')
+            store.create('partial', 'event', '旧事', '观星计划')
+        self.rebuild()
+        with patch('serein.recall.manual.chinese_matches', side_effect=AssertionError('unnecessary')):
+            self.assertEqual(self.retry('我的观星计划是什么？')['selected_refs'], ['scene:exact'])
+        filtered = self.retry('我的观星计划是什么？', exclude_ids=['scene:exact'])
+        self.assertEqual(filtered['selected_refs'], ['event:partial'])
+
+    def test_partial_coverage_ranks_across_kinds_and_keeps_numbers_and_names(self):
+        with Store(self.settings.database) as store:
+            store.create('part', 'event', '颜色', 'X7 2026 星空水彩课')
+            store.create('full', 'scene', '课程', 'X7 2026 星空水彩课程')
+            store.create('wrong', 'scene', '旧课程', 'Y9 2025 星空水彩课程')
+        self.rebuild()
+        result = self.retry('我的 X7 2026 星空水彩课程是什么？')
+        self.assertEqual(result['selected_refs'], ['scene:full', 'event:part'])
+        self.assertEqual(self.retry('查找', topic='X7 2026 星空水彩课程是什么', limit=1)['selected_refs'],
+                         ['scene:full'])
+        self.assertEqual(self.retry('我的 X7 2025 星空水彩课程是什么？')['selected_refs'], [])
+
+    def test_manual_chinese_supplement_respects_visibility_and_current_index(self):
+        with Store(self.settings.database) as store:
+            store.create('ok', 'event', '雪', '冬日愿望')
+            store.create('hidden', 'scene', '雪', '冬日愿望', lifecycle='archived')
+            store.create('disabled', 'event', '雪', '冬日愿望')
+            store.set_manual_surface('disabled', False)
+            store.create('blocked', 'scene', '冬日', '冬日愿望，下雪', metadata={'canonical_domain':'blocked'})
+            store.create('old', 'event', '雪', '冬日愿望')
+        self.rebuild()
+        with Store(self.settings.database) as store:
+            store.revise('old', expected_revision=1, title='雪', body_md='冬日愿望已变', metadata={})
+            store.create('new', 'scene', '雪', '冬日愿望')
+        engine = Recall(self.settings)
+        engine.policy = replace(engine.policy, domains={'blocked':'excluded'})
+        for text in ('雪', '冬日愿望是什么'):
+            for exclude in ([], ['ok'], ['event:ok']):
+                result = fallback_lookup(engine, text, {'status':'no_match'}, {'exclude_ids':exclude})
+                self.assertEqual(result['selected_refs'], [] if exclude else ['event:ok'])
+                self.assertNotIn('已变', result['context'])
+
+    def test_surface_only_is_reserved_for_manual_lookup(self):
+        for options in ({'mode':'surface'}, {'mode':'lookup','method':'semantic','user_utterance':True}):
             with self.subTest(options=options), self.assertRaisesRegex(ValueError, 'reserved'):
                 Recall(self.settings).run('q', surface_only=True, **options)
 

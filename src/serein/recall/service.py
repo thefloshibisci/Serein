@@ -40,10 +40,10 @@ class Recall:
         from .typed_surface import mark
         check_before_recall(self.settings, deadline_at)
         mark('setup')
-        if surface_only and (mode != "lookup" or method != "lexical"):
-            raise ValueError("surface_only is reserved for lexical lookup")
+        if surface_only and (mode != "lookup" or user_utterance):
+            raise ValueError("surface_only is reserved for manual lookup")
         query = Query(text, topic, intent, mode, tuple(exclude_ids), tuple(delivered_ids), user_utterance)
-        # Manual fallback relaxes evidence admission, never visibility. Discovery
+        # Manual search relaxes evidence admission, never visibility. Discovery
         # and final reads retain the same lifecycle/access surface restrictions.
         discovery_query = replace(query, mode="surface") if surface_only else query
         visibility_mode = "surface" if surface_only else mode
@@ -75,13 +75,15 @@ class Recall:
             mark('embedding')
             options = {"query_embedding": embedded, "min_cosine": min_cosine}
         gate, decision = None, None
-        if method == "semantic" and mode == "surface" and intent == "direct" and self.policy.routing_file:
-            from .routing import route_query
-            from .surface_gate import load_gate
+        routed = method == "semantic" and intent == "direct" and self.policy.routing_file
+        if routed and (mode == "surface" or surface_only):
             from ..compat.publication import recall_policy_data
             published,domains=recall_policy_data(self.settings)
             if domains is not None:
                 self.policy=replace(self.policy,domains={**self.policy.domains,**domains})
+        if routed and mode == "surface":
+            from .routing import route_query
+            from .surface_gate import load_gate
             decision = route_query(self.policy.routing_file, options["query_embedding"],data=published)
             # A route is an optimization hint, not a veto. Direct requests to
             # remember a past event must still enter ordinary retrieval.
@@ -126,7 +128,11 @@ class Recall:
                     if obj["readable"] and (visibility_mode == "lookup" or obj["surface_state"]["can_surface"]) and scene.cue_matches(obj["document"], query):
                         candidates.append({"id": row["id"], "kind": "scene", "object": obj, "score": None, "method": "cue"})
                         scene_count += 1
-            if not candidates and mode=='lookup' and method=='lexical':
+            chinese = None
+            if surface_only and method == "lexical" and intent == "direct":
+                from .manual import chinese_query
+                chinese = chinese_query(query)
+            if not candidates and mode=='lookup' and method=='lexical' and not chinese:
                 for kind in ('event','scene'):
                     pool=search.search(query.search_text,kind=kind,mode=visibility_mode,
                                        limit=self.policy.candidate_limit,keyword_fallback=True)
@@ -175,6 +181,11 @@ class Recall:
         if any(hit.get('match_mode')=='keyword_fallback' for hit in merged):
             # Coverage is comparable across lanes; lexical/vector scores are not.
             merged.sort(key=lambda hit:-len(hit.get('matched_keywords',[])))
+        if not merged and chinese:
+            from .manual import chinese_matches
+            merged = chinese_matches(self.settings, query, self.policy, rejected, limit, chinese)
+            if merged:
+                result["lexical_match"] = merged[0]["method"]
         ordered = arc.order_materials(merged, intent)
         if intent in {"latest", "progress", "timeline"}:
             rejected["not_selected_by_date"] += len(merged) - len(ordered)

@@ -242,7 +242,7 @@ def routes(settings, services, auth):
         if len(window_id)>200:
             raise HTTPException(400, 'Window ID must be at most 200 characters')
         context.operit_context_rewrite_enabled = state['upstream']['operit_enabled']
-        query = context._extract_current_turn_user_query(incoming)
+        query, resume_span = chat_resume.current_turn(incoming, context)
         observation.start(window_id, query, use_memory)
         def chat_model():
             model = task_model(settings.database, 'chat', requested=str(body.get('model') or ''))
@@ -306,7 +306,7 @@ def routes(settings, services, auth):
         if responses:
             cache_contract['responses'] = [body.get('previous_response_id'),body.get('conversation'),body.get('instructions')]
         cache_window = window_id + ':' + digest(encode(cache_contract)) if window_id else uuid4().hex
-        resume_query = chat_resume.continuation(query)
+        resume_query = (query[len('/resume'):].lstrip() or chat_resume.DEFAULT_MESSAGE) if resume_span else None
         command_resume = state['features']['resume'] and state['resume']['command_enabled']
         if resume_query is not None and not state['features']['resume']:
             raise HTTPException(409, 'Enable resume in Settings before using /resume')
@@ -330,18 +330,19 @@ def routes(settings, services, auth):
             recall_state = 'disabled' if not use_memory else 'replayed'
         else:
             stable = activity = recalled = ''
-            messages = remove_images_for_eyes(incoming) if state['features'].get('image_eyes') else incoming
+            messages = chat_resume.remove_command(incoming, resume_span, query) if resume_span else incoming
             retained_anchor = ''
             if resume_query is None and command_resume:
                 resume_snapshot = await asyncio.to_thread(chat_resume.retained, services, window_id, incoming, context)
                 if resume_snapshot:
                     messages, retained_anchor = chat_resume.mark_retained_anchor(messages, resume_snapshot, context)
+            if state['features'].get('image_eyes'):
+                messages = remove_images_for_eyes(messages)
             if query:
                 messages, stable, activity, _ = context._rewrite_operit_context_for_forward(messages)
             resume_context = ''
             if resume_query is not None:
                 recall_state = 'resume'
-                messages = chat_resume.remove_command(messages, context)
                 query = resume_query
                 try:
                     resume_context, resume_items = await asyncio.to_thread(chat_resume.load_context, services, window_id)

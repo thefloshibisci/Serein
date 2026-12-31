@@ -140,7 +140,7 @@ def create_server(app: Application, *, private=False, http=False):
                       exclude_ids: list[str] | None = None, use_passages: bool | None = None,
                       fallback: bool = True, kind: Literal['feel'] | None = None,
                       source_id: str = '', offset: int = 0) -> str:
-        """Recall with separate Event/Scene rules. Omit method (or pass null) to follow the current effective embedding configuration on every call: semantic when configured, lexical otherwise, with cosine cutoff 0.5. With default mode/method and direct intent, an empty result or published route skip tries one labelled lexical lookup, restricted to currently surface-eligible memories. Set fallback=false, or explicitly choose mode/method, to disable this retry. Errors never trigger fallback. Explicit surface keeps lexical/cue matches as candidates unless named by full title; explicit lookup permits intentional browsing. Narrative/quote intent redirects to dedicated reads. For subjective feelings only, kind=feel selects literal lookup with optional source_id and offset; read_memory reads returned IDs."""
+        """Recall with separate Event/Scene rules. Omit method (or pass null) to follow the current effective embedding configuration on every call: semantic when configured, lexical otherwise, with cosine cutoff 0.5. Direct semantic search with mode omitted skips chat routing and keeps surface visibility. With default mode/method and direct intent, an empty result tries one labelled lexical lookup, restricted to currently surface-eligible memories. Set fallback=false, or explicitly choose mode/method, to disable this retry. Errors never trigger fallback. Explicit surface keeps lexical/cue matches as candidates unless named by full title; explicit lookup permits intentional browsing. Narrative/quote intent redirects to dedicated reads. For subjective feelings only, kind=feel selects literal lookup with optional source_id and offset; read_memory reads returned IDs."""
         if kind == 'feel':
             if mode is not None or method is not None or topic is not None or intent != 'direct' or exclude_ids or use_passages is not None:
                 raise ValueError('Feel lookup uses query, limit, offset and optional source_id only')
@@ -154,6 +154,7 @@ def create_server(app: Application, *, private=False, http=False):
             min_cosine = .5
         result = services.recall(query, mode=mode or "surface", limit=limit, with_evidence=True, method=method, min_cosine=min_cosine,
                                  topic=topic, intent=intent, exclude_ids=exclude_ids or [], use_passages=use_passages,
+                                 manual_direct=mode is None and intent == "direct",
                                  manual_fallback=fallback and mode is None and method is None and intent == "direct")
         return recall_text(result, with_evidence=with_evidence)
 

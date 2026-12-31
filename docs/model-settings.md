@@ -14,6 +14,8 @@
 按旧配置模板的 `gateway.upstreams` 结构配置：添加一个上游，填写名称、API Base URL、密钥或
 `api_key_env`、协议与缓存选项，再在它下面添加多个模型。地址与密钥由该上游的全部模型共用。
 
+同一连接改名仍按连接 ID 保留密钥。更换 API Base URL 后，新地址只使用新填写的密钥或新指定的环境变量。末尾的斜杠不影响匹配。
+
 通过 HTTP 地址（包括局域网 IP 和公网 IP 加端口）打开 Serein 网页时，也支持添加上游、手动添加模型和导入同名模型。旧版若点击“添加上游”没有反应，升级后刷新页面重试。这项兼容指网页访问方式，上游 API Base URL 仍按模型服务提供方的要求填写。公网明文 HTTP 会使登录凭据、提交的模型密钥和页面内容面临传输泄露风险；推荐使用 HTTPS 或加密隧道，风险提示不改变这些网页操作的兼容支持。详见 [HTTP 兼容与访问风险](interactive-install.md#http-兼容与访问风险)。
 模型的 `id` 是稳定的内部编号，`upstream_model` 是发送给提供方的真实模型号，`label` 是可选别名。
 客户端显示“上游名/别名”，别名留空就使用真实模型号。不同上游的同名模型由上游名区分，同一上游内需使用不同别名。旧内部编号继续支持请求路由。
@@ -42,15 +44,20 @@
 
 设置的「聊天客户端接入」中可以复制两个 Base URL。OpenAI 兼容客户端用 `https://你的域名/v1`；Anthropic Messages 客户端用 `https://你的域名/anthropic`（完整请求路径 `POST /anthropic/v1/messages`）。两种入口使用同一 Gateway Key；Anthropic 客户端用 `x-api-key` 发送。选择配置为 Anthropic Messages 的上游模型，才能使用新入口；网关保留原生消息块和流式事件。手动请求 `POST /v1/messages` 也可使用。它与 OpenAI 到 Anthropic 的思考参数转换是两回事。
 
-**OpenAI reasoning_effort 到手动 thinking（可选）**
+**OpenAI 推理强度转换（可选）**
 
-在「模型 → 对应上游模型 → 推理强度转换」中，默认选择「不转换」。仅当确认该上游模型支持 Anthropic manual extended thinking 时，才为该模型选择 Manual thinking。模板或 API 的每模型字段是 `reasoning_effort_conversion: manual`，关闭为字符串 `"off"`（YAML 中须加引号）；旧模型未配置时也保持关闭。不根据模型名或代理别名推断支持能力。
+在“模型 → 对应上游模型 → 推理强度转换”中为每个模型选择 `reasoning_effort_conversion`。默认关闭。转换仅适用于从 `/v1/chat/completions` 转给 Anthropic 的请求。原生 Messages、Responses 和后台任务沿用原有参数。
 
-此选项仅作用于 `POST /v1/chat/completions` 到 Anthropic 上游的请求。`reasoning_effort` 的 `low`、`medium`、`high` 分别映射到 `thinking: {type: enabled, budget_tokens: 1024/4096/8192}`，这是 Serein 的固定预算策略，不是提供商的换算比例。预算须低于最终请求的 `max_tokens`；不自动增大输出上限，不缩放预算。未提供上限时沿用原有 1024 默认值，因此跳过推断。
+| 模式 | low / medium / high |
+| --- | --- |
+| `off` | 保持原请求 |
+| `manual` | 分别留出 1024、4096、8192 个思考 token |
+| `proportional` | 分别取总输出上限的 20%、50%、80%，最低 1024 个 token |
+| `adaptive` | 由上游模型分配思考预算，传递 `output_config.effort` |
 
-显式传入的 `thinking`（包括 disabled）优先并保持原样。未知档位、预算不足、强制工具调用、assistant 预填充以及不兼容的采样参数会跳过推断，服务端日志记录固定原因码，不改动其余参数。手动 thinking 仅兼容 temperature 留空或 1、top_p 留空或 0.95–1，以及未设置 top_k；转换仍沿用已有的参数转发规则。
+客户端明确提供的 `thinking` 优先。固定或比例预算超过或等于输出上限时跳过转换，保留原有输出上限。强制指定工具及与思考不兼容的采样参数仍按现有兼容规则处理。
 
-原生 `/anthropic/v1/messages`（以及 `/v1/messages`）、Responses、非 Anthropic 上游、Writer 与其他后台任务不使用此映射。此选项不提供 adaptive thinking；需要 adaptive 的客户端应使用原生 Anthropic 入口及其 `output_config.effort`。
+“配置 → 其他功能使用的模型”可独立设置 Anthropic 打标和 Scene 关系任务的输出上限，各默认 4096 个 token。请求中已有的输出上限优先。任务显示截断时可单独调高对应额度。
 
 预算与兼容性依据 [Anthropic extended thinking 文档](https://platform.claude.com/docs/en/build-with-claude/extended-thinking) 和 [thinking 限制](https://platform.claude.com/docs/en/build-with-claude/thinking)。不同模型和代理能力由使用者确认；有些新模型只支持 adaptive，不能选择 manual。
 
@@ -151,7 +158,7 @@ Embedding 使用 `/embeddings`，Reranker 默认使用 Base URL + `/rerank`。�
 
 归线、切分、Event 写作是三个语义阶段，图片逐张转录。优先使用专用图片模型。没有选择专用模型或转录失败时，可由支持视觉的归线模型接手。暂时读不到图片时，先整理文字和已完成的转录，未读到的图片只记录张数。后台随后单独补转录，已发布的 Event 保持原样。Writer 无需视觉能力。
 
-“自动摘要管理”提供四个默认关闭的开关：跨线联合审阅、逐条材料取舍、普通交流轮次门槛、受保护 Event 后续追加。保存后用于新冻结批次，不改已有 Event 或已冻结任务。联合审阅核对桥接话题，不是额外模型投票；受保护追加原样保留旧正文，只添加新段。
+“自动摘要管理”提供原话短卡、同一文件跨批续写、跨线联合审阅、逐条材料取舍、普通交流轮次门槛和受保护 Event 后续追加，默认关闭。保存后用于新冻结批次，不改已有 Event 或已冻结任务。联合审阅核对桥接话题，不是额外模型投票；受保护追加原样保留旧正文，只添加新段。
 
 遇到超时、HTTP 错误和输出格式问题时，后台保留已完成步骤，延后重试未完成的部分。等待时间会逐渐延长，服务端要求的 `Retry-After` 更长时按服务端时间执行。出错的原话单独保留，同一会话中后续独立的材料和其他聊天可以继续。管理页仍可提前触发重试。详见[自动 Event](automatic-events.md)。
 

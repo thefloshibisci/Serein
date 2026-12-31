@@ -33,6 +33,8 @@ export function PipelineSettings({onOpenSummary,active=true}) {
   const running=['queued','running'].includes(work?.status);
   const automatic=limits?.auto_enabled===true&&work?.execution_mode!=='agent';
   const holds=work?.blocked_scopes||[];
+  const explanations=work?.pending_materials?.filter(item=>item.status==='open'&&item.settlement)||[];
+  const explanation=explanations.find(item=>item.batch_id===work?.result?.batch_id)||explanations[0];
   const repairHold=holds.find(item=>item.hold_status==='needs_repair');
   const needsRepair=work?.status==='needs_repair'||work?.result?.status==='needs_repair'||Boolean(repairHold);
   const repairInfo=repairHold||(work?.result?.status==='needs_repair'?work.result:work);
@@ -234,6 +236,12 @@ export function PipelineSettings({onOpenSummary,active=true}) {
       {work.prompt_chars>0&&<p>本次提示词 {work.prompt_chars} 字符 · 超时 {work.timeout_seconds} 秒 · 第 {work.attempt||1} 次尝试</p>}
       {work.status==='interrupted'&&<p>任务已中断。{automatic&&'后台会接续已完成的步骤。'}</p>}
       {work.result?.note&&<p>{work.result.note}</p>}
+      {explanation&&<button type="button" className="settings-link settlement-link" onClick={()=>{
+        const card=document.querySelector(`#imports-pending-materials [data-settlement="${explanation.id}"]`);
+        const panel=card?.closest('[role="tabpanel"]');
+        if(panel)panel.scrollTop+=card.getBoundingClientRect().top-panel.getBoundingClientRect().top-12;
+        card?.focus({preventScroll:true});
+      }}>查看暂缓原因和 Writer 进度</button>}
       {curatorOmissions.map((item,index)=>{
         const shared=item.reason==='curator_omission_dependency';
         const ids=item.missing_source_message_ids||[];
@@ -305,6 +313,6 @@ export function PipelineSettings({onOpenSummary,active=true}) {
       {restoreError&&<p role="alert" className="import-error">{restoreError}</p>}
       <div className="settings-actions"><button type="button" onClick={()=>restoreDialog.current.close()}>取消</button><button type="button" disabled={busy||running} onClick={restoreBoundary} aria-label="确认恢复并整理" title="确认恢复并整理">恢复</button></div>
     </dialog>
-    <PendingMaterials active={active} work={work} onChange={accept}/>
+    <PendingMaterials id="imports-pending-materials" active={active} work={work} onChange={accept}/>
     </section>;
 }

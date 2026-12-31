@@ -30,8 +30,39 @@ def initialize(conn):
         CREATE TABLE IF NOT EXISTS pipeline_route_provenance(
             raw_id INTEGER PRIMARY KEY, batch_id TEXT NOT NULL, route_json TEXT NOT NULL);
         CREATE INDEX IF NOT EXISTS pipeline_route_provenance_batch ON pipeline_route_provenance(batch_id);
+        CREATE INDEX IF NOT EXISTS pipeline_router_frame_end ON pipeline_jobs(
+            batch_id, json_extract(request_json,'$.routing_frame.source_message_ids[#-1]'))
+            WHERE role GLOB 'track_router:*' AND json_valid(request_json);
         CREATE INDEX IF NOT EXISTS pipeline_batches_scope_status ON pipeline_batches(scope,status);
     ''')
+
+
+def aligned_units(conn, units):
+    """Plan at a completed daytime frame end. Ordinary cache recovery owns the evidence."""
+    ends = [unit[-1]['id'] for unit in units]
+    if len(ends) < 2:
+        return units
+    # Only shorten a crossing frame. A fresh tail with no producer keeps
+    # normal planning, including unanswered users and selected replies.
+    tail = conn.execute("""
+        SELECT json_extract(j.request_json,'$.routing_frame.source_message_ids[#-1]')
+        FROM pipeline_route_provenance p JOIN pipeline_jobs j ON j.batch_id=p.batch_id
+        WHERE p.raw_id=? AND j.role GLOB 'track_router:*' AND json_valid(j.request_json)
+          AND json_extract(j.request_json,'$.routing_frame.source_message_ids[#-1]') >= ?
+        ORDER BY json_extract(j.request_json,'$.routing_frame.source_message_ids[#-1]') LIMIT 1
+    """, (ends[-1], ends[-1])).fetchone()
+    if not tail or tail[0] == ends[-1]:
+        return units
+    # The previous frame may come from a different flush of this conversation.
+    cut = conn.execute("""
+        SELECT max(p.raw_id) FROM pipeline_route_provenance p
+        WHERE p.raw_id IN (SELECT value FROM json_each(?)) AND EXISTS (
+            SELECT 1 FROM pipeline_jobs j WHERE j.batch_id=p.batch_id
+              AND j.role GLOB 'track_router:*' AND json_valid(j.request_json)
+              AND json_extract(j.request_json,'$.routing_frame.source_message_ids[#-1]')=p.raw_id
+              AND j.output_json IS NOT NULL)
+    """, (encode(ends[:-1]),)).fetchone()[0]
+    return units if cut is None else units[:ends.index(cut)+1]
 
 
 def record_routes(conn, batch_id, assignments, *, preserve_existing=False):
@@ -92,12 +123,13 @@ def _frames(database, batch):
     jobs = p.router_jobs(database, batch)
     if len(jobs) > MAX_HISTORY_JOBS:
         raise p.RoutingRecoveryError('route history exceeds bounded job recovery limit')
+    requests = [json.loads(row['request_json']) for row in jobs]
     # The runtime revision protects unfinished execution. Published Router
     # receipts with a complete seed and per-request proofs can instead be
     # checked below against their own inputs, even after downstream code changes.
     published_replay = (batch['status'] in SOURCE_STATES
         and all(key in original for key in ('tracks', 'recent', 'next_track_ordinal', 'input_policy'))
-        and bool(jobs) and all('routing_frame' in json.loads(row['request_json']) for row in jobs))
+        and bool(jobs) and all('routing_frame' in request for request in requests))
     current_revision = p.runtime_revision()
     if (original.get('contract') != p.CONTRACT
             or (original.get('runtime_revision') not in (current_revision,p.PREVIOUS_UI_RUNTIME,p.PRE_RETRY_RUNTIME)
@@ -129,11 +161,11 @@ def _frames(database, batch):
     cursor = 0
     state=list(original.get('tracks',[]));ordinal=original.get('next_track_ordinal',1)
     prior=list(original.get('recent',[]))
-    for row in jobs:
-        request = json.loads(row['request_json'])
+    boundaries = p._router_boundaries(original['routing_messages'])
+    for row, request in zip(jobs, requests):
         if request.get('batch_id') != batch['id']:
             raise p.RoutingRecoveryError('Router job belongs to another producer batch')
-        messages = p._router_prefix(original, request, cursor)
+        messages = p._router_prefix(original, request, cursor, boundaries)
         if legacy_compacted:
             if 'routing_frame' not in request:
                 raise p.RoutingRecoveryError('compacted Router request has no frozen frame proof')
@@ -166,10 +198,12 @@ def _frames(database, batch):
         if 'routing_frame' in request:
             with Store(database,read_only=True) as store:
                 tracks.assert_before(store,request['active_tracks'],messages[0]['id'],routed_ids=replayed_ids)
-        with Store(database,read_only=True) as store:
-            for key,value in request.get('routing_frame',{}).get('source_hashes',{}).items():
-                raw=store.conn.execute('SELECT event_hash FROM raw_events WHERE id=?',(int(key),)).fetchone()
-                if raw is None or raw[0]!=value:
+                hashes = request['routing_frame'].get('source_hashes', {})
+                values = dict(store.conn.execute(
+                    'SELECT id,event_hash FROM raw_events WHERE id IN (SELECT value FROM json_each(?))',
+                    (encode([int(key) for key in hashes]),)))
+            for key,value in hashes.items():
+                if int(key) not in values or values[int(key)] != value:
                     raise p.RoutingRecoveryError('frozen Router source hash changed: '+str(key))
         cursor += len(messages)
         if row['output_json'] is None:
@@ -273,12 +307,12 @@ def recover_cached_routes(database, data, assignments):
                                   or actual.get(key) != wanted[key] for key in overlap):
                 continue
             # The identity of both endpoints of a bridge is part of actual.
+            signature = encode({'messages': [_message_key(m) for m in frame['messages']],
+                                'assignments': frame['assignments'], 'tracks': frame['tracks'],
+                                'next_track_ordinal': frame['next_track_ordinal']})
             for key in overlap:
                 if key in linked and linked[key] != batch['id']:
                     continue
-                signature = encode({'messages': [_message_key(m) for m in frame['messages']],
-                                    'assignments': frame['assignments'], 'tracks': frame['tracks'],
-                                    'next_track_ordinal': frame['next_track_ordinal']})
                 possibilities[key][signature] = frame
     if any(len(values) > 1 for values in possibilities.values()):
         raise p.RoutingRecoveryError('ambiguous historical routes; explicit plan rebuild required')

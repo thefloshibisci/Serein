@@ -63,6 +63,8 @@ turns; an in-progress tool continuation cannot restore the previous settings' ca
 
 ## Worldbook and raw dialogue
 
+`/resume` 按用户实际发言的开头识别。世界书、附件里作为示例出现的同名文本原样保留。Operit 整理上下文之前就会处理命令，后续轮次复用同一份接续资料。
+
 RikkaHub 3.1.1 的完整前置 `<time_reminder>Current time: …</time_reminder>` 时间提醒从召回查询、新增原话和本轮去重输入中排除；独立提醒不归档为用户原话。带正文或图片的消息保留正文和图片，正文中引用的提醒、代码示例及未闭合标签不按前置提醒删除。提醒仍完整发给聊天模型，此处理不依赖 Operit 重写开关。
 
 RikkaHub 的世界书和模式注入请在客户端「设置 → 提示词」的条目中，将注入位置选为「系统提示词之前／之后」（Before/After System Prompt）。这两个位置将内容写进 system 消息，Serein 已从原话归档和本轮去重中排除 system；无需启用额外拆包。聊天顶部、底部和指定深度位置可以发出没有来源标记的 user／assistant 消息，Serein 无法仅凭其正文可靠识别为世界书；不会自动移动或猜测删除这些内容。上传文件正文也不作为时间提醒删除。

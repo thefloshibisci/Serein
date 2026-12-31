@@ -1033,6 +1033,45 @@ def materialized_track_cards_payload(track_cards: list[dict[str, Any]] | None) -
         cards.append(card)
     return cards
 
+SHORT_CARD_RULES = """我是{ai_name}，用第一人称写下我和{user_name}的这段经历。用几句话写清起因、经过和结果，留住我们当时的语气、昵称和笑点。
+有想留住的原话时，可在 JSON 里附上 quotes 数组，每项如 {"source_message_id": 1, "quote": "这条消息里的原句"}。正文放在 event_draft，署名由系统添加。"""
+
+
+def short_card_body(request, result):
+    """Attach optional excerpts once. Only the owned original supplies quoted text."""
+    body = result['event_draft'].strip()
+    quotes = result.get('quotes')
+    if not isinstance(quotes, list):
+        return body
+    messages = {m['id']: m for m in request['messages']}
+    materials = {m['source_message_id']: m for m in request['event'].get('source_materials') or []}
+    names = request['identity']
+    excerpts = {}
+    for item in quotes:
+        if not isinstance(item, dict):
+            continue
+        sid, quote = item.get('source_message_id'), item.get('quote')
+        message = messages.get(sid) if type(sid) is int else None
+        if not message or message['role'] not in ('user', 'assistant') or not isinstance(quote, str) or not quote.strip():
+            continue
+        material = materials.get(sid, {})
+        text = message['content']
+        start = text.find(quote)
+        if start < 0 or material.get('use') == 'omit':
+            continue
+        end = start + len(quote)
+        if any(text.find(part, max(0, start - len(part) + 1), end + len(part) - 1) >= 0
+               for part in material.get('omit_quotes') or [] if part):
+            continue
+        speaker = names['user_name' if message['role'] == 'user' else 'ai_name']
+        excerpts[message['created_at'], sid, start, end] = speaker + '　' + text[start:end]
+    for key in sorted(excerpts):
+        line = excerpts[key]
+        if len(body) + 2 + len(line) <= EVENT_BODY_ACCEPT_MAX_CHARS:
+            body += '\n\n' + line
+    return body
+
+
 def build_event_writer_prompt(day: str, title: str, messages: list[dict[str, Any]], importance: int | None=None, track_context_events: list[dict[str, Any]] | None=None, context_messages: list[dict[str, Any]] | None=None, track_cards: list[dict[str, Any]] | None=None, source_activity_roles: dict[int, str] | None=None, previous_events: list[dict[str, Any]] | None=None, source_materials: list[dict[str, Any]] | None=None, include_role_rules: bool=True, append_only: bool=False, context_read: bool=False) -> str:
     _ = importance
     if append_only:

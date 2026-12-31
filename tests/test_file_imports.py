@@ -74,6 +74,56 @@ def test_generic_jsonl_markdown_and_invalid_json():
         parse_file('{"secret":"not a transcript"}','chat.json',NAMES)
 
 
+def aru_export(*turns):
+    header='# 观测日志\n\n> 由 Aru 导出于: 2026-06-10T18:00:00Z\n\n'
+    return header+''.join(f'\n---\n\n## {speaker} · {sent}\n\n{body}\n' for speaker,sent,body in turns)
+
+
+def test_aru_markdown_preserves_dated_roles_and_nested_markdown():
+    body='  初始缩进  \n\n---\n\n## 里程碑 · 进度\n用户：这仍是正文\n```md\n---\n\n## 你 · 2026-05-01T11:00:00Z\n```'
+    content=aru_export(('你','2026-06-01T12:30:00Z',body),('白鹭 · 测试','2026-06-01T20:30:02.012+08:00','🌧️ 保留尾空格  '))
+    data=parse_file('\ufeff'+content.replace('\n','\r\n'),'conversation.md',NAMES)
+    assert data['format']=='aru'
+    a,b=data['entries']
+    assert [(e['role'],e['text']) for e in (a,b)]==[('user',body),('assistant','🌧️ 保留尾空格  ')]
+    assert a['created_at']=='2026-06-01T12:30:00+00:00'
+    assert b['created_at']=='2026-06-01T20:30:02.012000+08:00'
+    assert b['metadata']['conversation_title']=='观测日志'
+    assert b['metadata']['original_message']['speaker']=='白鹭 · 测试'
+    assert b['metadata']['original_timestamp']=='2026-06-01T20:30:02.012+08:00'
+    assert a['session_id']==b['session_id'] and a['source']=='import-aru'
+
+
+def test_aru_marker_required_and_damaged_exports_do_not_become_one_user_message():
+    content=aru_export(('你','2026-05-01T11:00:00Z','问题'),('白鹭','2026-02-30T12:00:00Z','回答'))
+    with pytest.raises(ValueError,match='Aru 第 2 条'):
+        parse_file(content,'conversation.md',NAMES)
+    with pytest.raises(ValueError,match='Aru'):
+        parse_file(aru_export()+'正文','conversation.md',NAMES)
+    with pytest.raises(ValueError,match='多份 Aru'):
+        parse_file(aru_export()+content,'conversation.md',NAMES)
+    plain=parse_file(content.replace('由 Aru 导出于','其他记录'),'conversation.md',NAMES)
+    assert plain['format']=='text' and plain['entries'][0]['text'].startswith('# 观测日志')
+
+
+def test_aru_preview_archive_and_reexport_without_duplicate_originals(settings):
+    sent='2026-06-01T10:30:00Z'
+    content=aru_export(('你',sent,'问题一'),('你',sent,'补充'),('系统',sent,'过滤'),('白鹭',sent,'回答'),('你',sent,''))
+    preview=stage(settings.database,content,'conversation.md','auto',True)
+    assert (preview['format'],preview['sessions'],preview['total'])==('aru',1,3)
+    assert [e['role'] for e in preview['preview']]==['user','user','assistant']
+    assert not preview['tagging'] and any('2 条系统' in warning for warning in preview['warnings'])
+    with Store(settings.database,read_only=True) as store:
+        assert store.conn.execute('SELECT count(*) FROM raw_events').fetchone()[0]==0
+    assert advance_import(settings,preview['id'])['inserted']==3
+    other=stage(settings.database,content.replace('18:00:00','19:00:00'),'again.md','conversation',False)
+    assert advance_import(settings,other['id'])['duplicate']==3
+    with Store(settings.database,read_only=True) as store:
+        rows=store.conn.execute("SELECT text FROM raw_events WHERE source='import-aru' ORDER BY id").fetchall()
+        assert [row['text'] for row in rows]==['问题一','补充','回答']
+    assert asyncio.run(advance(settings.database,include_recent=True))['status']=='current'
+
+
 def sillytavern(count=6,integrity='synthetic-chat'):
     header={'user_name':'Sample User','character_name':'Sample Assistant',
             'chat_metadata':{'integrity':integrity,'variables':{'synthetic':'value'}}}
@@ -820,6 +870,46 @@ def test_continue_behind_file_summaries_runs_once_after_both_files(settings,summ
         assert store.conn.execute('SELECT released FROM pipeline_import_boundaries WHERE upload_id=?',(archived,)).fetchone()[0]==0
 
 
+@pytest.mark.parametrize("history, continuation, new_topic", [
+    (True, True, False), (False, True, False), (True, False, False), (True, True, True),
+])
+def test_file_summary_continues_only_within_upload(settings, summaries, history, continuation, new_topic):
+    from serein.extensions.import_summary import advance_file
+    from serein.imports import release_imported_originals
+    from test_public_features import output_for
+    _, upload, _, _ = summaries
+    if continuation:
+        save_settings(settings.database, {"pipeline": {"event_history_enabled": history,
+                                                       "file_continuation_enabled": True}})
+    continued = history and continuation and not new_topic
+    other = upload("foreign", "shared")
+    release_imported_originals(settings.database, other)
+    seen = []
+    async def runner(role, request):
+        seen.append((role, request))
+        if new_topic and role == "track_router" and request["active_tracks"]:
+            # The Router can still choose a new activity on the same day.
+            return output_for(role, {**request, "active_tracks": []})
+        return output_for(role, request)
+    assert asyncio.run(advance_file(settings.database, other, runner=runner))["events"] == 1
+    seen.clear()
+    # A single file crosses a frame boundary after twenty exchanges.
+    chosen = upload("chosen", "shared", count=42)
+    release_imported_originals(settings.database, chosen)
+    for _ in range(2):
+        result = asyncio.run(advance_file(settings.database, chosen, runner=runner))
+        assert result.get("events") == 1, result
+    assert "foreign" not in json.dumps(seen)
+    tracks = [r["active_tracks"] for role, r in seen if role == "track_router"]
+    assert list(map(len, tracks)) == [0, int(history and continuation)]
+    bases = [r["component"]["base_event_candidates"] for role, r in seen if role == "event_curator"]
+    assert list(map(len, bases)) == [0, int(continued)]
+    with Store(settings.database, read_only=True) as store:
+        counts = store.conn.execute("SELECT count(*) FROM fact_events e JOIN fact_event_sources s "
+                                    "ON e.item_id=s.item_id WHERE e.status='active' GROUP BY e.item_id").fetchall()
+    assert sorted(row[0] for row in counts) == ([2, 42] if continued else [2, 2, 40])
+
+
 def test_file_button_keeps_previous_event_and_history_out_of_model(settings,summaries,monkeypatch):
     from serein.extensions import pipeline as p
     from serein.imports import release_imported_originals
@@ -850,18 +940,26 @@ def test_file_button_keeps_previous_event_and_history_out_of_model(settings,summ
         assert store.conn.execute("SELECT count(*) FROM fact_events WHERE status='active'").fetchone()[0]==2
 
 
-def test_file_agent_submission_can_continue_without_switching_files(settings,summaries):
-    from test_public_features import output_for
+@pytest.mark.parametrize("continue_file", [False, True])
+def test_file_agent_submission_can_continue_without_switching_files(settings,summaries,continue_file):
+    from serein.extensions.import_summary import advance_file
+    from test_public_features import output_for, synthetic_runner
     from serein.imports import release_imported_originals
     client,upload,click,run=summaries
     save_settings(settings.database,{'features':{'pipeline_agent':True}})
     release_imported_originals(settings.database,upload('other'))
-    chosen=upload('chosen')
+    chosen=upload('chosen', count=42 if continue_file else 2)
+    if continue_file:
+        save_settings(settings.database,{'pipeline':{'file_continuation_enabled':True}})
+        release_imported_originals(settings.database,chosen)
+        assert asyncio.run(advance_file(settings.database,chosen,runner=synthetic_runner))['events']==1
     click(chosen)
     for role in ('track_router','event_curator','event_writer'):
         run()
         task=client.get('/v1/pipeline/status').json()['result']
         assert task['role']==role and task['upload_id']==chosen
+        if role=='event_curator':
+            assert bool(task['request']['component']['base_event_candidates']) is continue_file
         client.post('/v1/extensions/pipeline_submit',json={'job_id':task['job_id'],
                     'output':output_for(role,task['request'])}).raise_for_status()
         click(task['upload_id'])
@@ -956,3 +1054,25 @@ def test_failing_file_keeps_a_delayed_retry_and_preserves_next_request(settings,
     assert waiting['status']=='queued'
     assert waiting['arguments']['upload_id']==a
     assert waiting['next_attempt_at']>__import__('time').time()
+
+
+def test_disconnected_preview_cancels_parser(settings,monkeypatch):
+    from types import SimpleNamespace
+    from fastapi import HTTPException
+    from serein.api.imports import routes,to_process
+    async def check():
+        started=asyncio.Event()
+        stopped=asyncio.Event()
+        async def parse(*args,cancellable):
+            assert cancellable
+            started.set()
+            try:await asyncio.Event().wait()
+            finally:stopped.set()
+        async def disconnected():return started.is_set()
+        monkeypatch.setattr(to_process,'run_sync',parse)
+        endpoint=next(r.endpoint for r in routes(settings,[]).routes if r.path=='/v1/imports/preview')
+        with pytest.raises(HTTPException) as error:
+            await asyncio.wait_for(endpoint(SimpleNamespace(content='{}',filename='big.json',mode='auto',tagging=False),
+                                           SimpleNamespace(is_disconnected=disconnected)),2)
+        assert error.value.status_code==499 and stopped.is_set()
+    asyncio.run(check())

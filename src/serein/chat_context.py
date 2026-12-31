@@ -38,12 +38,12 @@ WORLDBOOK_RE = re.compile(
 )
 
 LEADING_PROXY_SENDER_RE = re.compile(
-    r"^\s*<proxy_sender\b[^>]*/>\s*",
+    r"\s*<proxy_sender\b[^>]*/>\s*",
     re.IGNORECASE,
 )
 
 LEADING_SYSTEM_PROMPT_RE = re.compile(
-    r"^\s*【\s*系统提示[^】]*】\s*",
+    r"\s*【\s*系统提示[^】]*】\s*",
 )
 
 EXTERNAL_CONTEXT_BLOCK_TITLES = {
@@ -277,24 +277,26 @@ class ClientContext:
                 return True
         return False
 
+    def _current_user_messages(self, messages):
+        for index in range(len(messages) - 1, -1, -1):
+            message = messages[index]
+            if not isinstance(message, dict) or message.get("role") == "system":
+                continue
+            if message.get("role") != "user":
+                break
+            yield index, message.get("content")
+
     def _extract_current_turn_user_query(self, messages: list[dict[str, Any]]) -> str:
-        for message in reversed(messages):
-            if not isinstance(message, dict):
-                continue
-            role = message.get("role")
-            if role == "system":
-                continue
-            if role != "user":
-                return ""
-            content = self._coerce_message_text(message.get("content"))
-            # A worldbook can contain many entries. Exclude the whole envelope
-            # from recall while preserving the original message for forwarding.
-            content = WORLDBOOK_RE.sub("\n", content)
-            cleaned = self._strip_external_context_from_user_text(content)
-            if cleaned:
-                return cleaned
-            continue
+        for _, content in self._current_user_messages(messages):
+            if query := self._clean_user_query(content):
+                return query
         return ""
+
+    def _clean_user_query(self, content: Any) -> str:
+        # Exclude complete client context envelopes without changing the message.
+        return self._strip_external_context_from_user_text(
+            WORLDBOOK_RE.sub("\n", self._coerce_message_text(content))
+        )
 
     def _coerce_message_text(self, content: Any) -> str:
         if isinstance(content, str):
@@ -322,13 +324,14 @@ class ClientContext:
         return self._strip_external_context_blocks(cleaned)
 
     def _strip_leading_auto_context_markers(self, text: str) -> str:
-        cleaned = str(text or "")
+        text = str(text or "")
+        # Advance in the original string so each marker costs only its own length.
+        pos = 0
         while True:
-            previous = cleaned
-            cleaned = LEADING_PROXY_SENDER_RE.sub("", cleaned, count=1)
-            cleaned = LEADING_SYSTEM_PROMPT_RE.sub("", cleaned, count=1)
-            if cleaned == previous:
-                return cleaned
+            marker = LEADING_PROXY_SENDER_RE.match(text, pos) or LEADING_SYSTEM_PROMPT_RE.match(text, pos)
+            if marker is None:
+                return text[pos:]
+            pos = marker.end()
 
     def _strip_external_context_blocks(self, text: str, protected_markers: tuple[str, ...] = ()) -> str:
         kept: list[str] = []
@@ -546,20 +549,8 @@ class ClientContext:
         return self._turn_injection_messages_digest([contract])
 
     def _current_turn_user_index(self, messages: list[dict]) -> int | None:
-        for index in range(len(messages) - 1, -1, -1):
-            message = messages[index]
-            if not isinstance(message, dict):
-                continue
-            role = message.get("role")
-            if role == "system":
-                continue
-            if role == "user":
-                content = self._coerce_message_text(message.get("content"))
-                if self._strip_external_context_from_user_text(content):
-                    return index
-                continue
-            return None
-        return None
+        return next((i for i, content in self._current_user_messages(messages)
+                     if self._clean_user_query(content)), None)
 
     def _after_leading_system_index(self, messages: list[dict]) -> int:
         for index, message in enumerate(messages):

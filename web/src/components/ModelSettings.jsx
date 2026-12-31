@@ -157,6 +157,7 @@ export function ModelSettings({page,onOpenEventGuide,onOpenPipeline,onOpenCatalo
     return ()=>window.clearTimeout(timer);
   },[autoStatus,savingCount,showSaved]);
   const [dreamDraft,setDreamDraft]=useState({});
+  const [taskLimitDraft,setTaskLimitDraft]=useState({});
   const saveQueue=useRef({tail:Promise.resolve(),version:0});
   const savedModelIds=useRef(new Set());
   const busy=working||savingCount>0;
@@ -237,7 +238,7 @@ export function ModelSettings({page,onOpenEventGuide,onOpenPipeline,onOpenCatalo
       return;
     }
     if(input.value===''||!input.validity.valid){
-      setSaveErrors(current=>({...current,[key]:`请输入 ${input.min} 到 ${input.max} 之间的有效数字。`}));
+      setSaveErrors(current=>({...current,[key]:input.max?`请输入 ${input.min} 到 ${input.max} 之间的有效数字。`:"请输入正整数。"}));
       return;
     }
     const submitted=input.value;
@@ -384,11 +385,21 @@ export function ModelSettings({page,onOpenEventGuide,onOpenPipeline,onOpenCatalo
       <summary><span>其他功能使用的模型<small>叙事卷、心绪、梦境、打标与归档</small></span></summary>
       <div className="model-assignment-groups">{taskGroups.filter(group=>group.key!=="events").map(group=><section className="model-assignment-group" key={group.key} aria-labelledby={`model-group-${group.key}`}>
         <div className="model-assignment-group__heading"><h4 id={`model-group-${group.key}`}>{group.title}</h4><p>{group.help}</p></div>
-        <div className="model-assignments">{group.tasks.filter(key=>!['embedding','reranker'].includes(key)).map(key=>{const link=taskLinks[key];return <div className="settings-field model-assignment" key={key}>
+        <div className="model-assignments">{group.tasks.filter(key=>!['embedding','reranker'].includes(key)).map(key=>{
+          const link=taskLinks[key];
+          const limit=config.anthropic_task_max_tokens?.[key];
+          const showLimit=limit!=null&&availableModels.some(model=>model.id===config.assignments[key]&&model.protocol==='anthropic');
+          return <div className="settings-field model-assignment" key={key}>
           <span><label htmlFor={`task-model-${key}`}>{tasks[key]}</label>{link&&<> · <a className="settings-link model-assignment__link" href={link.href} target="_blank" rel="noreferrer">{link.label}</a></>}</span>
           <select id={`task-model-${key}`} aria-label={tasks[key]} value={config.assignments[key] || ""} onChange={event=>chooseModel(key,event.target.value)}>
             <option value="">未选择</option>{taskModelOptions(availableModels,config.assignments,key).map(model=><option key={model.id} value={model.id}>{model.upstream_name}/{model.label || model.model || "新模型"}</option>)}
-          </select></div>})}</div>
+          </select>
+          {showLimit&&<label className="settings-field"><span>{tasks[key]}输出上限（tokens）</span>
+            <input type="number" min="1" step="1" value={taskLimitDraft[key]??limit}
+              onChange={event=>setTaskLimitDraft(current=>({...current,[key]:event.target.value}))}
+              onBlur={event=>saveNumber('anthropic_task_max_tokens',key,event.target,limit,setTaskLimitDraft)}/>
+          </label>}
+        </div>})}</div>
       </section>)}</div>
       <p className="model-connection-help">“打标”为事件和 Scene 补充主域大标签、提取有原文出处的实体，也为长记忆已有的 cues 绑定 passage。已有主域和正文保持不变；实体别名只留作建议。主域与短描述在地下室的“主域边界”管理。</p>
       <p className="model-connection-help">“Event · Arc 归档”为可选任务：先按 Event 正文中的关键词缩小已有 Arc，再让模型判断是否归入。它不读取聊天原话或叙事卷正文，不创建新 Arc；留空即关闭。</p>
@@ -516,6 +527,8 @@ export function ModelSettings({page,onOpenEventGuide,onOpenPipeline,onOpenCatalo
       <p className="model-connection-help">回看开启时，切分先读旧 Event 正文，需要时再补读原话。</p>
       <label className="settings-toggle"><span><strong>回看旧 Event</strong><small>默认开启。关闭后不加载旧 Event 及其来源候选，新原话只生成新 Event，不续写或合并旧 Event。归线仍可回看 Track，普通聊天的记忆召回不变；保存后用于新批次。</small></span><input type="checkbox" role="switch" checked={config.pipeline.event_history_enabled??true} onChange={event=>pipelineOption('event_history_enabled',event.target.checked)}/></label>
       {[
+        ['short_card_enabled','原话短卡','新 Event 用简短正文记录这次经历，有合适的原话时附上说话人和原句。'],
+        ['file_continuation_enabled','同一文件跨批续写','“仅整理此文件”时，允许接着上一批的同一件事写。只看本文件的同一会话，需开启“回看旧 Event”。'],
         ['joint_review_enabled','跨线联合审阅','有明确桥接时，让 Curator 一次核对相连的少量 Track；合并 Event 仍须逐字证据。'],
         ['material_review_enabled','逐条材料取舍','让 Curator 标明每条 owned 原话的写作用途，再传给 Writer；来源绑定仍完整保留。'],
         ['round_gate_enabled','普通交流轮次门槛','至少两轮完整交流才进入 Writer；未成篇的短片段可以只保留原话，结束整理。'],

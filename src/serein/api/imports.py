@@ -1,4 +1,6 @@
-from fastapi import APIRouter, Body
+from fastapi import APIRouter, Body, Request, HTTPException
+import anyio
+from anyio import to_process
 from pydantic import BaseModel, Field
 from typing import Literal
 import json
@@ -19,8 +21,26 @@ def routes(settings,auth):
         large_batch: bool = Field(default=False,strict=True)
 
     @router.post('/v1/imports/preview')
-    def preview(body:Upload):
-        return stage(settings.database,body.content,body.filename,body.mode,body.tagging)
+    async def preview(body:Upload,request:Request):
+        # Parsing large single JSON values cannot be interrupted inside json.loads.
+        # A disconnected preview can stop its parser without stopping the API process.
+        result=None
+        async with anyio.create_task_group() as group:
+            async def watch_disconnect():
+                while not await request.is_disconnected():
+                    await anyio.sleep(.2)
+                group.cancel_scope.cancel()
+            group.start_soon(watch_disconnect)
+            try:
+                result=await to_process.run_sync(stage,settings.database,
+                    body.content,body.filename,body.mode,body.tagging,cancellable=True)
+            except ValueError as exc:
+                result=exc
+            finally:
+                group.cancel_scope.cancel()
+        if isinstance(result,ValueError):raise result
+        if result is None:raise HTTPException(499,'已取消预览')
+        return result
 
     @router.get('/v1/imports')
     def listing():

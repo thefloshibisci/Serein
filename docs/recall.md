@@ -6,7 +6,9 @@
 
 ### 手动 MCP 空结果兜底
 
-`recall_memory(query=...)` 默认先走上述正常召回；只有正常空结果，或明确的 `published_skip_route` 路由跳过，才额外尝试一次 lexical lookup。结果会标明 `Manual fallback`、原始状态和路由原因；关键词命中不等于自动相关性准入，也不记为注入。兜底仍为空时如实返回空结果，不继续重试。
+`recall_memory(query=...)` 使用直接语义查找时跳过自动聊天分类，仍然只查看当前可浮现的记忆。显式指定 `mode` 时沿用所选模式。Hook 和聊天网关继续使用现有的自动召回与重排策略。
+
+默认查找没有结果时，最多再尝试一次手动词法查找，结果标注 `Manual fallback`。完整命中优先。中文问句可省去“我的”“是什么”等部分查找核心词，保留型号和数字。单个汉字如“雪”可匹配标题或正文。普通分词查找和中文问句匹配共用一次兜底机会。
 
 - `mode` 省略或 `null` 表示默认流程；`fallback=false` 关闭兜底
 - 显式 `mode="surface"` / `"lookup"`、显式 `method="semantic"` / `"lexical"`、非 `direct` intent 都只执行所选流程，不自动换模式

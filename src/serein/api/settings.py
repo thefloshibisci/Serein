@@ -2,7 +2,7 @@ from urllib.parse import urlsplit
 from fastapi import APIRouter, HTTPException, Query, Response
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator, model_validator, model_serializer, ValidationError
 from ..deployment import read_settings, save_settings, TASKS, DEFAULT_FEATURES, DEFAULT_RESUME
-from typing import Literal
+from typing import Annotated, Literal
 from datetime import date
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -79,7 +79,7 @@ class TokenizerWindow(BaseModel):
 
 class ModelEntry(ModelConnection):
     reasoning_content_compat: Literal['auto', 'on', 'off'] = 'auto'
-    reasoning_effort_conversion: Literal['off', 'manual'] = 'off'
+    reasoning_effort_conversion: Literal['off', 'manual', 'proportional', 'adaptive'] = 'off'
     id: str = Field(min_length=1, max_length=100)
     label: str = Field(min_length=1, max_length=100)
     model: str = Field(min_length=1, max_length=200)
@@ -101,7 +101,7 @@ class ModelEntry(ModelConnection):
 class ModelRoute(BaseModel):
     model_config = ConfigDict(extra='forbid', str_strip_whitespace=True)
     reasoning_content_compat: Literal['auto', 'on', 'off'] = 'auto'
-    reasoning_effort_conversion: Literal['off', 'manual'] = 'off'
+    reasoning_effort_conversion: Literal['off', 'manual', 'proportional', 'adaptive'] = 'off'
     id: str = Field(min_length=1, max_length=200)
     upstream_model: str = Field(min_length=1, max_length=200)
     label: str = Field(default='', max_length=100)
@@ -244,6 +244,8 @@ class PipelinePatch(BaseModel):
     # True, matching the public edition's standard reduced-input behavior.
     curator_summary_first: bool | None = Field(default=None,strict=True)
     event_history_enabled: bool | None = Field(default=None,strict=True)
+    short_card_enabled: bool | None = Field(default=None,strict=True)
+    file_continuation_enabled: bool | None = Field(default=None,strict=True)
 
 
 class RecallPatch(BaseModel):
@@ -280,6 +282,8 @@ class SettingsPatch(BaseModel):
     models: list[ModelEntry] | None = Field(default=None, max_length=50)
     upstreams: list[UpstreamEntry] | None = Field(default=None, max_length=50)
     assignments: dict[str, str] | None = None
+    anthropic_task_max_tokens: dict[Literal['operit_tagging', 'relations'],
+                                    Annotated[int, Field(gt=0, strict=True)]] | None = None
     features: dict[str, bool] | None = None
     resume: ResumePatch | None = None
     tagging: TaggingPatch | None = None

@@ -12,7 +12,7 @@ from urllib.parse import urlsplit
 from uuid import NAMESPACE_URL, uuid5
 import httpx
 from .chat_context import ClientContext
-from .deployment import task_model
+from .deployment import read_settings, structured_task_model, task_model
 from .timeout_diagnostics import annotate_timeout
 
 
@@ -116,19 +116,31 @@ def identity_headers(model, *, window_id=''):
     return headers
 
 
-def _manual_thinking_from_effort(model, payload, converted):
+def _thinking_from_effort(model, payload, converted):
     """Opt-in Chat Completions mapping, with caller-supplied thinking taking priority."""
-    if (model.get('reasoning_effort_conversion', 'off') != 'manual'
-            or 'thinking' in payload or 'thinking' in converted
-            or 'reasoning_effort' not in payload):
+    mode = model.get('reasoning_effort_conversion', 'off')
+    if mode not in ('manual', 'proportional', 'adaptive'):
         return
-    # Local policy, not a provider ratio. Never raise max_tokens or change sampling/tools.
+    config = payload.get('output_config')
+    if mode == 'adaptive' and isinstance(config, dict):
+        converted['output_config'] = dict(config)
+    if 'thinking' in payload or 'thinking' in converted or 'reasoning_effort' not in payload:
+        return
+    # Keep the requested output limit, sampling controls and tool choices intact.
     effort = payload['reasoning_effort']
-    budget = {'low': 1024, 'medium': 4096, 'high': 8192}.get(effort) if isinstance(effort, str) else None
+    if mode == 'adaptive' and 'effort' in converted.get('output_config', {}):
+        effort = converted['output_config']['effort']
+    limit = converted['max_tokens']
+    budget = None
     reason = None
-    if budget is None:
+    if effort not in ('low', 'medium', 'high'):
         reason = 'unsupported_effort'
-    elif converted['max_tokens'] <= budget:
+    elif mode == 'manual':
+        budget = {'low': 1024, 'medium': 4096, 'high': 8192}[effort]
+    elif mode == 'proportional':
+        percent = {'low': 20, 'medium': 50, 'high': 80}[effort]
+        budget = max(1024, limit * percent // 100)
+    if budget is not None and limit <= budget:
         reason = 'insufficient_max_tokens'
     elif converted.get('tool_choice', {}).get('type') in ('any', 'tool'):
         reason = 'forced_tool_choice'
@@ -145,7 +157,11 @@ def _manual_thinking_from_effort(model, payload, converted):
     if reason:
         logger.warning('Gateway skipped reasoning_effort conversion | reason=%s', reason)
         return
-    converted['thinking'] = {'type': 'enabled', 'budget_tokens': budget}
+    if mode == 'adaptive':
+        converted['thinking'] = {'type': 'adaptive'}
+        converted.setdefault('output_config', {})['effort'] = effort
+    else:
+        converted['thinking'] = {'type': 'enabled', 'budget_tokens': budget}
 
 
 def request_for(model, payload, *, window_id='', go_session_id=None, responses=False, map_reasoning_effort=False):
@@ -155,11 +171,13 @@ def request_for(model, payload, *, window_id='', go_session_id=None, responses=F
     if not responses:
         payload, _ = deepseek_tool_reasoning_compat(model, payload, window_id=window_id)
     if model.get('protocol') == 'anthropic':
+        # The adapter gives explicit max_tokens and max_completion_tokens priority.
+        adapter.gateway_cfg['anthropic_max_tokens'] = model.get('anthropic_max_tokens')
         if isinstance(payload.get('thinking'), dict):
             payload['_serein_anthropic_thinking'] = payload['thinking']
         converted = adapter._anthropic_payload_for_upstream(payload, {'upstream': model, 'upstream_model': model['model']})
         if map_reasoning_effort and not responses:
-            _manual_thinking_from_effort(model, payload, converted)
+            _thinking_from_effort(model, payload, converted)
         # Official Haiku 5.5 rejects sampling controls. Keep legacy models and
         # proxy capabilities unchanged instead of guessing from model prefixes.
         if ((urlsplit(str(model.get('base_url') or '')).hostname or '').lower() == 'api.anthropic.com'
@@ -203,7 +221,11 @@ def normalize_response(model, result):
         return result
     message = ClientContext()._anthropic_response_body_to_openai_message(result)
     if message is None:
-        raise ValueError('Upstream returned no assistant message')
+        if 'anthropic_max_tokens' in model and isinstance(result, dict) and result.get('stop_reason') == 'max_tokens':
+            # Even a stop before the first text block must reach the task as length.
+            message = {'role':'assistant', 'content':None}
+        else:
+            raise ValueError('Upstream returned no assistant message')
     reason = {'end_turn':'stop', 'stop_sequence':'stop', 'tool_use':'tool_calls', 'max_tokens':'length'}.get(result.get('stop_reason'), 'stop')
     usage = result.get('usage', {})
     return {'id':result.get('id',''), 'object':'chat.completion', 'created':int(time.time()), 'model':model['model'],
@@ -301,7 +323,8 @@ class TaskClient:
         self.database=database;self.task=task;self.chat=SimpleNamespace(completions=self)
 
     async def create(self, **payload):
-        model=task_model(self.database,self.task)
+        model = (structured_task_model(read_settings(self.database), self.task) if self.task == 'relations'
+                 else task_model(self.database, self.task))
         if not model:raise ValueError('Select a model for '+self.task)
         extra = payload.pop('extra_body', None)
         if extra:

@@ -24,6 +24,7 @@ globalThis.fetch=async(url,options={})=>{
   else if(url==='/__serein/imports/preview'){
     const args=JSON.parse(options.body);previewRequests.push(args);
     data={...job,id:'synthetic-preview',filename:args.filename,status:'ready',task:null};
+    if(args.filename==='conversation.md')Object.assign(data,{format:'aru',total:2,preview:[{role:'user',text:'第一条'},{role:'assistant',text:'第二条'}]});
   }
   else if(url.endsWith('/continue')){
     const args=JSON.parse(options.body);requests.push(args);
@@ -116,6 +117,30 @@ try{
   await act(async()=>{resumeRead('synthetic');await wait();});
   assert.deepEqual(previewRequests.slice(4),[{filename:'dropped.txt',content:'synthetic',mode:'conversation',tagging:false}]);
   assert(!input.disabled);
+  await act(async()=>{dropFile(incoming);});
+  const finishOld=resumeRead;
+  await act(async()=>{button('取消预览').click();});
+  assert(!input.disabled);
+  await act(async()=>{finishOld('obsolete');await wait();});
+  assert.equal(previewRequests.length,5);
+  const originalFetch=globalThis.fetch;
+  let outstanding;
+  globalThis.fetch=(url,opts)=>url.endsWith('/preview')?new Promise((resolve,reject)=>{
+    outstanding=opts.signal;
+    outstanding.addEventListener('abort',()=>reject(outstanding.reason));
+  }):originalFetch(url,opts);
+  await act(async()=>{dropFile({name:'slow.txt',size:1,text:async()=>'a'});await wait();});
+  await act(async()=>{button('取消预览').click();});
+  assert(outstanding.aborted);
+  assert(!input.disabled);
+  assert.match(document.querySelector('.import-preview').textContent,/dropped.txt/);
+  globalThis.fetch=originalFetch;
+  assert.match(document.getElementById('conversation-upload-help').textContent,/Aru.*单个对话.*\.md/);
+  const aru='# 测试\n\n> 由 Aru 导出于: 2026-01-01T10:02:00Z\n\n---\n\n## 你 · 2026-01-01T10:00:00Z\n\n第一条\n\n## 助手 · 2026-01-01T10:01:00Z\n\n第二条';
+  await act(async()=>{dropFile({name:'conversation.md',size:aru.length,text:async()=>aru});await wait();});
+  assert.equal(previewRequests.at(-1).content,aru);
+  assert.match(document.querySelector('.import-preview').textContent,/conversation\.md · Aru · 1 个对话 · 2 条.*用户第一条AI第二条/);
+  assert.equal(requests.length,1,'Preview must not start another import');
   Object.assign(job,{status:'completed',processed:1000,inserted:1000,task:{status:'completed'}});
   await act(async()=>{root.unmount();root=mount();await wait();});
   assert.match(document.querySelector('.import-preview').textContent,/已归档/);

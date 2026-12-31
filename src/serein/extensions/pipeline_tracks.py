@@ -73,6 +73,8 @@ def load_tracks(store, source, session, before_id, message, *, lookback_days=3):
             if previous is None or (stamp,row['id'])>(previous[0],previous[1]['id']):
                 anchors[track_id]=(stamp,row)
     cards=[]
+    # Several Tracks can refer to the same frozen Router output in this read.
+    replayed = {}
     revoked_row=store.conn.execute("SELECT value_json FROM background_state WHERE name='pipeline_deleted_source_tracks'").fetchone()
     revoked=set(json.loads(revoked_row[0])) if revoked_row else set()
     active_anchors=(" WHERE NOT EXISTS (SELECT 1 FROM json_each(card_json,'$.recent_source_message_ids') anchor "
@@ -98,7 +100,9 @@ def load_tracks(store, source, session, before_id, message, *, lookback_days=3):
                 'JOIN pipeline_batches b ON b.id=r.batch_id WHERE r.raw_id=?',(original['id'],)).fetchone()
             historical=None;frame_crosses_start=False;created_after_start=False
             if producer:
-                for frame in _frames(store.conn.execute('PRAGMA database_list').fetchone()[2],dict(producer)):
+                if producer['id'] not in replayed:
+                    replayed[producer['id']] = _frames(store.path, dict(producer))
+                for frame in replayed[producer['id']]:
                     if original['id'] not in {m['id'] for m in frame['messages']}:continue
                     if (max(m['id'] for m in frame['messages'])>=before_id or
                             any(datetime.fromisoformat(m['created_at'].replace('Z','+00:00'))>reference for m in frame['messages'])):

@@ -43,7 +43,7 @@ async function withModelSettings(run,initial={}) {
       const body=JSON.parse(options.body);saves.push(body);
       assert.equal(body.expected_version,state.settings_version);
       // Reproduce an older server that returns fields it cannot accept in PATCH.
-      for(const key of Object.keys(body.pipeline||{}))assert(['execution_mode','max_prompt_chars','timeout_seconds','event_history_enabled'].includes(key));
+      for(const key of Object.keys(body.pipeline||{}))assert(['execution_mode','max_prompt_chars','timeout_seconds','event_history_enabled','file_continuation_enabled','short_card_enabled'].includes(key));
       if(rejectNext){rejectNext=false;return {ok:false,status:409,json:async()=>({detail:'synthetic save conflict'})};}
       const next={...state,...body,assignments:{...state.assignments,...body.assignments},pipeline:{...state.pipeline,...body.pipeline}};
       const known=new Set([...next.models,...next.upstreams.flatMap(item=>item.models)].map(item=>item.id));
@@ -56,7 +56,9 @@ async function withModelSettings(run,initial={}) {
         state.memory_ready=false;
       }
       for(const key of ['upstreams','models'])if(key in body)state[key]=body[key];
-      for(const key of ['assignments','recall','upstream','pipeline','dream'])Object.assign(state[key],body[key]);
+      for(const key of ['assignments','recall','upstream','pipeline','dream','anthropic_task_max_tokens']){
+        if(body[key])Object.assign(state[key],body[key]);
+      }
       state.settings_version++;
     }
     return {ok:true,json:async()=>structuredClone(state)};
@@ -99,6 +101,37 @@ async function withModelSettings(run,initial={}) {
     await rm(directory,{recursive:true,force:true});await stop();
   }
 }
+
+test('only Anthropic tagging and Scene relations expose independent output limits',async()=>{
+  await withModelSettings(async({app,field,type,saves,state})=>{
+    await app.act(async()=>app.setPage('configuration'));
+    const edit=async(label,value)=>{
+      await type(label,value);
+      await app.act(async()=>field(label).dispatchEvent(new window.FocusEvent('focusout',{bubbles:true})));
+    };
+    assert.equal(field('打标输出上限').value,'4096');
+    assert.equal(field('Scene 关系输出上限').value,'4096');
+    assert.equal(document.body.textContent.includes('梦境输出上限'),false);
+    await edit('打标输出上限','5200');
+    await edit('Scene 关系输出上限','2700');
+    assert.deepEqual(saves,[
+      {expected_version:4,anthropic_task_max_tokens:{operit_tagging:5200}},
+      {expected_version:5,anthropic_task_max_tokens:{relations:2700}},
+    ]);
+    assert.deepEqual(state.anthropic_task_max_tokens,{operit_tagging:5200,relations:2700});
+    await app.act(async()=>{
+      const selector=document.getElementById('task-model-relations');
+      selector.value='other';selector.dispatchEvent(new Event('change',{bubbles:true}));
+    });
+    assert.equal(document.body.textContent.includes('Scene 关系输出上限'),false);
+    assert.equal(field('打标输出上限').value,'5200');
+  },{
+    upstreams:[{id:'first',name:'A',base_url:'https://a.invalid/v1',protocol:'anthropic',models:[{id:'native',upstream_model:'native'}]},
+               {id:'second',name:'B',base_url:'https://b.invalid/v1',protocol:'openai',models:[{id:'other',upstream_model:'other'}]}],
+    assignments:{operit_tagging:'native',relations:'native',dreams:'native'},
+    anthropic_task_max_tokens:{operit_tagging:4096,relations:4096}
+  });
+});
 
 test('catalog saves tolerate incompatible pipeline fields and preserve pending configuration edits',async()=>{
   await withModelSettings(async({app,state,saves,field,type,click,clipboard,keyActions,rejectNextSave})=>{
@@ -156,6 +189,14 @@ test('catalog saves tolerate incompatible pipeline fields and preserve pending c
     await app.act(async()=>{field('回看旧 Event').click();});
     await click('保存自动摘要设置');
     assert.deepEqual(saves.at(-1).pipeline,{event_history_enabled:true});
+    assert.equal(field('同一文件跨批续写').checked,false);
+    await app.act(async()=>{field('同一文件跨批续写').click();});
+    await click('保存自动摘要设置');
+    assert.deepEqual(saves.at(-1).pipeline,{file_continuation_enabled:true});
+    assert.equal(field('原话短卡').checked,false);
+    await app.act(async()=>{field('原话短卡').click();});
+    await click('保存自动摘要设置');
+    assert.deepEqual(saves.at(-1).pipeline,{short_card_enabled:true});
   });
 });
 
@@ -274,6 +315,15 @@ test('per-model effort conversion saves through the model form and retains the r
     await app.act(async()=>{app.setPage('summary');});
     await app.act(async()=>{app.setPage('models');});
     assert.equal(field(label).value,'manual');
+    for (const [mode,hint] of [['proportional','6553'],['adaptive','output_config.effort']]) {
+      await change(mode);
+      assert.ok(field(label).closest('details').textContent.includes(hint));
+      await click('保存上游与模型');
+      const [first,second]=saves.at(-1).upstreams[0].models;
+      assert.equal(first.reasoning_effort_conversion,mode);
+      assert.equal(second.reasoning_effort_conversion,undefined);
+      assert.equal(field(label).value,mode);
+    }
     await change('off');
     await click('保存上游与模型');
     assert.equal(saves.at(-1).upstreams[0].models[0].reasoning_effort_conversion,'off');

@@ -856,8 +856,10 @@ function sereinMemoryBridge() {
           response.statusCode=403;response.end(JSON.stringify({error:"origin_not_allowed"}));return;
         }
         try {
+          const controller=path==='/preview'?new AbortController():null;
+          if(controller)response.once('close',()=>controller.abort());
           const result=await callSereinBackend('/v1/imports'+(path==='/'?'':path),{
-            method:request.method,...(request.method==='POST'?{body:await readJsonBody(request,200_000_000)}:{}),
+            method:request.method,signal:controller?.signal,...(request.method==='POST'?{body:await readJsonBody(request,200_000_000)}:{}),
           },{timeout:120_000});
           response.statusCode=result.status;response.end(JSON.stringify(result.payload));
         } catch {response.statusCode=502;response.end(JSON.stringify({error:"import_unavailable"}));}

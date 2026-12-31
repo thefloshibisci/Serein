@@ -231,7 +231,7 @@ export function UsageGuide({ onOpenSettingsTab, initialPage }) {
       <p>调用次数取决于材料多少、图片数量和最终写成的 Event 数量。Curator 与 Writer 各可补读一次。超时、限流或模型返回格式有误时，后台会保留成功步骤，稍后自动重试。出错的原话单独保留，同一聊天中后续独立的内容仍可继续整理。</p>
       <p>图片暂时读不到时，先整理文字和其他图片的有效转录。缺少转录的图片只记录张数。转录失败的图片由后台单独补录，已写好的 Event 保持原样。</p>
       <p>服务重启后，后台会接着处理。旧计划无法沿用时，程序会按当前原话重新安排未完成的部分。你修改过的 Event 会保留修正版，后续内容可以追加，或单独写成同一话题下的新 Event。</p>
-      <p>在<SettingsLink tab="summary" onOpen={onOpenSettingsTab}>自动摘要管理</SettingsLink>可调整默认三天的 Track 回看、Writer 首轮并发数及四个默认关闭的开关：跨线联合审阅、逐条材料取舍、普通交流轮次门槛、受保护 Event 后续追加。联合审阅核对同一聊天中由明确跨线消息连接的最多三条话题线；轮次门槛要求至少两轮完整交流；受保护追加原样保留旧正文，只添加新段。保存后用于新批次，不改已有记忆或已冻结任务。</p>
+      <p>在<SettingsLink tab="summary" onOpen={onOpenSettingsTab}>自动摘要管理</SettingsLink>可调整默认三天的 Track 回看、Writer 首轮并发数及默认关闭的可选功能。原话短卡会为新 Event 摘录合适的原句。同一文件跨批续写可以接续相邻批次的经历。联合审阅核对同一聊天中由明确跨线消息连接的最多三条话题线；轮次门槛要求至少两轮完整交流；受保护追加原样保留旧正文，只添加新段。保存后用于新批次，不改已有记忆或已冻结任务。</p>
       <p>在<SettingsLink tab="summary" onOpen={onOpenSettingsTab}>自动摘要管理</SettingsLink>选择 API 时，由 Serein 向各阶段所选上游发请求；选 Agent 时，由已认证的外部执行器领取任务，实际模型调用和费用取决于它的实现。生成 Event 后，若启用了打标或检索索引，后台还可能分别调用打标模型或 Embedding；它们不属于上述三阶段。关闭自动摘要会停止定时整理调用，但原话仍保存，手动“继续”和其他独立功能仍可能调用各自模型。</p>
       <p>模型结果可能有遗漏或误解；重要 Event 请对照绑定原话核对。三阶段选择、执行方式及模型超时在<SettingsLink tab="summary" onOpen={onOpenSettingsTab}>自动摘要管理</SettingsLink>，上游地址与密钥在<SettingsLink tab="models" onOpen={onOpenSettingsTab}>模型页</SettingsLink>。</p>
     </section>

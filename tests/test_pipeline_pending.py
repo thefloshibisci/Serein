@@ -429,6 +429,24 @@ def test_resume_requires_all_frozen_originals_before_copying_jobs(settings,chang
         assert store.conn.execute('SELECT status FROM pipeline_pending_materials').fetchone()[0]=='open'
 
 
+def test_curator_reason_only_labels_remaining_sources():
+    component={'memberships':[{'unit_root_message_id':10,'source_message_ids':[10,11]}]}
+    plan={'hard_skips':[],'decision_review':{'dispositions':[{'disposition':'defer','unit_roots':[10],
+          'parked_source_message_ids':[12],'reason':'等对方确认改约时间。'}]}}
+    reason,=pending.settlement_reasons([(component,plan,[])],{11})
+    assert reason['source_ids']==[11]
+    assert '#12' in reason['reason'] and '等对方确认改约时间' in reason['reason']
+
+
+def test_old_pending_reason_reports_saved_writer_stage_without_guessing(settings):
+    item=retained(settings)
+    with Store(settings.database) as store:
+        store.conn.execute("UPDATE pipeline_batches SET result_json=json_remove(result_json,'$.settlement') WHERE id=?",(item['batch_id'],))
+        store.conn.execute('UPDATE pipeline_pending_materials SET reason=? WHERE id=?',
+                           ('材料暂缓或 Writer 证据不足；保留切分方案等待补写',item['id']))
+        assert pending.entries(store.conn)[0]['settlement']=={'writer_stage':'returned','reasons':[]}
+
+
 def adopting(*,background=False,writer_fails=False,pending_plan=1):
     async def run(role,request):
         if role=='event_curator':
@@ -636,6 +654,11 @@ def test_same_target_explicit_whole_adoption_still_settles_together(settings):
 def test_insufficient_is_reserved_and_resume_reuses_the_cut(settings):
     item=retained(settings)
     assert item['kind']=='writing'
+    explanation=item['settlement']
+    assert explanation['writer_stage']=='returned'
+    assert explanation['reasons'][0]['source_ids']==[1,2]
+    assert 'Writer 已审阅' in explanation['reasons'][0]['reason']
+    assert pending.detail(settings.database,item['id'])['settlement']==explanation
     async def forbidden(*args):pytest.fail('Unchanged retained work was called automatically')
     assert asyncio.run(p.advance(settings.database,include_recent=True,runner=forbidden))['status']=='current'
     p.initialize(settings.database)
@@ -751,6 +774,7 @@ def test_partial_batch_resume_never_rewrites_the_successful_event(settings):
         assert item['source_ids']==[1,2]
         assert 'Writer 判断涉及 2 条原话的事件证据不足' in item['reason']
         assert '同批已保存 1 条事件' in item['reason']
+        assert [row['source_ids'] for row in item['settlement']['reasons']]==[[1,2]]
         existing=dict(store.conn.execute('SELECT item_id,body FROM fact_events').fetchone())
     pending.resume(settings.database,item['id']);calls=[]
     async def good(role,request):calls.append(role);return output_for(role,request)
